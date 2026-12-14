@@ -62,8 +62,12 @@ class SceneViewport extends StatefulWidget {
    обработчику `SceneInput`; по умолчанию это `CameraInput`.
 4. **Оверлеи и фон.** Рисует 2D-виджеты поверх и под сценой; оверлеи
    получают события раньше сцены.
-5. **Загрузка.** Пока `controller.status` не готов, показывает
-   `loadingBuilder`.
+5. **Загрузка.** Пока статические GPU-ресурсы движка не готовы или
+   `controller.status` не готов, показывает `loadingBuilder` и не строит
+   render-сцену (ожидает `initializeEngine()`). Если инициализация статических
+   ресурсов не удалась, ошибка уходит в `FlutterError.reportError`, а сцена не
+   строится; приложение может показать своё состояние ошибки и повторить
+   `initializeEngine()`.
 6. **Жизненный цикл.** Виджет не владеет контроллером и не освобождает
    его; контроллер живёт столько, сколько нужно приложению.
 7. **Снимок.** `Future<Uint8List> capture({double? pixelRatio})` отдаёт PNG
@@ -104,7 +108,8 @@ class SceneViewSpec {
 
   final int layerMask;
   final int order;                 // меньше — раньше; больше — поверх
-  final CameraController? camera;  // null — активная камера контроллера
+  final CameraController? camera;  // null — активная камера контроллера;
+                                    // иначе отдельная камера этого вида
 }
 ```
 
@@ -488,6 +493,8 @@ class BillboardBatchNode extends SceneNode {
   BillboardBatchNode({required int capacity, SceneTexture? atlas, BillboardFacing facing = BillboardFacing.spherical, SpriteBlendMode blendMode = SpriteBlendMode.opaque, int blendOrder = 0});
   void setInstance({required Vector3 center, required double width, required double height, double rotation = 0, int frame = 0, Vector3? velocity, Color? color});
   void commit();
+  // при facing == screenParallel общий yaw обновляется контроллером
+  // при повороте камеры, как у SpriteNode.billboard
 }
 
 class SkyboxNode extends SceneNode {

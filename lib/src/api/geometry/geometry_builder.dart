@@ -291,34 +291,34 @@ class GeometryBuilder {
     if (topCap) {
       _addQuadRaw(
         [
-          vm.Vector3(x0, y1, z0),
           vm.Vector3(x1, y1, z0),
-          vm.Vector3(x1, y1, z1),
+          vm.Vector3(x0, y1, z0),
           vm.Vector3(x0, y1, z1),
+          vm.Vector3(x1, y1, z1),
         ],
         vm.Vector3(0, 1, 0),
         [
-          vm.Vector2(0, sz),
           vm.Vector2(sx, sz),
-          vm.Vector2(sx, 0),
+          vm.Vector2(0, sz),
           vm.Vector2(0, 0),
+          vm.Vector2(sx, 0),
         ],
       );
     }
     if (bottomCap) {
       _addQuadRaw(
         [
-          vm.Vector3(x1, y0, z0),
           vm.Vector3(x0, y0, z0),
-          vm.Vector3(x0, y0, z1),
+          vm.Vector3(x1, y0, z0),
           vm.Vector3(x1, y0, z1),
+          vm.Vector3(x0, y0, z1),
         ],
         vm.Vector3(0, -1, 0),
         [
-          vm.Vector2(sx, 0),
           vm.Vector2(0, 0),
-          vm.Vector2(0, sz),
+          vm.Vector2(sx, 0),
           vm.Vector2(sx, sz),
+          vm.Vector2(0, sz),
         ],
       );
     }

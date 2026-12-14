@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "updated": "2026-09-14T04:38:17.371Z",
+  "updated": "2026-12-14T20:32:00.566661Z",
   "appVersion": "0.1.0+1",
-  "engineVersion": "0.1.0-dev.2",
-  "platform": "macOS · Metal",
+  "engineVersion": "0.1.0-dev.4",
+  "platform": "Windows · OpenGL ES",
   "checks": {
     "primitives_textured": {
       "status": "ok",
@@ -125,11 +125,11 @@
       "version": "app 0.1.0+1 · engine 0.1.0-dev.1 · commit неизвестно"
     },
     "picking_hit": {
-      "status": "issue",
-      "comment": "По расстоянию на экране не находит пол",
-      "updatedAt": "2026-09-13T10:03:25.378034Z",
+      "status": "ok",
+      "comment": "",
+      "updatedAt": "2026-12-14T20:31:03.903207Z",
       "phase": 2,
-      "version": "app 0.1.0+1 · engine 0.1.0-dev.1 · commit неизвестно"
+      "version": "app 0.1.0+1 · engine 0.1.0-dev.4 · commit неизвестно"
     },
     "screen_projection": {
       "status": "ok",
@@ -167,18 +167,18 @@
       "version": "app 0.1.0+1 · engine 0.1.0-dev.1 · commit неизвестно"
     },
     "weather_cave_draft": {
-      "status": "issue",
-      "comment": "Не движется.",
-      "updatedAt": "2026-09-13T10:05:35.579298Z",
+      "status": "ok",
+      "comment": "",
+      "updatedAt": "2026-12-14T20:32:00.566661Z",
       "phase": 2,
-      "version": "app 0.1.0+1 · engine 0.1.0-dev.1 · commit неизвестно"
+      "version": "app 0.1.0+1 · engine 0.1.0-dev.4 · commit неизвестно"
     },
     "particle_params": {
-      "status": "issue",
-      "comment": "Включаю запад. Дождь наклонен в правильну сторону. Но капли смещаются в сторону востока а не запада. Ветер должен сносить капли на запад если ветер западный.",
-      "updatedAt": "2026-09-13T10:07:22.980868Z",
+      "status": "ok",
+      "comment": "",
+      "updatedAt": "2026-12-14T20:31:52.164001Z",
       "phase": 2,
-      "version": "app 0.1.0+1 · engine 0.1.0-dev.1 · commit неизвестно"
+      "version": "app 0.1.0+1 · engine 0.1.0-dev.4 · commit неизвестно"
     },
     "fmat_effects": {
       "status": "ok",
@@ -2178,16 +2178,16 @@
           "at": "2026-09-14T04:38:17.371Z",
           "author": "agent",
           "kind": "reported",
-          "status": "open",
           "text": "Визуальный прогон новых фич: polyhedra_map отрисовался магентой — у фичи не был указан project: 'Pet', поэтому текстуры пола и стен не подключались (снимок poly_map.png).",
+          "status": "open",
           "version": "app 0.1.0+1 · engine 0.1.0-dev.2"
         },
         {
           "at": "2026-09-14T04:38:17.371Z",
           "author": "agent",
           "kind": "fixed",
-          "status": "fixed",
           "text": "Добавлен project: 'Pet'; повторный снимок poly_map_textured.png показывает текстуры пола и стен с повтором по длине/мировым координатам. Остальные четыре фичи группы отрисовались корректно (poly_all, poly_bake, poly_runtime, poly_select_faces/vertices).",
+          "status": "fixed",
           "version": "app 0.1.0+1 · engine 0.1.0-dev.2"
         }
       ]

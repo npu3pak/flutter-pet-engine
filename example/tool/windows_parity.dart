@@ -128,9 +128,9 @@ Future<void> main(List<String> args) async {
       },
     });
     var response = await completer.future.timeout(timeout);
-    // The Dart isolate registers its service extensions after
-    // initializeEngine(); on Windows the first shader warm-up can take a
-    // while, so wait for the extension instead of failing on the first try.
+    // AppShell registers the control extension during startup; on Windows
+    // the first frames and shader warm-up can take a while, so wait for the
+    // extension instead of failing on the first try.
     final start = DateTime.now();
     while ((response['error']?.toString() ?? '').contains(
       'method not available',
@@ -180,9 +180,7 @@ Future<void> main(List<String> args) async {
     await events.stream
         .firstWhere((e) => e['event'] == 'app.started')
         .timeout(const Duration(minutes: 5));
-    stdout.writeln('app.started; settling first frame');
-    // Let the first frame and the app's extension handler settle.
-    await Future<void>.delayed(const Duration(seconds: 6));
+    stdout.writeln('app.started; waiting for scenes on capture');
     for (final spec in specs) {
       final parts = spec.split(':');
       final feature = parts[0];

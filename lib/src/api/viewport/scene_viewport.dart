@@ -7,6 +7,7 @@ import 'package:flutter_scene/scene.dart' as fs;
 import 'package:vector_math/vector_math.dart' as vm;
 
 import '../../visual/screenshot.dart';
+import '../controllers/camera_controller.dart';
 import '../geometry/line_geometry.dart';
 import '../input/camera_input.dart';
 import '../input/scene_input.dart';
@@ -18,8 +19,9 @@ import 'scene_view_spec.dart';
 /// Prepares the engine's static render resources (the shader bundle).
 ///
 /// Geometry and materials can only be built after this completes; the
-/// viewport waits for it internally, but applications that build geometry
-/// before the first frame should await it themselves.
+/// viewport waits for it internally (showing its loading widget instead of
+/// building the scene), but applications that build geometry before the first
+/// frame should await it themselves.
 ///
 /// [lineWidthBackend] overrides the platform default for screen-pixel line
 /// widths (GPU shader on macOS/iOS/Android, CPU polyline on Windows/Linux);
@@ -91,11 +93,19 @@ class ForkSceneViewportBackend extends SceneViewportBackend {
   ForkSceneViewportBackend();
 
   final GlobalKey _boundaryKey = GlobalKey();
+  final Map<CameraController, _ViewCamera> _viewCameras = {};
 
   @override
   Widget build(BuildContext context, SceneViewportContext viewport) {
     final scene = viewport.controller.ensureRenderScene();
     final camera = viewport.controller.renderCamera;
+    final activeCustomCameras = <CameraController>{
+      for (final spec in viewport.views)
+        if (spec.camera != null) spec.camera!,
+    };
+    _viewCameras.removeWhere((controller, _) {
+      return !activeCustomCameras.contains(controller);
+    });
     return RepaintBoundary(
       key: _boundaryKey,
       child: fs.SceneView(
@@ -105,7 +115,12 @@ class ForkSceneViewportBackend extends SceneViewportBackend {
             : (_) => [
                 for (final spec in viewport.views)
                   fs.RenderView(
-                    camera: camera,
+                    camera: spec.camera == null
+                        ? camera
+                        : _viewCameras.putIfAbsent(
+                            spec.camera!,
+                            () => _ViewCamera(spec.camera!),
+                          ),
                     layerMask: spec.layerMask,
                     order: spec.order,
                   ),
@@ -126,6 +141,65 @@ class ForkSceneViewportBackend extends SceneViewportBackend {
       pixelRatio ?? viewport.pixelRatio,
     );
     return bytes ?? Uint8List(0);
+  }
+}
+
+/// A fork camera backed by an engine [CameraController] for a non-default
+/// [SceneViewSpec.camera]. It reads the controller's live pose/projection on
+/// every frame so an externally animated view camera keeps tracking.
+class _ViewCamera extends fs.Camera {
+  _ViewCamera(CameraController controller)
+    : _controller = controller,
+      _projection = _ViewCameraProjection(controller);
+
+  final CameraController _controller;
+  final _ViewCameraProjection _projection;
+
+  vm.Matrix4 get _matrix =>
+      SceneController.cameraControllerMatrix(_controller) ??
+      vm.Matrix4.identity();
+
+  @override
+  vm.Vector3 get position => _matrix.getTranslation();
+
+  @override
+  vm.Vector3 get forward => vm.Vector3(
+    _matrix.storage[8],
+    _matrix.storage[9],
+    _matrix.storage[10],
+  ).normalized();
+
+  @override
+  vm.Vector3 get up => vm.Vector3(
+    _matrix.storage[4],
+    _matrix.storage[5],
+    _matrix.storage[6],
+  ).normalized();
+
+  @override
+  fs.CameraProjection get projection => _projection;
+
+  @override
+  vm.Matrix4 getViewMatrix() {
+    final view = vm.Matrix4.identity();
+    view.copyInverse(_matrix);
+    return view;
+  }
+}
+
+class _ViewCameraProjection extends fs.CameraProjection {
+  _ViewCameraProjection(this._controller);
+
+  final CameraController _controller;
+
+  @override
+  vm.Matrix4 getProjectionMatrix(double aspectRatio, {vm.Vector2? jitter}) {
+    final projection = _controller.projection;
+    return fs.PerspectiveProjection(
+      fovRadiansY: projection.fovY,
+      near: projection.near,
+      far: projection.far,
+    ).getProjectionMatrix(aspectRatio, jitter: jitter);
   }
 }
 
@@ -237,6 +311,8 @@ class SceneViewportState extends State<SceneViewport>
   int _downButtons = 0;
   Size _size = Size.zero;
   double _pixelRatio = 1.0;
+  bool _waitingForEngineResources = false;
+  Object? _engineResourcesError;
 
   @override
   void initState() {
@@ -247,6 +323,35 @@ class SceneViewportState extends State<SceneViewport>
       _ticker.start();
     }
     widget.controller.addListener(_onControllerChanged);
+    if (_backend is ForkSceneViewportBackend &&
+        !fs.Scene.isReadyToRender) {
+      _waitingForEngineResources = true;
+      _watchEngineResources();
+    }
+  }
+
+  Future<void> _watchEngineResources() async {
+    try {
+      await fs.Scene.initializeStaticResources();
+    } catch (error, stack) {
+      if (mounted) {
+        setState(() => _engineResourcesError = error);
+      }
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stack,
+          library: 'pet_engine',
+          context: ErrorDescription(
+            'while initializing the engine static resources a SceneViewport '
+            'needs before building its scene',
+          ),
+        ),
+      );
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _waitingForEngineResources = false);
   }
 
   @override
@@ -366,11 +471,15 @@ class SceneViewportState extends State<SceneViewport>
 
         final status = widget.controller.status;
         final showLoading =
-            status.phase != SceneLoadPhase.idle &&
-            !status.isReady &&
-            !status.hasError;
-
-        final scene = _backend.build(context, _context);
+            _waitingForEngineResources ||
+            _engineResourcesError != null ||
+            (status.phase != SceneLoadPhase.idle &&
+                !status.isReady &&
+                !status.hasError);
+        final scene = _waitingForEngineResources ||
+                _engineResourcesError != null
+            ? const SizedBox.expand()
+            : _backend.build(context, _context);
         final skybox = widget.controller.skybox;
         return Listener(
           behavior: HitTestBehavior.translucent,

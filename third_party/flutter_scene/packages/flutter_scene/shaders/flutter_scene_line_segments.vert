@@ -45,6 +45,7 @@ void main() {
   // ribbon always faces the camera. A segment pointing at the eye (or a
   // degenerate segment) collapses the cross product; it stays a hairline.
   vec3 dir = world_end - world_start;
+  vec3 to_camera = frame_info.camera_position.xyz - pos;
   vec3 view = DirectionToViewer(frame_info.camera_transform,
                                 frame_info.camera_position.xyz, pos);
   vec3 perp = cross(dir, view);
@@ -62,7 +63,14 @@ void main() {
     // Screen-space mode: the world-space width grows linearly with the
     // distance from the camera, so the ribbon covers a constant pixel
     // count. params.z is the world size of one pixel at distance 1.
-    half_width = frame_info.params.y * 0.5 * frame_info.params.z * length(view);
+    // DirectionToViewer is unit length, so recover the perspective distance
+    // from the raw camera vector. Orthographic views have a fixed world scale.
+    float view_distance =
+        CameraTransformIsOrthographic(frame_info.camera_transform)
+            ? 1.0
+            : length(to_camera);
+    half_width =
+        frame_info.params.y * 0.5 * frame_info.params.z * view_distance;
   }
   pos += perp * (half_width * corner.y);
 

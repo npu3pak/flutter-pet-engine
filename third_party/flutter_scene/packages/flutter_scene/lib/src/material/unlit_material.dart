@@ -78,10 +78,13 @@ class UnlitMaterial extends Material {
   @override
   bool isOpaque() {
     // BLEND always goes through the translucent pass. OPAQUE and MASK are
-    // drawn in the opaque pass (MASK relies on the coverage pre-draw); a
-    // sub-1 baseColorFactor alpha still forces the translucent pass so
-    // directly-constructed translucent materials keep working.
+    // drawn in the opaque pass (MASK relies on the coverage pre-draw and tests
+    // the texture/factor alpha through alphaCutoff, so a sub-1 factor must not
+    // divert it to the translucent pass). A sub-1 baseColorFactor alpha on an
+    // OPAQUE material still forces the translucent pass so directly-constructed
+    // translucent materials keep working.
     if (alphaMode == AlphaMode.blend) return false;
+    if (alphaMode == AlphaMode.mask) return true;
     return baseColorFactor.a >= 1.0;
   }
 

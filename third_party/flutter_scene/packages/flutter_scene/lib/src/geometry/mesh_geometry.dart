@@ -1044,6 +1044,10 @@ class GeometryBuilder {
   /// The number of triangles added so far.
   int get triangleCount => _indices.length ~/ 3;
 
+  /// The triangle index buffer accumulated so far (read-only). Useful for
+  /// pure-Dart winding tests without a GPU context.
+  List<int> get indices => List.unmodifiable(_indices);
+
   /// Sets the normal applied to vertices added after this call.
   ///
   /// Authoring any normal opts the whole mesh out of generated normals;

@@ -194,6 +194,84 @@ void main() {
     );
   });
 
+  test('spec-gloss is accepted as a required extension', () {
+    final gltf = parseGltfJson(<String, Object?>{
+      'extensionsUsed': ['KHR_materials_pbrSpecularGlossiness'],
+      'extensionsRequired': ['KHR_materials_pbrSpecularGlossiness'],
+      'materials': [
+        <String, Object?>{
+          'extensions': <String, Object?>{
+            'KHR_materials_pbrSpecularGlossiness': <String, Object?>{},
+          },
+        },
+      ],
+    });
+    expect(gltf.materials.single.pbrSpecularGlossiness, isNotNull);
+  });
+
+  test('spec-gloss fallback matches in runtime and offline emitter', () {
+    final gltf = parseGltfJson(<String, Object?>{
+      'materials': [
+        <String, Object?>{
+          'name': 'SG',
+          'extensions': <String, Object?>{
+            'KHR_materials_pbrSpecularGlossiness': <String, Object?>{
+              'diffuseFactor': <double>[0.2, 0.4, 0.6, 0.8],
+              'specularFactor': <double>[0.1, 0.2, 0.3],
+              'glossinessFactor': 0.75,
+            },
+          },
+        },
+      ],
+    });
+    final descriptor = physicalMaterialDescriptor(
+      gltf.materials.single,
+      const [],
+    );
+    expect(descriptor.baseColor, Vector4(0.2, 0.4, 0.6, 0.8));
+    expect(descriptor.metallic, 0.0);
+    expect(descriptor.roughness, closeTo(0.25, 1e-9));
+    expect(descriptor.specularColor, Vector4(0.1, 0.2, 0.3, 1.0));
+
+    final document = buildSceneDocument(gltf, Uint8List(0));
+    final material = document.resources.values
+        .whereType<scene_doc.MaterialResource>()
+        .single;
+    expect(material.type, 'physical');
+    expect(
+      (material.properties['roughness'] as scene_doc.DoubleValue).value,
+      closeTo(0.25, 1e-9),
+    );
+    final specularColor =
+        material.properties['specularColor'] as scene_doc.ColorValue;
+    expect(specularColor.r, closeTo(0.1, 1e-9));
+    expect(specularColor.g, closeTo(0.2, 1e-9));
+    expect(specularColor.b, closeTo(0.3, 1e-9));
+  });
+
+  test('runtime spec-gloss carries its specular glossiness texture', () {
+    final gltf = parseGltfJson(<String, Object?>{
+      'materials': [
+        <String, Object?>{
+          'extensions': <String, Object?>{
+            'KHR_materials_pbrSpecularGlossiness': <String, Object?>{
+              'specularGlossinessTexture': <String, Object?>{
+                'index': 0,
+                'texCoord': 1,
+              },
+            },
+          },
+        },
+      ],
+      'textures': [<String, Object?>{}],
+    });
+    final descriptor = physicalMaterialDescriptor(
+      gltf.materials.single,
+      const [],
+    );
+    expect(descriptor.specularColorTexture.texCoord, 1);
+  });
+
   test('runtime import uses the same scene-native descriptor', () {
     final gltf = parseGltfJson(_extensionDocument());
     final descriptor = physicalMaterialDescriptor(

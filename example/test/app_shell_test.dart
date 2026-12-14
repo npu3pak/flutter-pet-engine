@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:example/src/features/feature_registry.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +9,44 @@ import 'test_helpers/test_app.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('shows engine loading state and then the workspace', (
+    tester,
+  ) async {
+    final engineReady = Completer<void>();
+    final features = [testFeature(id: 'a')];
+    await pumpShell(
+      tester,
+      features: features,
+      engineReady: engineReady.future,
+    );
+    expect(find.text('Загрузка ресурсов движка…'), findsOneWidget);
+
+    engineReady.complete();
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('nav-about')), findsOneWidget);
+  });
+
+  testWidgets('shows an engine initialization error with retry', (
+    tester,
+  ) async {
+    final engineReady = Completer<void>();
+    final features = [testFeature(id: 'a')];
+    await pumpShell(
+      tester,
+      features: features,
+      engineReady: engineReady.future,
+    );
+    engineReady.completeError(StateError('shader bundle missing'));
+    await tester.pump();
+    await tester.pump();
+    expect(
+      find.text('Не удалось загрузить ресурсы движка'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('engine-retry')), findsOneWidget);
+  });
 
   testWidgets('левая панель показывает группы и пункты каталога', (
     tester,

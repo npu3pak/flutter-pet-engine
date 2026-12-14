@@ -135,5 +135,36 @@ void main() {
       expect(node.engine.raw.children, contains(root));
       node.dispose();
     });
+
+    test('propagates layer and highlight through the baked tree', () {
+      final root = Node(name: 'level-root');
+      final element = Node(name: 'obj:house');
+      root.add(element);
+      final result = LevelBakeResult(
+        root: root,
+        nodes: {'house': element},
+        stats: const LevelBakeStats(
+          elements: 1,
+          mergedMeshes: 0,
+          batchMeshes: 0,
+          separateNodes: 1,
+          vertices: 0,
+          triangles: 0,
+        ),
+        buildTime: Duration.zero,
+      );
+      final highlight = vm.Vector4(0.25, 0.5, 1, 1);
+      final node = LevelNode(id: 'level', result: result, layer: 3)
+        ..highlightColor = highlight;
+      node.syncToEngine();
+      expect(root.layers, 3);
+      expect(element.layers, 3);
+      expect(root.highlightColor, highlight);
+      expect(element.highlightColor, highlight);
+
+      node.layer = 7;
+      expect(element.layers, 7);
+      node.dispose();
+    });
   });
 }

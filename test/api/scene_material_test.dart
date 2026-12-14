@@ -112,6 +112,22 @@ void main() {
       copy.dispose();
       material.dispose();
     });
+
+    test('mask with sub-1 base alpha stays in the opaque pass', () {
+      final unlit = SceneMaterial.unlit(
+        color: const Color(0x80FFFFFF),
+        alphaMode: SceneAlphaMode.mask,
+      );
+      expect((unlit.raw as fs.UnlitMaterial).isOpaque(), isTrue);
+      unlit.dispose();
+
+      final pbr = SceneMaterial.pbr(
+        color: const Color(0x80FFFFFF),
+        alphaMode: SceneAlphaMode.mask,
+      );
+      expect((pbr.raw as fs.PhysicallyBasedMaterial).isOpaque(), isTrue);
+      pbr.dispose();
+    });
   });
 
   group('ShaderLibrary', () {

@@ -1,6 +1,7 @@
 import 'package:flutter_scene/scene.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vector_math/vector_math.dart' show Vector4;
 
 // Coverage for the fork's unlit MASK alpha mode and the two-sided culling it
 // enables. Cutout walls (gates, open doors, fences) stay in the opaque pass
@@ -18,6 +19,14 @@ void main() {
 
     test('mask is drawn in the opaque pass and depth-masked', () {
       final material = UnlitMaterial()..alphaMode = AlphaMode.mask;
+      expect(material.isOpaque(), isTrue);
+      expect(material.depthAlphaMasked, isTrue);
+    });
+
+    test('mask with sub-1 base alpha stays opaque', () {
+      final material = UnlitMaterial()
+        ..alphaMode = AlphaMode.mask
+        ..baseColorFactor = Vector4(1, 1, 1, 0.5);
       expect(material.isOpaque(), isTrue);
       expect(material.depthAlphaMasked, isTrue);
     });

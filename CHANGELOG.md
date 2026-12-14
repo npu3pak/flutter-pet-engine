@@ -24,6 +24,17 @@
 - **API/рантайм:** обработка ошибки `initializeStaticResources`, новый
   alpha-masked depth pre-draw, `BillboardGeometry.scaleSizesWithNode`,
   выбор бэкенда Metal/Vulkan/GLES на актуальном `flutter_gpu`.
+- **Исправления аудита декабря 2026:** пиксельная толщина линий на
+  shader-бэкенде; синхронизация поддерева камеры и ранних источников света;
+  внешние нормали цилиндров/конусов и намотка крышек/вертикальных квадов;
+  клонирование вариантов `.fmat` и hot-reload инстансов; готовность
+  `SceneViewport` до сборки сцены и обработка ошибок инициализации в
+  example; parity-инструмент в profile; unlit/PBR MASK с альфой < 1 и
+  display-referred; освобождение `fs.Scene`; `fogStartOverride` physical-PBR;
+  авто-yaw `SpriteFieldNode`/`BillboardBatch`; единый glTF spec-gloss
+  fallback; `SceneViewSpec.camera`; layer/highlight внутренних нод
+  механизмов; guard `reloadResources` после dispose; null-guard Windows
+  `WM_FONTCHANGE`.
 
 ## 0.1.0-dev.3
 

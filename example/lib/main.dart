@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:pet_engine/pet_engine.dart';
 
@@ -15,15 +13,17 @@ import 'src/stress_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Start static GPU resource loading without blocking the first Flutter
-  // frame; SceneViewport shows its loading indicator until the scene can
-  // render. Blocking runApp here froze the UI on slow Windows shader warm-ups.
-  unawaited(initializeEngine());
+  // frame; AppShell shows a loading/error state until the engine is ready,
+  // and SceneViewport gates its scene build on the same readiness. Blocking
+  // runApp here froze the UI on slow Windows shader warm-ups.
+  final engineReady = initializeEngine();
   FrameStatsLogger.start();
   final paths = AppPaths.resolve();
   runApp(
     DemoApp(
       paths: paths,
       info: AppInfo.collect(paths: paths),
+      engineReady: engineReady,
     ),
   );
 }
@@ -40,10 +40,15 @@ class DemoApp extends StatelessWidget {
     this.stressRunner,
     this.screenshotSaver,
     this.screenshotCapture,
+    this.engineReady,
   });
 
   final AppPaths paths;
   final AppInfo info;
+
+  /// The in-flight static GPU resource load started by `main`; null in tests
+  /// that provide a fake host and do not need GPU resources.
+  final Future<void>? engineReady;
 
   /// Хост сцены; в тестах подставляется заглушка без видеокарты.
   final SceneHost? host;
@@ -80,6 +85,7 @@ class DemoApp extends StatelessWidget {
         stressRunner: stressRunner,
         screenshotSaver: screenshotSaver,
         screenshotCapture: screenshotCapture,
+        engineReady: engineReady,
       ),
     );
   }

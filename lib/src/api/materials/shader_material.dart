@@ -46,14 +46,8 @@ typedef ShaderMaterialLoader = Future<PreprocessedMaterial> Function(
 /// One [ShaderMaterialInstance] belongs to one visual object; assigning the
 /// same instance to several objects would leak parameter values between them.
 class ShaderMaterial {
-  ShaderMaterial._({
-    required this.name,
-    required this.sourcePath,
-    required PreprocessedMaterial template,
-  }) : _template = template {
-    final parsed = _parseSchema(template);
-    _schema = parsed.parameters;
-    _defaults = parsed.defaults;
+  ShaderMaterial._(this.name, this.sourcePath, this._template) {
+    _syncSchema();
   }
 
   /// The material name (the `.fmat` file stem).
@@ -63,33 +57,46 @@ class ShaderMaterial {
   final String sourcePath;
 
   final PreprocessedMaterial _template;
-  late final List<ShaderParameter> _schema;
-  late final Map<String, Object?> _defaults;
+  Map<String, Object?>? _schemaMetadata;
+  List<ShaderParameter> _schema = const [];
+  Map<String, Object?> _defaults = const {};
+
+  void _syncSchema() {
+    final metadata = _template.metadata;
+    if (identical(metadata, _schemaMetadata)) return;
+    _schemaMetadata = metadata;
+    final parsed = _parseSchema(metadata);
+    _schema = parsed.parameters;
+    _defaults = parsed.defaults;
+  }
 
   /// The declared parameters (uniform block first, then samplers).
-  List<ShaderParameter> get parameters => List.unmodifiable(_schema);
+  List<ShaderParameter> get parameters {
+    _syncSchema();
+    return List.unmodifiable(_schema);
+  }
 
   /// The engine-internal compiled material. Plumbing only.
   PreprocessedMaterial get raw => _template;
 
   /// The default value declared for [name], or null.
-  Object? defaultValue(String name) => _defaults[name];
+  Object? defaultValue(String name) {
+    _syncSchema();
+    return _defaults[name];
+  }
 
   /// Creates an independent instance with its own parameter values.
   ShaderMaterialInstance instance() {
-    final material = PreprocessedMaterial(
-      fragmentShader: _template.fragmentShader,
-      metadata: _template.metadata,
-      vertexShaders: _template.vertexShaders,
-    );
-    return ShaderMaterialInstance._(material, _defaults);
+    _syncSchema();
+    final material = instantiateFmatMaterial(_template);
+    return ShaderMaterialInstance._(material, this);
   }
 
   static ({List<ShaderParameter> parameters, Map<String, Object?> defaults})
-  _parseSchema(PreprocessedMaterial material) {
+  _parseSchema(Map<String, Object?> metadata) {
     final out = <ShaderParameter>[];
     final defaults = <String, Object?>{};
-    for (final raw in (material.metadata['parameters'] as List?) ?? const []) {
+    for (final raw in (metadata['parameters'] as List?) ?? const []) {
       final entry = (raw as Map).cast<String, Object?>();
       final name = entry['name'] as String?;
       final type = _typeOf(entry['type'] as String?);
@@ -98,7 +105,7 @@ class ShaderMaterial {
       defaults[name] = value;
       out.add(ShaderParameter(name: name, type: type, defaultValue: value));
     }
-    for (final raw in (material.metadata['samplers'] as List?) ?? const []) {
+    for (final raw in (metadata['samplers'] as List?) ?? const []) {
       final entry = (raw as Map).cast<String, Object?>();
       final name = entry['name'] as String?;
       if (name == null) continue;
@@ -158,13 +165,12 @@ class ShaderMaterial {
 
 /// A live parameter block of a [ShaderMaterial]: one visual object's values.
 class ShaderMaterialInstance {
-  ShaderMaterialInstance._(this.raw, Map<String, Object?> defaults)
-    : _defaults = defaults;
+  ShaderMaterialInstance._(this.raw, this._owner);
 
   /// The compiled material this instance drives. Plumbing only.
   final PreprocessedMaterial raw;
 
-  final Map<String, Object?> _defaults;
+  final ShaderMaterial _owner;
 
   /// Sets a `float` parameter.
   void setFloat(String name, double value) =>
@@ -208,7 +214,7 @@ class ShaderMaterialInstance {
   Object? get(String name) {
     final assigned = raw.parameters.assignedValues[name];
     if (assigned != null) return assigned;
-    return _defaults[name];
+    return _owner.defaultValue(name);
   }
 
   static TextureSampling _samplingOf(SceneTextureFilter filter) =>
@@ -250,11 +256,7 @@ class ShaderLibrary {
     if (cached != null) return cached;
     try {
       final raw = await _loader(assetPath);
-      final material = ShaderMaterial._(
-        name: _stemOf(assetPath),
-        sourcePath: assetPath,
-        template: raw,
-      );
+      final material = ShaderMaterial._(_stemOf(assetPath), assetPath, raw);
       _materials[assetPath] = material;
       _failed.remove(assetPath);
       return material;

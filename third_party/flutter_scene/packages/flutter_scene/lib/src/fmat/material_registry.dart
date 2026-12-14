@@ -267,6 +267,11 @@ final class FmatMaterialRegistry {
       (entry) => shaderLibrary[entry],
     );
     _fmatSourcePaths[material] = sourcePath;
+    _fmatReloadRegistrations[material] = (
+      sidecarAssetKey: index.sidecarAssetKey,
+      shaderBundleAssetKey: index.shaderBundleAssetKey,
+      entryName: resolution.entry.entryName,
+    );
     // Track for in-place hot reload: a `.fmat` edit refreshes this material
     // from its regenerated sidecar without rebuilding the scene. Debug-only.
     HotReloadCoordinator.instance.registerFmat(
@@ -400,6 +405,29 @@ final class FmatMaterialRegistry {
 /// provenance-aware tooling (the scene serializer) can recover where a live
 /// instance came from.
 final Expando<String> _fmatSourcePaths = Expando('fmat source path');
+
+final Expando<({String sidecarAssetKey, String shaderBundleAssetKey, String entryName})>
+_fmatReloadRegistrations = Expando('fmat reload registration');
+
+/// Creates an independent instance of a loaded `.fmat` [template] with all of
+/// its shader variants intact, and registers the copy for in-place hot reload
+/// under the template's sidecar/bundle/entry (when the template came from the
+/// registry). Used by pet_engine's `ShaderMaterial.instance()`.
+PreprocessedMaterial instantiateFmatMaterial(PreprocessedMaterial template) {
+  final instance = template.copyForInstance();
+  final source = _fmatSourcePaths[template];
+  if (source != null) _fmatSourcePaths[instance] = source;
+  final registration = _fmatReloadRegistrations[template];
+  if (registration != null) {
+    HotReloadCoordinator.instance.registerFmat(
+      instance,
+      sidecarAssetKey: registration.sidecarAssetKey,
+      shaderBundleAssetKey: registration.shaderBundleAssetKey,
+      entryName: registration.entryName,
+    );
+  }
+  return instance;
+}
 
 /// The `.fmat` source path [materialOrSky] was loaded from through the
 /// registry (`loadFmatMaterial` / `loadFmatSky`), or null for hand-built

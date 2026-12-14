@@ -96,8 +96,15 @@ abstract class SceneNode extends ChangeNotifier {
     if (_layer == value) return;
     _layer = value;
     engine.raw.layers = value;
+    syncEnginePresentation();
     _changed();
   }
+
+  /// Applies this node's [layer] and [highlightColor] to internal engine nodes
+  /// a subclass owns separately from [engine.raw]. Called when either property
+  /// changes; subclasses with wrapper nodes also call it after creating them.
+  @protected
+  void syncEnginePresentation() {}
 
   SceneNodeHost? _host;
 
@@ -148,6 +155,7 @@ abstract class SceneNode extends ChangeNotifier {
   set highlightColor(vm.Vector4? value) {
     if (engine.highlightColor == value) return;
     engine.highlightColor = value;
+    syncEnginePresentation();
     _changed();
   }
 

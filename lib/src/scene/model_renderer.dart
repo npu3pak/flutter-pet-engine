@@ -1,5 +1,7 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_scene/scene.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
@@ -690,6 +692,52 @@ class ModelRenderer {
   final Set<String> _gltfUsedKeys = {};
 
   ModelData? get model => _model;
+
+  /// Test seam: the solid render parts of [obj] without building GPU
+  /// materials or nodes.
+  @visibleForTesting
+  List<SolidPart> debugSolidParts(ModelObject obj) => _solidParts(obj);
+
+  /// Test seam: packed vertices and triangle indices of the cylinder side
+  /// without uploading GPU geometry.
+  @visibleForTesting
+  ({Uint8List vertices, List<int> indices}) debugCylinderSideData(
+    ModelObject obj,
+  ) {
+    final bottomR = obj.dim('bottomR', 0.25);
+    final topR = obj.dim('topR', bottomR);
+    final h = obj.dim('h', 1);
+    final segments = obj.dim('segments', 16).clamp(3, 64).toInt();
+    final b = _cylinderSideBuilder(
+      bottomR,
+      topR,
+      h,
+      segments,
+      _uvSpec(obj, forObject: true),
+      flip: stripFlipFor(sideFor(obj, 'side')),
+    );
+    return (vertices: b.packVertices(), indices: b.indices);
+  }
+
+  /// Test seam: packed vertices and triangle indices of a cylinder cap
+  /// without uploading GPU geometry.
+  @visibleForTesting
+  ({Uint8List vertices, List<int> indices}) debugCylinderCapData(
+    ModelObject obj, {
+    required bool top,
+  }) {
+    final bottomR = obj.dim('bottomR', 0.25);
+    final radius = top ? obj.dim('topR', bottomR) : bottomR;
+    final segments = obj.dim('segments', 16).clamp(3, 64).toInt();
+    final faceKey = top ? '+y' : '-y';
+    final b = _discBuilder(
+      radius,
+      segments,
+      flip: capFlipFor(sideFor(obj, faceKey), faceKey),
+      normal: vm.Vector3(0, top ? 1 : -1, 0),
+    );
+    return (vertices: b.packVertices(), indices: b.indices);
+  }
 
   void rebuild(ModelData model) {
     _model = model;
@@ -1876,7 +1924,12 @@ class ModelRenderer {
       final capFlip = capFlipFor(sideFor(obj, '-y'), '-y');
       parts.add(SolidPart(
         '-y',
-        _discGeometry(bottomR, segments, flip: capFlip),
+        _discGeometry(
+          bottomR,
+          segments,
+          flip: capFlip,
+          normal: vm.Vector3(0, -1, 0),
+        ),
         offset: vm.Vector3(0, 0, 0),
       ));
     }
@@ -1884,7 +1937,12 @@ class ModelRenderer {
       final capFlip = capFlipFor(sideFor(obj, '+y'), '+y');
       parts.add(SolidPart(
         '+y',
-        _discGeometry(topR, segments, flip: capFlip),
+        _discGeometry(
+          topR,
+          segments,
+          flip: capFlip,
+          normal: vm.Vector3(0, 1, 0),
+        ),
         offset: vm.Vector3(0, h, 0),
       ));
     }
@@ -1903,6 +1961,23 @@ class ModelRenderer {
   /// the tileScale (2π·maxR/tileScale around, h/tileScale tall) — the
   /// material's stretch setting would warp the wrapped image.
   Geometry _cylinderSideGeometry(
+    double bottomR,
+    double topR,
+    double h,
+    int segments,
+    _UvSpec uv, {
+    required bool flip,
+  }) =>
+      _cylinderSideBuilder(
+        bottomR,
+        topR,
+        h,
+        segments,
+        uv,
+        flip: flip,
+      ).build();
+
+  GeometryBuilder _cylinderSideBuilder(
     double bottomR,
     double topR,
     double h,
@@ -1936,9 +2011,11 @@ class ModelRenderer {
     final n0 = segments + 1;
     for (var s = 0; s < segments; s++) {
       final i = s, j = s + 1;
-      // Quad (b_i, b_j, t_j, t_i) wound so the outward normal = (p1−p0)×(p2−p0).
+      // Quad (b_i, b_j, t_j, t_i) with the semantic outward radial normal.
+      // The index winding below still uses `flip` for inner faces; the
+      // stored normal stays outward like every other face part.
       final p0 = ring[i], p1 = ring[j], p2 = ring[n0 + j];
-      final nrm = (p1 - p0).cross(p2 - p0).normalized();
+      final nrm = (p2 - p0).cross(p1 - p0).normalized();
       // v = 1 on the bottom ring, v = 0 on the top (upright textures).
       final (bu0, bv0) = uv.transform(sideRingU(i, segments, bottomRatio) * uScale, vScale);
       final (bu1, bv1) = uv.transform(sideRingU(j, segments, bottomRatio) * uScale, vScale);
@@ -1958,14 +2035,27 @@ class ModelRenderer {
         b.addTriangle(base, base + 3, base + 2);
       }
     }
-    return b.build();
+    return b;
   }
 
-  /// A flat disc facing +Y, centered on the origin (wound CCW from +Y,
-  /// or reversed when [flip]).
-  Geometry _discGeometry(double radius, int segments, {required bool flip}) {
+  /// A flat disc centered on the origin with the semantic cap [normal]
+  /// (wound CCW from [normal], or reversed when [flip]).
+  Geometry _discGeometry(
+    double radius,
+    int segments, {
+    required bool flip,
+    required vm.Vector3 normal,
+  }) =>
+      _discBuilder(radius, segments, flip: flip, normal: normal).build();
+
+  GeometryBuilder _discBuilder(
+    double radius,
+    int segments, {
+    required bool flip,
+    required vm.Vector3 normal,
+  }) {
     final b = GeometryBuilder();
-    b.normal(vm.Vector3(0, 1, 0));
+    b.normal(normal);
     b.texCoord(vm.Vector2(0.5, 0.5)).addVertex(vm.Vector3(0, 0, 0));
     for (var s = 0; s <= segments; s++) {
       final theta = 2 * math.pi * s / segments;
@@ -1980,7 +2070,7 @@ class ModelRenderer {
         b.addTriangle(0, s + 2, s + 1);
       }
     }
-    return b.build();
+    return b;
   }
 
   /// Builds a quad with UVs 0..1 (scaled by [uv]); corners are ordered

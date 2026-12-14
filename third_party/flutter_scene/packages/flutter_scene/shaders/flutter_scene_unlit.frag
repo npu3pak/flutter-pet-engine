@@ -62,9 +62,16 @@ void main() {
   float alpha = base.a * vertex_color.a * frag_info.color.a;
   // MASK alpha mode: the cutout comes from the opaque pass's coverage
   // pre-draw (bound via Material.bindDepthAlphaMask), so the color pass never
-  // discards and renders covered fragments fully opaque.
+  // discards and renders covered fragments fully opaque. Display-referred
+  // surfaces bypass that pre-draw, so they emit zero premultiplied coverage
+  // below the cutoff instead (the composite then leaves the target untouched).
   if (frag_info.alpha_mode == 1.0) {
-    alpha = 1.0;
+    if (display_referred && alpha < frag_info.alpha_cutoff) {
+      rgb = vec3(0.0);
+      alpha = 0.0;
+    } else {
+      alpha = 1.0;
+    }
   }
   // Unlit has no environment bound, so pass the flat fog color as the sky color;
   // the sky-color mix in ApplyFog is then inert (sky-colored fog is a lit-path

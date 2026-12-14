@@ -1596,6 +1596,7 @@ class PhysicallyBasedMaterial extends Material {
         ..modelScaleX = modelScaleX
         ..modelScaleY = modelScaleY
         ..modelScaleZ = modelScaleZ
+        ..fogStartOverride = fogStartOverride
         ..environment = environment;
       prepared.bind(pass, transientsBuffer, lighting);
       return;
@@ -1850,11 +1851,13 @@ class PhysicallyBasedMaterial extends Material {
   @override
   bool isOpaque() {
     // BLEND always goes through the translucent pass. OPAQUE and MASK
-    // are drawn in the opaque pass (MASK relies on the shader's
-    // alpha-test discard); a sub-1 baseColorFactor alpha still forces
-    // the translucent pass so directly-constructed translucent
-    // materials keep working without an explicit alpha mode.
+    // are drawn in the opaque pass (MASK relies on the coverage pre-draw and
+    // tests alpha through alphaCutoff, so a sub-1 factor must not divert it to
+    // the translucent pass). A sub-1 baseColorFactor alpha on an OPAQUE
+    // material still forces the translucent pass so directly-constructed
+    // translucent materials keep working without an explicit alpha mode.
     if (transmission > 0.0 || alphaMode == AlphaMode.blend) return false;
+    if (alphaMode == AlphaMode.mask) return true;
     return baseColorFactor.a >= 1.0;
   }
 }

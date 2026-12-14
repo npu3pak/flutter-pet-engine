@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_scene/scene.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
@@ -25,6 +26,10 @@ class PrimitiveBatch {
 
   /// The number of triangles added so far.
   int get triangleCount => _builder.triangleCount;
+
+  /// Test seam: the accumulated triangle indices (pure, no GPU context).
+  @visibleForTesting
+  List<int> get debugIndices => _builder.indices;
 
   /// Builds and GPU-uploads the accumulated geometry.
   EngineGeometry build() => EngineGeometry.wrap(_builder.build());
@@ -163,8 +168,8 @@ class PrimitiveBatch {
         ..texCoord(vm.Vector2(u1, v0)).addVertex(vm.Vector3(along1, y0, plane))
         ..texCoord(vm.Vector2(u1, v1)).addVertex(vm.Vector3(along1, y1, plane))
         ..texCoord(vm.Vector2(u0, v1)).addVertex(vm.Vector3(along0, y1, plane))
-        ..addTriangle(base, base + 2, base + 1)
-        ..addTriangle(base, base + 3, base + 2);
+        ..addTriangle(base, base + 1, base + 2)
+        ..addTriangle(base, base + 2, base + 3);
     } else {
       _builder
           .normal(vm.Vector3(1, 0, 0))
@@ -204,8 +209,8 @@ class PrimitiveBatch {
             .addVertex(vm.Vector3(lx + width / 2, ly + height / 2, lz))
         ..texCoord(vm.Vector2(uMin, vMin))
             .addVertex(vm.Vector3(lx - width / 2, ly + height / 2, lz))
-        ..addTriangle(base, base + 2, base + 1)
-        ..addTriangle(base, base + 3, base + 2);
+        ..addTriangle(base, base + 1, base + 2)
+        ..addTriangle(base, base + 2, base + 3);
     } else {
       _builder
           .normal(vm.Vector3(1, 0, 0))

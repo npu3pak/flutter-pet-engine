@@ -20,8 +20,10 @@ Future<Material> buildMaterial(
   if (gm.unlit) {
     final m = UnlitMaterial();
     m.name = gm.name ?? '';
-    final pbr =
-        gm.pbrMetallicRoughness ?? _fromSpecGloss(gm.pbrSpecularGlossiness);
+    final specGloss = gm.pbrMetallicRoughness == null
+        ? convertSpecGloss(gm.pbrSpecularGlossiness)
+        : null;
+    final pbr = gm.pbrMetallicRoughness ?? specGloss?.metallicRoughness;
     if (pbr != null) {
       m.baseColorFactor = _vec4(pbr.baseColorFactor);
       final t = _resolveTexture(pbr.baseColorTexture, textures);
@@ -37,32 +39,24 @@ Future<Material> buildMaterial(
   );
 }
 
-/// Converts a spec-gloss material into the engine's metallic-roughness
-/// model: diffuse becomes the base color, metals are absent (metallic 0) and
-/// glossiness inverts into roughness. (pet_engine fork.)
-GltfPbrMetallicRoughness? _fromSpecGloss(GltfPbrSpecularGlossiness? sg) {
-  if (sg == null) return null;
-  return GltfPbrMetallicRoughness(
-    baseColorFactor: sg.diffuseFactor,
-    baseColorTexture: sg.diffuseTexture,
-    metallicFactor: 0.0,
-    roughnessFactor: (1.0 - sg.glossinessFactor).clamp(0.0, 1.0),
-  );
-}
-
 /// Normalizes a glTF material into scene-native physical properties.
 PhysicalMaterialDescriptor physicalMaterialDescriptor(
   GltfMaterial material,
   List<Texture2D> textures,
 ) {
-  final pbr =
-      material.pbrMetallicRoughness ??
-      _fromSpecGloss(material.pbrSpecularGlossiness);
+  final specGloss = material.pbrMetallicRoughness == null
+      ? convertSpecGloss(material.pbrSpecularGlossiness)
+      : null;
+  final pbr = material.pbrMetallicRoughness ?? specGloss?.metallicRoughness;
   final clearcoat = material.clearcoat;
   final diffuseTransmission = material.diffuseTransmission;
   final iridescence = material.iridescence;
   final sheen = material.sheen;
   final specular = material.specular;
+  final specularColorFactor =
+      specular?.colorFactor ?? specGloss?.specularColorFactor;
+  final specularColorTexture =
+      specular?.colorTexture ?? specGloss?.specularColorTexture;
   final transmission = material.transmission;
   final volume = material.volume;
   final anisotropy = material.anisotropy;
@@ -85,10 +79,10 @@ PhysicalMaterialDescriptor physicalMaterialDescriptor(
     emissiveStrength: material.emissiveStrength,
     specularTexture: _physicalTexture(specular?.texture, textures),
     specular: specular?.factor ?? 1.0,
-    specularColorTexture: _physicalTexture(specular?.colorTexture, textures),
-    specularColor: specular == null
+    specularColorTexture: _physicalTexture(specularColorTexture, textures),
+    specularColor: specularColorFactor == null
         ? Vector4.all(1.0)
-        : _vec4([...specular.colorFactor, 1.0]),
+        : _vec4([...specularColorFactor, 1.0]),
     ior: material.ior,
     clearcoatTexture: _physicalTexture(clearcoat?.texture, textures),
     clearcoat: clearcoat?.factor ?? 0.0,

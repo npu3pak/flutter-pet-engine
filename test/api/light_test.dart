@@ -1,5 +1,6 @@
 import 'dart:ui' show Color;
 
+import 'package:flutter_scene/scene.dart' as fs;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pet_engine/pet_engine.dart';
 import 'package:vector_math/vector_math.dart' as vm;
@@ -200,6 +201,40 @@ void main() {
       expect(low.budgetEnabled, isTrue);
       expect(mid.budgetEnabled, isTrue);
       expect(high.budgetEnabled, isTrue);
+      controller.dispose();
+    });
+
+    test('new directional lights inherit the current shadow settings', () {
+      final controller = SceneController();
+      controller.applySettings(
+        const QualitySettings(
+          shadows: false,
+          shadowCascades: 2,
+          shadowDistance: 45,
+        ),
+      );
+      final light = controller.add(
+        LightNode.directional(id: 'sun', castsShadow: true),
+      );
+      // Headless tests have no render scene; build the fork component
+      // directly the way ensureRenderScene() would.
+      light.syncToEngine();
+      var component = light.engine.raw.getComponent<fs.DirectionalLightComponent>()!;
+      expect(component.light.castsShadow, isFalse);
+      expect(component.light.shadowCascadeCount, 2);
+      expect(component.light.shadowMaxDistance, 45);
+
+      controller.applySettings(
+        const QualitySettings(
+          shadows: true,
+          shadowCascades: 3,
+          shadowDistance: 60,
+        ),
+      );
+      component = light.engine.raw.getComponent<fs.DirectionalLightComponent>()!;
+      expect(component.light.castsShadow, isTrue);
+      expect(component.light.shadowCascadeCount, 3);
+      expect(component.light.shadowMaxDistance, 60);
       controller.dispose();
     });
   });

@@ -127,6 +127,7 @@ export 'src/fmat/material_registry.dart'
     show
         FmatMaterialFactory,
         FmatMaterialRegistry,
+        instantiateFmatMaterial,
         loadFmatMaterial,
         loadFmatSky;
 export 'src/importer/scene_registry.dart'

@@ -29,6 +29,34 @@ vm.Vector2 _uv(List<double> floats, int index) {
   return vm.Vector2(floats[base], floats[base + 1]);
 }
 
+/// The (x, y, z) normal of vertex [index].
+vm.Vector3 _normal(List<double> floats, int index) {
+  final base = index * _floatsPerVertex + 3;
+  return vm.Vector3(floats[base], floats[base + 1], floats[base + 2]);
+}
+
+/// Checks every indexed triangle is CCW around its stored vertex normal.
+void _expectCcwMatchesNormals(PrimitiveBatch batch) {
+  final floats = _floats(batch.packVertices());
+  final indices = batch.debugIndices;
+  expect(indices.length % 3, 0);
+  for (var t = 0; t + 2 < indices.length; t += 3) {
+    final a = indices[t];
+    final b = indices[t + 1];
+    final c = indices[t + 2];
+    final cross =
+        (_position(floats, b) - _position(floats, a)).cross(
+          _position(floats, c) - _position(floats, a),
+        );
+    expect(cross.length, greaterThan(1e-9));
+    expect(
+      cross.dot(_normal(floats, a)),
+      greaterThan(0),
+      reason: 'triangle $t winding must match its stored normal',
+    );
+  }
+}
+
 void main() {
   group('PrimitiveBatch.addWallBox', () {
     test('builds six faces and honours cap skips', () {
@@ -164,6 +192,48 @@ void main() {
       final floats = _floats(batch.packVertices());
       expect(_position(floats, 4), vm.Vector3(-0.5, 0, 0));
       expect(_position(floats, 5), vm.Vector3(0.5, 0, 0));
+    });
+
+    test('world quads wind CCW around their declared normals', () {
+      final vertical = PrimitiveBatch();
+      vertical
+        ..addVerticalQuad(
+          along0: 0,
+          along1: 1,
+          y0: 0,
+          y1: 1,
+          plane: 0,
+          verticalZ: true,
+        )
+        ..addVerticalQuad(
+          along0: 0,
+          along1: 1,
+          y0: 0,
+          y1: 1,
+          plane: 0,
+          verticalZ: false,
+        );
+      _expectCcwMatchesNormals(vertical);
+
+      final facing = PrimitiveBatch();
+      facing
+        ..addFacingQuad(
+          lx: 0,
+          ly: 0.5,
+          lz: 0,
+          width: 1,
+          height: 1,
+          northSouth: true,
+        )
+        ..addFacingQuad(
+          lx: 0,
+          ly: 0.5,
+          lz: 0,
+          width: 1,
+          height: 1,
+          northSouth: false,
+        );
+      _expectCcwMatchesNormals(facing);
     });
   });
 }

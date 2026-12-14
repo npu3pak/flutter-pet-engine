@@ -2,6 +2,47 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pet_engine/pet_engine.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
+void _expectCcwMatchesNormals(SceneGeometry geometry) {
+  final data = geometry.data;
+  final positions = data.positions;
+  final normals = data.normals!;
+  final indices = data.indices;
+  var triangles = 0;
+
+  vm.Vector3 position(int index) => vm.Vector3(
+    positions[index * 3],
+    positions[index * 3 + 1],
+    positions[index * 3 + 2],
+  );
+  vm.Vector3 normal(int index) => vm.Vector3(
+    normals[index * 3],
+    normals[index * 3 + 1],
+    normals[index * 3 + 2],
+  );
+
+  void check(int a, int b, int c) {
+    final cross = (position(b) - position(a)).cross(position(c) - position(a));
+    expect(cross.length, greaterThan(1e-9), reason: 'degenerate triangle');
+    expect(
+      cross.dot(normal(a)),
+      greaterThan(0),
+      reason: 'triangle winding must agree with its stored normal',
+    );
+    triangles++;
+  }
+
+  if (indices != null) {
+    for (var i = 0; i + 2 < indices.length; i += 3) {
+      check(indices[i], indices[i + 1], indices[i + 2]);
+    }
+  } else {
+    for (var i = 0; i + 2 < data.vertexCount; i += 3) {
+      check(i, i + 1, i + 2);
+    }
+  }
+  expect(triangles, greaterThan(0));
+}
+
 void main() {
   group('SceneGeometry primitives', () {
     test('cuboid is centered and sized', () {
@@ -149,6 +190,20 @@ void main() {
         ..addWallBox(min: vm.Vector3(0, 0, 0), max: vm.Vector3(2, 3, 1));
       expect(builder.vertexCount, 16);
       expect(builder.triangleCount, 8);
+    });
+
+    test('addWallBox caps are wound CCW along their declared normals', () {
+      final builder = GeometryBuilder()
+        ..addWallBox(
+          min: vm.Vector3(0, 0, 0),
+          max: vm.Vector3(2, 3, 1),
+          topCap: true,
+          bottomCap: true,
+        );
+      final geometry = builder.build();
+      expect(geometry.data.vertexCount, 24);
+      expect(geometry.data.triangleCount, 12);
+      _expectCcwMatchesNormals(geometry);
     });
 
     test('addVerticalQuad faces +Z at yaw 0 and can be rotated', () {

@@ -18,6 +18,7 @@ const Set<String> kRecognizedGltfExtensions = {
   'KHR_materials_ior',
   'KHR_materials_iridescence',
   'KHR_materials_sheen',
+  'KHR_materials_pbrSpecularGlossiness',
   'KHR_materials_specular',
   'KHR_materials_transmission',
   'KHR_materials_volume',

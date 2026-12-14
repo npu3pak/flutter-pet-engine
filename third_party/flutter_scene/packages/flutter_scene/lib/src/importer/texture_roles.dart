@@ -26,7 +26,9 @@ List<TextureContent> gltfTextureContents(GltfDocument doc) {
 
   for (final material in doc.materials) {
     final pbr = material.pbrMetallicRoughness;
-    mark(pbr?.baseColorTexture, TextureContent.color);
+    final specGloss = material.pbrSpecularGlossiness;
+    mark(pbr?.baseColorTexture ?? specGloss?.diffuseTexture, TextureContent.color);
+    mark(specGloss?.specularGlossinessTexture, TextureContent.color);
     mark(material.emissiveTexture, TextureContent.color);
     mark(material.normalTexture, TextureContent.normal);
     mark(pbr?.metallicRoughnessTexture, TextureContent.data);

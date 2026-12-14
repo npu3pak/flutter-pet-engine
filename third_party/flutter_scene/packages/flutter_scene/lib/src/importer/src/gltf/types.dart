@@ -699,6 +699,38 @@ class GltfPbrMetallicRoughness {
   final GltfTextureInfo? metallicRoughnessTexture;
 }
 
+/// Result of the shared `KHR_materials_pbrSpecularGlossiness` fallback
+/// conversion used by both the runtime importer and the offline emitter.
+class GltfSpecGlossConversion {
+  const GltfSpecGlossConversion({
+    required this.metallicRoughness,
+    required this.specularColorFactor,
+    required this.specularColorTexture,
+  });
+
+  final GltfPbrMetallicRoughness metallicRoughness;
+  final List<double> specularColorFactor;
+  final GltfTextureInfo? specularColorTexture;
+}
+
+/// Converts a spec-gloss material into the engine's metallic-roughness model.
+/// Diffuse becomes base color, glossiness inverts into roughness, and the
+/// specular color factor/texture are carried into the physical descriptor.
+GltfSpecGlossConversion? convertSpecGloss(GltfPbrSpecularGlossiness? sg) {
+  if (sg == null) return null;
+  final gloss = sg.glossinessFactor.clamp(0.0, 1.0).toDouble();
+  return GltfSpecGlossConversion(
+    metallicRoughness: GltfPbrMetallicRoughness(
+      baseColorFactor: sg.diffuseFactor,
+      baseColorTexture: sg.diffuseTexture,
+      metallicFactor: 0.0,
+      roughnessFactor: 1.0 - gloss,
+    ),
+    specularColorFactor: sg.specularFactor,
+    specularColorTexture: sg.specularGlossinessTexture,
+  );
+}
+
 class GltfTextureInfo {
   GltfTextureInfo({
     required this.index,

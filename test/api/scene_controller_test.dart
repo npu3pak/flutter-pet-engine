@@ -264,6 +264,25 @@ void main() {
       expect(sprite.yaw, isNot(before));
       controller.dispose();
     });
+
+    test('screen-parallel sprite fields follow the camera yaw', () {
+      final controller = SceneController();
+      final field = controller.add(
+        SpriteFieldNode(sprites: const [], capacity: 8),
+      );
+      expect(field.screenParallelYaw, 0.0);
+      controller.camera = MatrixCameraController()
+        ..matrix = vm.Matrix4.rotationY(0.7);
+      controller.update(0.016);
+      expect(field.screenParallelYaw, isNot(0.0));
+      controller.dispose();
+    });
+
+    test('rebuild after dispose is a no-op', () {
+      final controller = SceneController();
+      controller.dispose();
+      expect(controller.rebuild, returnsNormally);
+    });
   });
 
   group('SceneController project switch', () {

@@ -208,7 +208,11 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     final resources = _resources;
     if (resources == null) return;
     resources.invalidate();
-    unawaited(resources.manager.reloadModels().then((_) => rebuild()));
+    unawaited(
+      resources.manager.reloadModels().then((_) {
+        if (!_disposed) rebuild();
+      }),
+    );
     rebuild();
   }
 
@@ -216,6 +220,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   /// document renderer when the render scene exists; an unloaded document
   /// clears it (the previous model's geometry must not stay on screen).
   void rebuild() {
+    if (_disposed) return;
     final model = _model;
     final renderer = _renderer;
     if (renderer != null) {
@@ -622,6 +627,13 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     if (node.parent == null && !_roots.contains(node)) {
       _roots.add(node);
     }
+    if (node is LightNode) {
+      node.applyShadowSettings(
+        shadows: _settings.shadows,
+        cascades: _settings.shadowCascades,
+        distance: _settings.shadowDistance,
+      );
+    }
     final scene = _scene;
     if (scene != null) {
       node.syncToEngine();
@@ -934,7 +946,11 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     _gltfAssets = null;
     _renderer?.onTextureReady = null;
     _renderer?.onGltfFootprint = null;
-    _scene?.removeAll();
+    final scene = _scene;
+    if (scene != null) {
+      scene.removeAll();
+      scene.dispose();
+    }
     _scene = null;
     _renderCamera = null;
     _renderer = null;
@@ -960,6 +976,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     _applySettingsToScene();
     _rebuildRenderCamera();
     scene.add(cameraNode.engine.raw);
+    _syncSubtree(cameraNode);
 
     final manager = _resources?.manager;
     final renderer = ModelRenderer(
@@ -987,6 +1004,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
       scene.add(node.engine.raw);
     }
     if (_model != null) renderer.rebuild(_model!);
+    _applyLightSettings();
     _updateScreenSpaceLines();
     return scene;
   }
@@ -1041,17 +1059,21 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     notifyListeners();
   }
 
+  /// The pose matrix of a built-in camera controller, or null for a custom
+  /// implementation that does not expose one. Plumbing-only helper shared with
+  /// the viewport's per-view camera.
+  @internal
+  static vm.Matrix4? cameraControllerMatrix(CameraController camera) {
+    if (camera is MatrixCameraController) return camera.matrix;
+    if (camera is FlyCameraController) return camera.matrix;
+    if (camera is FirstPersonCameraController) return camera.matrix;
+    if (camera is OrbitCameraController) return camera.matrix;
+    return null;
+  }
+
   void _applyCamera() {
-    final camera = _camera;
-    if (camera is MatrixCameraController) {
-      cameraNode.transform = camera.matrix;
-    } else if (camera is FlyCameraController) {
-      cameraNode.transform = camera.matrix;
-    } else if (camera is FirstPersonCameraController) {
-      cameraNode.transform = camera.matrix;
-    } else if (camera is OrbitCameraController) {
-      cameraNode.transform = camera.matrix;
-    }
+    final matrix = cameraControllerMatrix(_camera);
+    if (matrix != null) cameraNode.transform = matrix;
   }
 
   Size _viewportSize = Size.zero;
@@ -1577,6 +1599,12 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     final yaw = screenParallelYaw(forward.x, forward.z);
     for (final node in nodesOfType<SpriteNode>()) {
       if (node.billboard) node.reorientBillboard(yaw);
+    }
+    for (final node in nodesOfType<SpriteFieldNode>()) {
+      node.reorientBillboards(yaw);
+    }
+    for (final node in nodesOfType<BillboardBatchNode>()) {
+      node.reorientBillboards(yaw);
     }
     // Document sprites and sprites nested in model instances (the renderer
     // owns their nodes).

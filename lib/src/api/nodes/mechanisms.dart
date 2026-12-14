@@ -5,6 +5,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show Color;
 
+import 'package:flutter/foundation.dart' show internal;
 import 'package:flutter_scene/scene.dart' as fs;
 import 'package:vector_math/vector_math.dart' as vm;
 
@@ -79,6 +80,7 @@ class ParticleNode extends SceneNode {
   Future<void> prepare() async {
     final layer = _ensureLayer();
     await layer.build();
+    syncEnginePresentation();
   }
 
   ParticleLayer _ensureLayer() {
@@ -97,6 +99,13 @@ class ParticleNode extends SceneNode {
   @override
   void syncToEngine() {
     _ensureLayer().attachToNode(engine);
+    syncEnginePresentation();
+  }
+
+  @override
+  void syncEnginePresentation() {
+    final node = _layer?.node;
+    if (node != null) _applyEnginePresentation(this, node);
   }
 
   @override
@@ -158,16 +167,40 @@ class SpriteFieldNode extends SceneNode {
   bool get ready => _layer.ready;
 
   /// Composes the atlas before the first frame.
-  Future<void> prepare() => _layer.prepare();
+  Future<void> prepare() async {
+    await _layer.prepare();
+    syncEnginePresentation();
+  }
 
   /// Packs the current frame's [instances].
-  void update(List<SpriteFieldInstance> instances) => _layer.update(instances);
+  void update(List<SpriteFieldInstance> instances) {
+    _layer.update(instances);
+    syncEnginePresentation();
+  }
 
   /// Drops the batch but keeps the atlas.
   void reset() => _layer.reset();
 
   @override
-  void syncToEngine() => _layer.attachTo(engine);
+  void syncToEngine() {
+    _layer.attachTo(engine);
+    syncEnginePresentation();
+  }
+
+  /// Keeps the screen-parallel field aligned with the camera when the
+  /// controller reorients billboards.
+  @internal
+  void reorientBillboards(double yaw) {
+    if (_layer.facing == SpriteFieldFacing.screenParallel) {
+      _layer.screenParallelYaw = yaw;
+    }
+  }
+
+  @override
+  void syncEnginePresentation() {
+    final node = _layer.node;
+    if (node != null) _applyEnginePresentation(this, node);
+  }
 
   @override
   void dispose() {
@@ -198,7 +231,10 @@ class GroundFogNode extends SceneNode {
   bool get ready => _layer.ready;
 
   /// Composes the atlas before the first frame.
-  Future<void> prepare() => _layer.prepare();
+  Future<void> prepare() async {
+    await _layer.prepare();
+    syncEnginePresentation();
+  }
 
   /// Packs the current frame's [instances], tinted by [tint].
   void update(List<FogInstance> instances, {Color? tint}) {
@@ -211,13 +247,23 @@ class GroundFogNode extends SceneNode {
         math.pow(color.b, 2.2).toDouble(),
       ),
     );
+    syncEnginePresentation();
   }
 
   /// Drops the batch but keeps the atlas.
   void reset() => _layer.reset();
 
   @override
-  void syncToEngine() => _layer.attachToNode(engine);
+  void syncToEngine() {
+    _layer.attachToNode(engine);
+    syncEnginePresentation();
+  }
+
+  @override
+  void syncEnginePresentation() {
+    final node = _layer.node;
+    if (node != null) _applyEnginePresentation(this, node);
+  }
 
   @override
   void dispose() {
@@ -279,6 +325,9 @@ class BillboardBatchNode extends SceneNode {
     if (_facing == value) return;
     _facing = value;
     _batch?.facing = _fsFacing(value);
+    if (value == BillboardFacing.screenParallel) {
+      _batch?.screenParallelYaw = _screenParallelYaw;
+    }
     markChanged();
   }
 
@@ -332,6 +381,7 @@ class BillboardBatchNode extends SceneNode {
 
   v1.BillboardBatch? _batch;
   int _cursor = 0;
+  double _screenParallelYaw = 0.0;
 
   /// The number of instances committed last frame.
   int get instanceCount => _batch?.instanceCount ?? 0;
@@ -372,6 +422,23 @@ class BillboardBatchNode extends SceneNode {
     if (batch != null && batch.node.parent == null) {
       engine.raw.add(batch.node);
     }
+    syncEnginePresentation();
+  }
+
+  /// Keeps a screen-parallel batch aligned with the camera when the
+  /// controller reorients billboards.
+  @internal
+  void reorientBillboards(double yaw) {
+    _screenParallelYaw = yaw;
+    if (_facing == BillboardFacing.screenParallel) {
+      _batch?.screenParallelYaw = yaw;
+    }
+  }
+
+  @override
+  void syncEnginePresentation() {
+    final node = _batch?.node;
+    if (node != null) _applyEnginePresentation(this, node);
   }
 
   v1.BillboardBatch? _ensureBatch() {
@@ -390,6 +457,8 @@ class BillboardBatchNode extends SceneNode {
       flipbookRows: _flipbookRows,
     );
     _batch = batch;
+    batch.screenParallelYaw = _screenParallelYaw;
+    syncEnginePresentation();
     return batch;
   }
 
@@ -422,6 +491,24 @@ class LevelNode extends GroupNode {
     if (result.root.parent == null) {
       engine.raw.add(result.root);
     }
+    syncEnginePresentation();
+  }
+
+  @override
+  void syncEnginePresentation() {
+    _applyEnginePresentationTree(this, result.root);
+  }
+}
+
+void _applyEnginePresentation(SceneNode owner, fs.Node node) {
+  node.layers = owner.layer;
+  node.highlightColor = owner.highlightColor?.clone();
+}
+
+void _applyEnginePresentationTree(SceneNode owner, fs.Node node) {
+  _applyEnginePresentation(owner, node);
+  for (final child in node.children) {
+    _applyEnginePresentationTree(owner, child);
   }
 }
 

@@ -304,6 +304,7 @@ Future<void> pumpShell(
   AppPaths? paths,
   ScreenshotSaver? screenshotSaver,
   ScreenshotCapture? screenshotCapture,
+  Future<void>? engineReady,
 }) async {
   final resolved = paths ?? testPaths();
   await tester.pumpWidget(
@@ -316,10 +317,15 @@ Future<void> pumpShell(
         stressRunner: stressRunner,
         screenshotSaver: screenshotSaver,
         screenshotCapture: screenshotCapture,
+        engineReady: engineReady,
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (engineReady == null) {
+    await tester.pumpAndSettle();
+  } else {
+    await tester.pump();
+  }
 }
 
 /// Показывает управление фичи без каркаса (для проверки переключателей).

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart'
     show
@@ -271,8 +272,17 @@ class PhysicalMaterialVariant extends PreprocessedMaterial {
   /// Whether this variant reads its diffuse ambient from a baked lightmap.
   final bool lightmapped;
 
+  /// Per-material fog start override packed into FragInfo.model_scale.w.
+  /// The owning [PhysicallyBasedMaterial] copies its value here before bind.
+  double fogStartOverride = 0.0;
+
   @override
   bool get usesLightmapVariant => lightmapped;
+
+  @override
+  void adjustEngineLighting(Float32List fragInfo) {
+    fragInfo[171] = fogStartOverride;
+  }
 
   /// Creates a prepared variant from already-loaded static resources.
   ///
@@ -332,7 +342,8 @@ class PhysicalMaterialVariant extends PreprocessedMaterial {
     _isOpaque =
         !transmissive &&
         descriptor.alphaMode != AlphaMode.blend &&
-        descriptor.baseColor.a >= 1.0;
+        (descriptor.alphaMode == AlphaMode.mask ||
+            descriptor.baseColor.a >= 1.0);
     _apply(descriptor);
     configureDepthAlphaMask(
       masked: descriptor.alphaMode == AlphaMode.mask,

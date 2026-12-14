@@ -36,6 +36,14 @@ void main() {
     expect(material.isOpaque(), isTrue);
   });
 
+  test('mask with sub-1 base alpha stays opaque', () {
+    final material = PhysicallyBasedMaterial()
+      ..alphaMode = AlphaMode.mask
+      ..baseColorFactor = Vector4(1, 1, 1, 0.5);
+    expect(material.isOpaque(), isTrue);
+    expect(material.depthAlphaMasked, isTrue);
+  });
+
   test('transmission updates opacity and cached render requirements', () {
     final revision = material_internal.materialSceneInputsRevision;
     final material = PhysicallyBasedMaterial()..transmission = 0.75;

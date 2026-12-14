@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:pet_engine/pet_engine.dart';
 
@@ -34,10 +33,14 @@ class AppShell extends StatefulWidget {
     this.stressRunner,
     this.screenshotSaver,
     this.screenshotCapture,
+    this.engineReady,
   });
 
   final AppPaths paths;
   final AppInfo info;
+
+  /// The in-flight static GPU resource load started by `main`; null in tests.
+  final Future<void>? engineReady;
 
   /// Хост сцены; в тестах подставляется заглушка без видеокарты.
   final SceneHost? host;
@@ -84,6 +87,9 @@ class _AppShellState extends State<AppShell> {
   bool _panelsHidden = false;
   int _stressSize = 50;
   bool _stressAutoRun = false;
+  bool _engineLoading = false;
+  Object? _engineError;
+  Future<void> _engineReady = Future.value();
 
   /// Очередь команд диплинков и канала управления: следующая команда ждёт
   /// завершения предыдущей.
@@ -131,11 +137,55 @@ class _AppShellState extends State<AppShell> {
         _mode = WorkspaceMode.stress;
       });
     };
-    _startFromDefines();
     _deeplink = DeeplinkController(onLog: _logDeeplink)
       ..onCommand = _handleDeeplink;
-    _deeplink.start();
     _registerControlExtension();
+    final engineReady = widget.engineReady;
+    if (engineReady == null) {
+      _startFromDefines();
+      _deeplink.start();
+    } else {
+      _engineLoading = true;
+      _engineReady = engineReady.then(
+        (_) {
+          if (!mounted) return;
+          setState(() => _engineLoading = false);
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (!mounted) return;
+          setState(() {
+            _engineLoading = false;
+            _engineError = error;
+          });
+        },
+      );
+      _engineReady.then((_) {
+        if (!mounted || _engineError != null) return;
+        _startFromDefines();
+        _deeplink.start();
+      });
+    }
+  }
+
+  Future<void> _retryEngine() async {
+    setState(() {
+      _engineLoading = true;
+      _engineError = null;
+    });
+    try {
+      await initializeEngine();
+      if (!mounted) return;
+      setState(() => _engineLoading = false);
+      _startFromDefines();
+      _deeplink.start();
+    } catch (error, stackTrace) {
+      debugPrint('engine initialization failed: $error\n$stackTrace');
+      if (!mounted) return;
+      setState(() {
+        _engineLoading = false;
+        _engineError = error;
+      });
+    }
   }
 
   @override
@@ -400,6 +450,9 @@ class _AppShellState extends State<AppShell> {
       _logDeeplink('фича «$id» не найдена');
       return false;
     }
+    if (_engineError != null) return false;
+    await _engineReady;
+    if (!mounted || _engineError != null) return false;
     setState(() {
       _selected = spec;
       _mode = WorkspaceMode.feature;
@@ -424,6 +477,9 @@ class _AppShellState extends State<AppShell> {
     double? scale,
   }) async {
     final safeName = sanitizeScreenshotName(name);
+    if (_engineError != null) return null;
+    await _engineReady;
+    if (!mounted || _engineError != null) return null;
     final key = region == kScreenshotRegionViewport
         ? _viewportBoundaryKey
         : _windowBoundaryKey;
@@ -437,8 +493,15 @@ class _AppShellState extends State<AppShell> {
         DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+    if (!_host.ready) return null;
     if (delayMs > 0) {
       await Future<void>.delayed(Duration(milliseconds: delayMs));
+    } else {
+      WidgetsBinding.instance.scheduleFrame();
+      await WidgetsBinding.instance.endOfFrame.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
     }
 
     final capture = widget.screenshotCapture ?? captureBoundary;
@@ -535,7 +598,6 @@ class _AppShellState extends State<AppShell> {
   /// `flutter run --machine` вызывает его через `app.callServiceExtension`.
   /// Работает только в debug и только при `--dart-define=pet.control=true`.
   void _registerControlExtension() {
-    if (!kDebugMode) return;
     if (const String.fromEnvironment('pet.control') != 'true') return;
     developer.registerExtension('ext.example.deeplink', (method, parameters) {
       return _serialize(() async {
@@ -586,6 +648,9 @@ class _AppShellState extends State<AppShell> {
   /// управления могла установить оверлей, который включается следующим
   /// кадром (в том же кадре условия ещё видели пустой слот).
   Future<void> _showFeatureAndRefresh(FeatureSpec spec) async {
+    if (_engineError != null) return;
+    await _engineReady;
+    if (!mounted || _engineError != null) return;
     await _host.showFeature(spec);
     if (!mounted) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -611,6 +676,48 @@ class _AppShellState extends State<AppShell> {
 
   @override
   Widget build(BuildContext context) {
+    if (_engineLoading || _engineError != null) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF20242C),
+        body: SafeArea(
+          child: Center(
+            child: _engineError != null
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        'Не удалось загрузить ресурсы движка',
+                        style: TextStyle(color: Colors.white, fontSize: 18),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '$_engineError',
+                        style: const TextStyle(color: Colors.white70),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton(
+                        key: const Key('engine-retry'),
+                        onPressed: _retryEngine,
+                        child: const Text('Повторить'),
+                      ),
+                    ],
+                  )
+                : const Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 12),
+                      Text(
+                        'Загрузка ресурсов движка…',
+                        style: TextStyle(color: Colors.white),
+                      ),
+                    ],
+                  ),
+          ),
+        ),
+      );
+    }
     return ScaffoldMessenger(
       key: _messengerKey,
       child: Focus(

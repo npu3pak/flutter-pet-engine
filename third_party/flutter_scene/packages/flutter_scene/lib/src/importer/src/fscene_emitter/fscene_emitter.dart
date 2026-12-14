@@ -745,7 +745,10 @@ LocalId _buildMaterial(
   GltfMaterial material,
   List<LocalId?> textureIds,
 ) {
-  final pbr = material.pbrMetallicRoughness;
+  final specGloss = material.pbrMetallicRoughness == null
+      ? convertSpecGloss(material.pbrSpecularGlossiness)
+      : null;
+  final pbr = material.pbrMetallicRoughness ?? specGloss?.metallicRoughness;
   final base = pbr?.baseColorFactor;
   final properties = <String, PropertyValue>{
     'baseColor': ColorValue(
@@ -910,14 +913,17 @@ LocalId _buildMaterial(
     );
   }
   final specular = material.specular;
-  if (specular != null) {
-    properties['specular'] = DoubleValue(specular.factor);
-    properties['specularColor'] = _color3(specular.colorFactor, 1.0);
-    _addTexture(properties, 'specularTexture', specular.texture, textureIds);
+  if (specular != null || specGloss != null) {
+    properties['specular'] = DoubleValue(specular?.factor ?? 1.0);
+    properties['specularColor'] = _color3(
+      specular?.colorFactor ?? specGloss!.specularColorFactor,
+      1.0,
+    );
+    _addTexture(properties, 'specularTexture', specular?.texture, textureIds);
     _addTexture(
       properties,
       'specularColorTexture',
-      specular.colorTexture,
+      specular?.colorTexture ?? specGloss?.specularColorTexture,
       textureIds,
     );
   }
@@ -950,11 +956,15 @@ LocalId _buildMaterial(
     );
   }
 
+  final specGlossNeedsPhysical =
+      specGloss != null &&
+      (specGloss.specularColorTexture != null ||
+          specGloss.specularColorFactor.any((value) => value != 1.0));
   return document
       .addResource(
         MaterialResource(
           document.newId(),
-          type: material.requiresPhysicalMaterial
+          type: material.requiresPhysicalMaterial || specGlossNeedsPhysical
               ? 'physical'
               : 'physicallyBased',
           name: material.name ?? '',

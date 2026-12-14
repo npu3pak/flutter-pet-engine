@@ -94,6 +94,9 @@ class SpriteFieldLayer {
     _batch?.screenParallelYaw = value;
   }
 
+  /// The live batch node, or null before the atlas is ready.
+  Node? get node => _batch?.node;
+
   /// Opaque alpha-tested batch (depth buffer resolves ordering exactly).
   final bool opaque;
 

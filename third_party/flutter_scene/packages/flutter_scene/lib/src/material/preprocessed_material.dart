@@ -381,6 +381,30 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
     _vertexShaders = shaders;
   }
 
+  /// Creates an independent material instance with the same shaders, variant
+  /// entries, metadata and render state. Parameter values start from the
+  /// metadata defaults; use [instantiateFmatMaterial] to also inherit the
+  /// template's hot-reload registration.
+  @internal
+  PreprocessedMaterial copyForInstance() {
+    final copy = PreprocessedMaterial(
+      fragmentShader: fragmentShader,
+      metadata: metadata,
+      vertexShaders: _vertexShaders,
+    );
+    copy
+      .._shadowFragmentShader = _shadowFragmentShader
+      .._cubeFragmentShader = _cubeFragmentShader
+      .._cubeShadowFragmentShader = _cubeShadowFragmentShader
+      .._depthSurfaceShaders = _depthSurfaceShaders
+      .._declaredDepthLayer = _declaredDepthLayer
+      ..doubleSided = doubleSided
+      ..depthBias = depthBias
+      ..depthLayer = depthLayer
+      ..blendOrder = blendOrder;
+    return copy;
+  }
+
   // 16 zero bytes (a std140 vec4) for the VertexKeepAlive block below.
   static final ByteData _zeroKeepAlive = ByteData(16);
 
