@@ -39,8 +39,44 @@ class ExampleSettings {
   /// Depth of field shared across the examples. Disabled by default.
   final DepthOfField depthOfField = DepthOfField();
 
+  /// Volumetric fog. Off by default, like the rest of the effects.
+  final Fog fog = Fog();
+
+  /// Screen-space reflections.
+  final ScreenSpaceReflectionsSettings screenSpaceReflections =
+      ScreenSpaceReflectionsSettings();
+
+  /// Global illumination (DDGI irradiance field) shared across the examples.
+  final GlobalIlluminationSettings globalIllumination =
+      GlobalIlluminationSettings();
+
+  /// Temporal anti-aliasing settings shared across the examples.
+  final TemporalAntiAliasingSettings temporalAntiAliasing =
+      TemporalAntiAliasingSettings();
+
+  /// The auto-exposure meter. While enabled it drives [exposure] itself.
+  final AutoExposureSettings autoExposure = AutoExposureSettings();
+
+  /// Exposure multiplier applied before tone mapping.
+  double exposure = 1.0;
+
+  /// The tone-mapping operator the resolve pass runs.
+  ToneMappingMode toneMapping = ToneMappingMode.pbrNeutral;
+
+  /// Scales the image-based lighting the scene's environment contributes.
+  double environmentIntensity = 1.0;
+
   /// Anti-aliasing mode shared across the examples.
   AntiAliasingMode antiAliasingMode = AntiAliasingMode.auto;
+
+  /// Quality tier shared across the examples; null follows the platform.
+  RenderQualityTier? renderQualityTier;
+
+  /// Whether the renderer lowers render scale and tier from frame times.
+  bool adaptiveQuality = false;
+
+  /// Frame rate the adaptive controller holds.
+  double adaptiveTargetFrameRate = 60.0;
 
   /// Render scale shared across the examples (resolution relative to the
   /// display's native, applied to screen views).
@@ -52,6 +88,10 @@ class ExampleSettings {
 
   /// Whether the shared directional light is attached to the scene.
   bool directionalLightEnabled = true;
+
+  /// Whether the directional light operates in shadow-only mode (direct
+  /// intensity is zero, but shadows still render and modulate ambient).
+  bool shadowOnly = false;
 
   /// Compass angle of the directional light, in degrees, around the up axis.
   double lightAzimuthDegrees = 35.0;
@@ -72,6 +112,12 @@ class ExampleSettings {
   /// World-space radius of the shadow penumbra. `0` is a hard edge.
   double shadowSoftness = 0.08;
 
+  /// PCSS light size and screen-space contact shadows for the key light.
+  DirectionalShadowFilter shadowFilter = DirectionalShadowFilter.rotatedPoisson;
+  double angularRadius = 0.005;
+  bool contactShadows = false;
+  double contactShadowDistance = 0.3;
+
   /// World-space width of the fade band at the far shadow edge.
   double shadowFadeRange = 2.0;
 
@@ -83,6 +129,9 @@ class ExampleSettings {
 
   /// Cascade split spacing, uniform (`0`) to logarithmic (`1`).
   double shadowCascadeSplitLambda = 0.6;
+
+  /// Fraction of each cascade tile over which it cross-fades into the next.
+  double cascadeOverlap = 0.0;
 
   /// Pixel resolution of each cascade's shadow-map tile.
   int shadowMapResolution = 1024;
@@ -111,30 +160,49 @@ class ExampleSettings {
   String describe() =>
       '''
   directionalLightEnabled: $directionalLightEnabled
+  shadowOnly: $shadowOnly
   lightAzimuthDegrees: $lightAzimuthDegrees
   lightElevationDegrees: $lightElevationDegrees
   lightIntensity: $lightIntensity
   lightColor: ${lightColor.x}, ${lightColor.y}, ${lightColor.z}
   lightCastsShadow: $lightCastsShadow
   shadowSoftness: $shadowSoftness
+  shadowFilter: $shadowFilter
+  angularRadius: $angularRadius
+  contactShadows: $contactShadows
+  contactShadowDistance: $contactShadowDistance
   shadowFadeRange: $shadowFadeRange
   shadowCascadeCount: $shadowCascadeCount
   shadowMaxDistance: $shadowMaxDistance
   shadowCascadeSplitLambda: $shadowCascadeSplitLambda
+  cascadeOverlap: $cascadeOverlap
   shadowMapResolution: $shadowMapResolution
   shadowDepthBias: $shadowDepthBias
   shadowNormalBias: $shadowNormalBias
   shadowAmbientStrength: $shadowAmbientStrength
-  ambientOcclusion: enabled ${ambientOcclusion.enabled}, radius ${ambientOcclusion.radius}, intensity ${ambientOcclusion.intensity}, bias ${ambientOcclusion.bias}, sampleCount ${ambientOcclusion.sampleCount}, halfResolution ${ambientOcclusion.halfResolution}, specularMode ${ambientOcclusion.specularMode}
-  colorGrading: enabled ${colorGrading.enabled}, brightness ${colorGrading.brightness}, contrast ${colorGrading.contrast}, saturation ${colorGrading.saturation}, temperature ${colorGrading.temperature}, tint ${colorGrading.tint}
+  ambientOcclusion: enabled ${ambientOcclusion.enabled}, method ${ambientOcclusion.method}, radius ${ambientOcclusion.radius}, intensity ${ambientOcclusion.intensity}, power ${ambientOcclusion.power}, detail ${ambientOcclusion.detail}, horizonAngle ${ambientOcclusion.horizonAngle}, directLightAffect ${ambientOcclusion.directLightAffect}, indirectLight ${ambientOcclusion.indirectLight}, thicknessHeuristic ${ambientOcclusion.thicknessHeuristic}, depthMipChain ${ambientOcclusion.depthMipChain}, bias ${ambientOcclusion.bias}, sampleCount ${ambientOcclusion.sampleCount}, sliceCount ${ambientOcclusion.sliceCount}, stepsPerSlice ${ambientOcclusion.stepsPerSlice}, visibilityBitmask ${ambientOcclusion.visibilityBitmask}, thickness ${ambientOcclusion.thickness}, multiBounce ${ambientOcclusion.multiBounce}, bentNormals ${ambientOcclusion.bentNormals}, halfResolution ${ambientOcclusion.halfResolution}, specularMode ${ambientOcclusion.specularMode}
+  colorGrading: enabled ${colorGrading.enabled}, brightness ${colorGrading.brightness}, contrast ${colorGrading.contrast}, saturation ${colorGrading.saturation}, temperature ${colorGrading.temperature}, tint ${colorGrading.tint}, lift ${colorGrading.lift.x}, ${colorGrading.lift.y}, ${colorGrading.lift.z}, gamma ${colorGrading.gamma.x}, ${colorGrading.gamma.y}, ${colorGrading.gamma.z}, gain ${colorGrading.gain.x}, ${colorGrading.gain.y}, ${colorGrading.gain.z}, lutBlend ${colorGrading.lutBlend}
   bloom: enabled ${bloom.enabled}, threshold ${bloom.threshold}, intensity ${bloom.intensity}, scatter ${bloom.scatter}
+  lensFlare: enabled ${bloom.lensFlare.enabled}, intensity ${bloom.lensFlare.intensity}, ghostCount ${bloom.lensFlare.ghostCount}, ghostSpacing ${bloom.lensFlare.ghostSpacing}, haloRadius ${bloom.lensFlare.haloRadius}, haloIntensity ${bloom.lensFlare.haloIntensity}, chromaticAberration ${bloom.lensFlare.chromaticAberration}
   godRays: enabled ${godRays.enabled}, intensity ${godRays.intensity}, density ${godRays.density}, anisotropy ${godRays.anisotropy}, stepCount ${godRays.stepCount}, maxDistance ${godRays.maxDistance}, jitter ${godRays.jitter}, color ${godRays.color.x}, ${godRays.color.y}, ${godRays.color.z}
   depthOfField: enabled ${depthOfField.enabled}, focusDistance ${depthOfField.focusDistance}, fStop ${depthOfField.fStop}, focalLength ${depthOfField.focalLength}, sensorHeight ${depthOfField.sensorHeight}, blurScale ${depthOfField.blurScale}, maxForegroundBlur ${depthOfField.maxForegroundBlur}, maxBackgroundBlur ${depthOfField.maxBackgroundBlur}, bladeCount ${depthOfField.bladeCount}, bladeRotation ${depthOfField.bladeRotation}, bladeCurvature ${depthOfField.bladeCurvature}, quality ${depthOfField.quality}
   chromaticAberration: enabled ${chromaticAberration.enabled}, intensity ${chromaticAberration.intensity}
   vignette: enabled ${vignette.enabled}, intensity ${vignette.intensity}, radius ${vignette.radius}, smoothness ${vignette.smoothness}
   filmGrain: enabled ${filmGrain.enabled}, intensity ${filmGrain.intensity}
+  fog: enabled ${fog.enabled}, mode ${fog.mode}, color ${fog.color.x}, ${fog.color.y}, ${fog.color.z}, skyColorInfluence ${fog.skyColorInfluence}, density ${fog.density}, start ${fog.start}, end ${fog.end}, maxOpacity ${fog.maxOpacity}, cutoffDistance ${fog.cutoffDistance}, height ${fog.height}, heightFalloff ${fog.heightFalloff}, sunInScatter ${fog.sunInScatter}, sunInScatterExponent ${fog.sunInScatterExponent}
+  screenSpaceReflections: enabled ${screenSpaceReflections.enabled}, intensity ${screenSpaceReflections.intensity}, maxDistance ${screenSpaceReflections.maxDistance}, thickness ${screenSpaceReflections.thickness}, stride ${screenSpaceReflections.stride}, maxSteps ${screenSpaceReflections.maxSteps}, blur ${screenSpaceReflections.blur}, distanceFadeStart ${screenSpaceReflections.distanceFadeStart}, resolutionScale ${screenSpaceReflections.resolutionScale}, debugView ${screenSpaceReflections.debugView}
+  globalIllumination: enabled ${globalIllumination.enabled}, volumeMode ${globalIllumination.volumeMode}, resolution ${globalIllumination.resolution.x}, ${globalIllumination.resolution.y}, ${globalIllumination.resolution.z}, extents ${globalIllumination.extents.x}, ${globalIllumination.extents.y}, ${globalIllumination.extents.z}, intensity ${globalIllumination.intensity}, hysteresis ${globalIllumination.hysteresis}, shadowBias ${globalIllumination.shadowBias}, visibility ${globalIllumination.visibility}, visibilityBias ${globalIllumination.visibilityBias}, probeUpdateBudget ${globalIllumination.probeUpdateBudget}, injectionResolution ${globalIllumination.injectionResolution}, fireflyClamp ${globalIllumination.fireflyClamp}, emissiveBoost ${globalIllumination.emissiveGiBoost}, updateWhenIdleOnly ${globalIllumination.updateWhenIdleOnly}, bakeOnly ${globalIllumination.bakeOnly}
+  temporalAntiAliasing: minimumCurrentWeight ${temporalAntiAliasing.minimumCurrentWeight}, varianceGamma ${temporalAntiAliasing.varianceGamma}, sharpness ${temporalAntiAliasing.sharpness}, jitterSequenceLength ${temporalAntiAliasing.jitterSequenceLength}, jitterScale ${temporalAntiAliasing.jitterScale}, objectMotion ${temporalAntiAliasing.objectMotion}, skinnedMotion ${temporalAntiAliasing.skinnedMotion}
+  exposure: $exposure
+  toneMapping: $toneMapping
+  environmentIntensity: $environmentIntensity
+  autoExposure: enabled ${autoExposure.enabled}, strength ${autoExposure.strength}, compensation ${autoExposure.compensation}, minEv ${autoExposure.minEv}, maxEv ${autoExposure.maxEv}, speedUp ${autoExposure.speedUp}, speedDown ${autoExposure.speedDown}
   antiAliasingMode: $antiAliasingMode
-  renderScale: $renderScale''';
+  renderQualityTier: $renderQualityTier
+  adaptiveQuality: $adaptiveQuality
+  adaptiveTargetFrameRate: $adaptiveTargetFrameRate
+  renderScale: $renderScale
+  filterQuality: $filterQuality''';
 
   /// Copies the shared settings onto [scene] so its next frame uses them.
   void applyTo(Scene scene) {
@@ -142,6 +210,10 @@ class ExampleSettings {
       scene.antiAliasingMode = antiAliasingMode;
     }
     scene.renderScale = renderScale;
+    scene.renderQuality
+      ..tier = renderQualityTier
+      ..adaptive = adaptiveQuality
+      ..targetFrameRate = adaptiveTargetFrameRate;
     scene.filterQuality = filterQuality;
 
     final grading = scene.postProcess.colorGrading;
@@ -154,6 +226,74 @@ class ExampleSettings {
     grading.lift.setFrom(colorGrading.lift);
     grading.gamma.setFrom(colorGrading.gamma);
     grading.gain.setFrom(colorGrading.gain);
+    grading.lut = colorGrading.lut;
+    grading.lutBlend = colorGrading.lutBlend;
+
+    scene.exposure = exposure;
+    scene.toneMapping = toneMapping;
+    scene.environmentIntensity = environmentIntensity;
+
+    final meter = scene.autoExposure;
+    meter.enabled = autoExposure.enabled;
+    meter.strength = autoExposure.strength;
+    meter.compensation = autoExposure.compensation;
+    meter.minEv = autoExposure.minEv;
+    meter.maxEv = autoExposure.maxEv;
+    meter.speedUp = autoExposure.speedUp;
+    meter.speedDown = autoExposure.speedDown;
+
+    final sceneFog = scene.fog;
+    sceneFog.enabled = fog.enabled;
+    sceneFog.mode = fog.mode;
+    sceneFog.color.setFrom(fog.color);
+    sceneFog.skyColorInfluence = fog.skyColorInfluence;
+    sceneFog.density = fog.density;
+    sceneFog.start = fog.start;
+    sceneFog.end = fog.end;
+    sceneFog.maxOpacity = fog.maxOpacity;
+    sceneFog.cutoffDistance = fog.cutoffDistance;
+    sceneFog.height = fog.height;
+    sceneFog.heightFalloff = fog.heightFalloff;
+    sceneFog.sunInScatter = fog.sunInScatter;
+    sceneFog.sunInScatterExponent = fog.sunInScatterExponent;
+
+    final ssr = scene.screenSpaceReflections;
+    ssr.enabled = screenSpaceReflections.enabled;
+    ssr.intensity = screenSpaceReflections.intensity;
+    ssr.maxDistance = screenSpaceReflections.maxDistance;
+    ssr.thickness = screenSpaceReflections.thickness;
+    ssr.stride = screenSpaceReflections.stride;
+    ssr.maxSteps = screenSpaceReflections.maxSteps;
+    ssr.blur = screenSpaceReflections.blur;
+    ssr.distanceFadeStart = screenSpaceReflections.distanceFadeStart;
+    ssr.resolutionScale = screenSpaceReflections.resolutionScale;
+    ssr.debugView = screenSpaceReflections.debugView;
+
+    final gi = scene.globalIllumination;
+    gi.enabled = globalIllumination.enabled;
+    gi.volumeMode = globalIllumination.volumeMode;
+    gi.resolution.setFrom(globalIllumination.resolution);
+    gi.extents.setFrom(globalIllumination.extents);
+    gi.intensity = globalIllumination.intensity;
+    gi.hysteresis = globalIllumination.hysteresis;
+    gi.shadowBias = globalIllumination.shadowBias;
+    gi.visibility = globalIllumination.visibility;
+    gi.visibilityBias = globalIllumination.visibilityBias;
+    gi.probeUpdateBudget = globalIllumination.probeUpdateBudget;
+    gi.injectionResolution = globalIllumination.injectionResolution;
+    gi.fireflyClamp = globalIllumination.fireflyClamp;
+    gi.emissiveGiBoost = globalIllumination.emissiveGiBoost;
+    gi.updateWhenIdleOnly = globalIllumination.updateWhenIdleOnly;
+    gi.bakeOnly = globalIllumination.bakeOnly;
+
+    final taa = scene.temporalAntiAliasing;
+    taa.minimumCurrentWeight = temporalAntiAliasing.minimumCurrentWeight;
+    taa.varianceGamma = temporalAntiAliasing.varianceGamma;
+    taa.sharpness = temporalAntiAliasing.sharpness;
+    taa.jitterSequenceLength = temporalAntiAliasing.jitterSequenceLength;
+    taa.jitterScale = temporalAntiAliasing.jitterScale;
+    taa.objectMotion = temporalAntiAliasing.objectMotion;
+    taa.skinnedMotion = temporalAntiAliasing.skinnedMotion;
 
     final aberration = scene.postProcess.chromaticAberration;
     aberration.enabled = chromaticAberration.enabled;
@@ -174,13 +314,35 @@ class ExampleSettings {
     sceneBloom.threshold = bloom.threshold;
     sceneBloom.intensity = bloom.intensity;
     sceneBloom.scatter = bloom.scatter;
+    final sceneFlare = sceneBloom.lensFlare;
+    sceneFlare.enabled = bloom.lensFlare.enabled;
+    sceneFlare.intensity = bloom.lensFlare.intensity;
+    sceneFlare.ghostCount = bloom.lensFlare.ghostCount;
+    sceneFlare.ghostSpacing = bloom.lensFlare.ghostSpacing;
+    sceneFlare.haloRadius = bloom.lensFlare.haloRadius;
+    sceneFlare.haloIntensity = bloom.lensFlare.haloIntensity;
+    sceneFlare.chromaticAberration = bloom.lensFlare.chromaticAberration;
 
     final ao = scene.ambientOcclusion;
     ao.enabled = ambientOcclusion.enabled;
+    ao.method = ambientOcclusion.method;
     ao.radius = ambientOcclusion.radius;
     ao.intensity = ambientOcclusion.intensity;
     ao.bias = ambientOcclusion.bias;
+    ao.power = ambientOcclusion.power;
+    ao.detail = ambientOcclusion.detail;
+    ao.horizonAngle = ambientOcclusion.horizonAngle;
+    ao.directLightAffect = ambientOcclusion.directLightAffect;
+    ao.indirectLight = ambientOcclusion.indirectLight;
+    ao.thicknessHeuristic = ambientOcclusion.thicknessHeuristic;
+    ao.depthMipChain = ambientOcclusion.depthMipChain;
     ao.sampleCount = ambientOcclusion.sampleCount;
+    ao.sliceCount = ambientOcclusion.sliceCount;
+    ao.stepsPerSlice = ambientOcclusion.stepsPerSlice;
+    ao.visibilityBitmask = ambientOcclusion.visibilityBitmask;
+    ao.thickness = ambientOcclusion.thickness;
+    ao.multiBounce = ambientOcclusion.multiBounce;
+    ao.bentNormals = ambientOcclusion.bentNormals;
     ao.halfResolution = ambientOcclusion.halfResolution;
     ao.specularMode = ambientOcclusion.specularMode;
 
@@ -225,27 +387,40 @@ class ExampleSettings {
       final existing = scene.root.getComponents<DirectionalLightComponent>();
       final DirectionalLightComponent component;
       if (existing.isEmpty) {
-        component = DirectionalLightComponent(DirectionalLight());
-        scene.root.addComponent(component);
+        scene.directionalLight = DirectionalLight();
+        component = scene.root.getComponents<DirectionalLightComponent>().first;
       } else {
         component = existing.first;
       }
       final light = component.light;
       light.direction = direction;
-      light.intensity = lightIntensity;
+      light.intensity = shadowOnly ? 0.0 : lightIntensity;
       light.color.setFrom(lightColor);
       light.castsShadow = lightCastsShadow;
       light.shadowSoftness = shadowSoftness;
+      light.shadowFilter = shadowFilter;
+      light.angularRadius = angularRadius;
+      light.contactShadows = contactShadows;
+      light.contactShadowDistance = contactShadowDistance;
       light.shadowFadeRange = shadowFadeRange;
       light.shadowCascadeCount = shadowCascadeCount;
       light.shadowMaxDistance = shadowMaxDistance;
       light.shadowCascadeSplitLambda = shadowCascadeSplitLambda;
+      light.cascadeOverlap = cascadeOverlap;
       light.shadowMapResolution = shadowMapResolution;
       light.shadowDepthBias = shadowDepthBias;
       light.shadowNormalBias = shadowNormalBias;
       light.shadowAmbientStrength = shadowAmbientStrength;
       light.shadowCasterFaces = shadowCasterFaces;
     } else {
+      // Clear the scene's own light through its setter first. Detaching the
+      // component by hand leaves the scene still holding it, and the next
+      // enable goes through the setter, which tries to detach it a second
+      // time and throws. That throw escapes applyTo, and since examples call
+      // this from their frame tick, it takes the rest of the tick with it:
+      // the light comes back but everything after it, camera included, stops.
+      scene.directionalLight = null;
+      // Any light an example attached itself rather than through the scene.
       for (final component
           in scene.root.getComponents<DirectionalLightComponent>().toList()) {
         scene.root.removeComponent(component);
@@ -289,7 +464,7 @@ ExampleSettings resetExampleSettings([ExampleSettings Function()? defaults]) {
 /// effects. Awaited at startup alongside [Scene.initializeStaticResources].
 Future<void> loadExampleEffects() async {
   final library = await gpu.loadShaderLibraryAsync(
-    'build/shaderbundles/example.shaderbundle',
+    await gpu.resolveShaderBundleKey('example'),
   );
   final waveShader = library?['WaveFragment'];
   if (waveShader != null) {

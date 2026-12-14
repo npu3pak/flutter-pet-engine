@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 import 'package:vector_math/vector_math.dart';
@@ -11,6 +12,7 @@ import 'package:flutter_scene/src/scene_encoder.dart' show resolvePipeline;
 import 'package:flutter_scene/src/shaders.dart';
 import 'package:flutter_scene/src/skybox.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 // Fullscreen NDC quad (6 vec2s), shared by the face renders and the equirect
 // assembly.
@@ -174,7 +176,7 @@ void _assembleEquirect(
   bindVertexBufferCompat(pass, _quadView, 6);
   for (var i = 0; i < 6; i++) {
     pass.bindTexture(
-      fragmentShader.getUniformSlot(_faceSamplerNames[i]),
+      fragmentShader.cachedUniformSlot(_faceSamplerNames[i]),
       faces[i],
       sampler: gpu.SamplerOptions(
         minFilter: gpu.MinMagFilter.linear,
@@ -188,7 +190,7 @@ void _assembleEquirect(
   // sampled edge direction lands on the outermost texel center.
   final faceInfo = Float32List(4)..[0] = _faceOverscan(faceResolution);
   pass.bindUniform(
-    fragmentShader.getUniformSlot('CubeFaceInfo'),
+    fragmentShader.cachedUniformSlot('CubeFaceInfo'),
     uniformTransients.emplace(ByteData.sublistView(faceInfo)),
   );
   drawCompat(pass, 6);
@@ -223,7 +225,7 @@ void _projectSh(gpu.Texture equirect, gpu.Texture sh) {
   pass.setPrimitiveType(gpu.PrimitiveType.triangle);
   bindVertexBufferCompat(pass, _quadView, 6);
   pass.bindTexture(
-    fragmentShader.getUniformSlot('source_equirect'),
+    fragmentShader.cachedUniformSlot('source_equirect'),
     equirect,
     sampler: gpu.SamplerOptions(
       minFilter: gpu.MinMagFilter.linear,
@@ -276,13 +278,94 @@ void _projectSh(gpu.Texture equirect, gpu.Texture sh) {
   );
 }
 
+/// The six cube-face (forward, up) bases in the order the equirect assembly
+/// samples them, for callers rendering their own faces (scene captures).
+List<(Vector3, Vector3)> get cubeFaceBases => _faceBases;
+
+/// The overscan factor for an [n] x [n] face render (see [_faceOverscan]).
+/// A face camera's 90-degree field of view widens to `2 * atan(1 / factor)`
+/// so its edge texel centers land on the cube-edge directions.
+double cubeFaceOverscan(int n) => _faceOverscan(n);
+
+/// Creates a square fp16 render target for one capture face.
+gpu.Texture createHdrCaptureTarget(int size) => _hdrRenderTarget(size, size);
+
+/// Assembles six rendered cube faces (ordered and oriented per
+/// [cubeFaceBases], rendered with the [cubeFaceOverscan] widening) into a
+/// complete [EnvironmentMap]: equirect assembly, GPU diffuse-SH projection,
+/// and the prefiltered radiance bake, all on the GPU.
+EnvironmentMap buildEnvironmentFromFaces(
+  List<gpu.Texture> faces,
+  int faceResolution, {
+  int equirectWidth = 512,
+}) {
+  final equirect = _hdrRenderTarget(equirectWidth, equirectWidth ~/ 2);
+  _assembleEquirect(faces, equirect, faceResolution);
+  final sh = _createShTarget();
+  _projectSh(equirect, sh);
+  final atlas = EnvironmentMap.effectiveMipRadianceLayout
+      ? prefilterEquirectRadianceToCube(
+          equirect,
+          sourceIsLinear: true,
+          size: EnvironmentMap.radianceCubeSize,
+        )
+      : prefilterEquirectRadiance(
+          equirect,
+          sourceIsLinear: true,
+          mipLayout: false,
+        );
+  return EnvironmentMap.fromGpuTextures(
+    prefilteredRadiance: atlas,
+    diffuseShTexture: sh,
+  );
+}
+
+/// How many [SkyBakeJob.advance] calls one bake cycle takes.
+int skyBakeStepCount({required bool cube}) =>
+    SkyBakeJob._firstBandStep +
+    (cube ? skyBakeCubePrefilterSteps.length : kPrefilterBandCount) +
+    1;
+
+// Mirrors kPrefilterSamples in flutter_scene_prefilter_radiance_cube.frag.
+const int _kPrefilterSamples = 256;
+
+/// The relative GPU cost of prefiltering one cube face of [band], its texel
+/// count times the GGX samples per texel. The mirror band is one fetch.
+@visibleForTesting
+int cubePrefilterPassCost(int band) =>
+    (1 << 2 * (kPrefilterBandCount - band)) *
+    (band == 0 ? 1 : _kPrefilterSamples);
+
+/// The (face, band) passes each cube layout prefilter step runs, in band
+/// order. A step holds at most the cost of one band 1 face, the costliest
+/// pass, and at most six passes, bounding each pass's fixed overhead too. The
+/// heavy bands take a frame per face and the light ones share one.
+final List<List<({int face, int band})>> skyBakeCubePrefilterSteps = () {
+  final budget = cubePrefilterPassCost(1);
+  final steps = <List<({int face, int band})>>[];
+  var cost = budget;
+  for (var band = 0; band < kPrefilterBandCount; band++) {
+    final passCost = cubePrefilterPassCost(band);
+    for (var face = 0; face < 6; face++) {
+      if (cost + passCost > budget || steps.last.length == 6) {
+        steps.add([]);
+        cost = 0;
+      }
+      steps.last.add((face: face, band: band));
+      cost += passCost;
+    }
+  }
+  return steps;
+}();
+
 /// An incremental sky bake: one GPU pass per [advance] call, so a refreshing
 /// sky-driven environment costs a bounded slice per frame instead of a spike.
 ///
-/// A cycle is `6 + 1 + kPrefilterBandCount + 1` steps: the six cube faces,
-/// the equirect assembly, one prefilter roughness band per step (the bulk of
-/// the bake's cost, split by band), and finally the SH projection. The
-/// outputs are double-buffered: a cycle writes into the atlas/SH pair the
+/// A cycle is `6 + 1 + prefilter + 1` steps: the six cube faces, the
+/// equirect assembly, the prefilter (the bulk of the bake's cost), and finally
+/// the SH projection. The cube layout's prefilter runs the
+/// [skyBakeCubePrefilterSteps], the atlas layout's one roughness band per
+/// step. The outputs are double-buffered: a cycle writes into the atlas/SH pair the
 /// scene is *not* currently sampling, and the finished pair is returned by
 /// the last [advance] for the caller to publish, so a partially-baked
 /// environment is never visible. Capture targets (faces, equirect) are
@@ -305,11 +388,11 @@ class SkyBakeJob {
   bool _useCube = false;
 
   // The next step to run, or -1 when idle. Steps: [0..5] faces, [6] equirect,
-  // [7..7+bands) prefilter bands, [7+bands] SH (the final step).
+  // then the prefilter steps, then SH (the final step).
   int _step = -1;
   static const int _equirectStep = 6;
   static const int _firstBandStep = 7;
-  static const int _shStep = _firstBandStep + kPrefilterBandCount;
+  int get _shStep => skyBakeStepCount(cube: _useCube) - 1;
 
   /// Whether a cycle is in progress.
   bool get inFlight => _step >= 0;
@@ -359,9 +442,9 @@ class SkyBakeJob {
     } else if (step == _equirectStep) {
       _assembleEquirect(_faces!, _equirect!, _faceResolution);
     } else if (step < _shStep) {
-      final band = step - _firstBandStep;
+      final index = step - _firstBandStep;
       if (_useCube) {
-        for (var face = 0; face < 6; face++) {
+        for (final (:face, :band) in skyBakeCubePrefilterSteps[index]) {
           prefilterEquirectRadianceCubeFace(
             _equirect!,
             _atlases[_writeIndex]!,
@@ -371,6 +454,7 @@ class SkyBakeJob {
           );
         }
       } else {
+        final band = index;
         prefilterEquirectRadianceBand(
           _equirect!,
           _atlases[_writeIndex]!,

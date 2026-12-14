@@ -18,15 +18,21 @@
 /// realizer's own id tagging ([nodeFsceneId]).
 library;
 
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show CachingAssetBundle;
 import 'package:flutter_scene/scene.dart';
-import 'package:scene/scene.dart';
+import 'package:scene/scene.dart' hide NodeChange;
+import 'package:flutter_scene/src/fmat/material_registry.dart'
+    show fmatSourcePathOf;
 import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
 import 'package:flutter_scene/src/fscene/realize/component_schema.dart';
+import 'package:flutter_scene/src/fscene/realize/placeholder_codec.dart';
 import 'package:flutter_scene/src/fscene/realize/node_identity.dart';
 import 'package:flutter_scene/src/fscene/realize/realize.dart';
 import 'package:flutter_scene/src/fscene/realize/resource_origin.dart';
@@ -37,6 +43,7 @@ import 'package:flutter_scene_editor_core/flutter_scene_editor_core.dart';
 import 'package:vector_math/vector_math.dart';
 
 import '../io/glb_import_options.dart';
+import '../materials/fmat_library.dart';
 
 /// Reflects an [EditorSession] into a live [Scene] and back.
 class EditorController extends ChangeNotifier {
@@ -45,7 +52,24 @@ class EditorController extends ChangeNotifier {
     this.scene,
     this.baseDirectory,
     this._componentRegistry,
-  );
+  ) {
+    // Component commands coerce and clamp property values against the
+    // registered schemas (plus the universal properties every component
+    // carries).
+    session.componentSchemaLookup = (type) {
+      final codec = _componentRegistry.codecFor(type);
+      if (codec == null) return null;
+      final schema = codec.schema;
+      return ComponentSchema(
+        schema.type,
+        doc: schema.doc,
+        icon: schema.icon,
+        version: schema.version,
+        formerTypes: schema.formerTypes,
+        properties: [...schema.properties, ...universalComponentProperties],
+      );
+    };
+  }
 
   /// The headless editing session (document, commands, history, selection).
   final EditorSession session;
@@ -68,7 +92,15 @@ class EditorController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Compiles and hot swaps `.fmat` materials referenced by the document.
+  /// Sources on disk (resolved through [baseDirectory]) are compiled with the
+  /// SDK's impellerc, loaded from bytes, watched, and refreshed in place on
+  /// edit. The inspector reads its per-source error and parameter schema.
+  late final EditorFmatLibrary fmatLibrary;
+
   final Map<LocalId, Node> _liveById = {};
+  ResourceRealizer? _resourceRealizer;
+  Node? _realizedRoot;
   // Maps every live node (including those realized from inside a prefab) to the
   // source-document node that owns it (itself for a source node, the enclosing
   // instance root for a prefab-internal node), so a viewport click on a prefab
@@ -101,45 +133,19 @@ class EditorController extends ChangeNotifier {
   /// null when [id] is not prefab content.
   PrefabMemberOrigin? memberOrigin(LocalId id) => _memberOrigins[id];
 
-  /// Whether [id] can be edited: a real source node, or a prefab member backed
-  /// by an override origin. A composed-only node with no origin (the synthesized
-  /// handedness adapter compose inserts between an instance and a prefab of the
-  /// opposite handedness) is internal machinery and is not editable.
+  /// Whether [id] can be edited as a source node or prefab member.
   bool isEditableNode(LocalId id) =>
       document.nodes.containsKey(id) || _memberOrigins.containsKey(id);
-
-  // A composed node that is neither a source node nor a prefab member: the
-  // handedness adapter. Hidden from the outliner so the user sees the actual
-  // prefab content, and never editable.
-  bool _isSyntheticComposedNode(LocalId id) =>
-      _composed != null &&
-      !document.nodes.containsKey(id) &&
-      !_memberOrigins.containsKey(id);
 
   /// The node to show for [id] in the display tree.
   NodeSpec? displayNode(LocalId id) => displayDocument.nodes[id];
 
   /// The root node ids of the display tree.
-  List<LocalId> displayRoots() => _splicedChildren(displayDocument.roots);
+  List<LocalId> displayRoots() => displayDocument.roots;
 
   /// The child node ids of [id] in the display tree.
   List<LocalId> displayChildren(LocalId id) =>
-      _splicedChildren(displayDocument.nodes[id]?.children ?? const []);
-
-  // Replaces any synthetic compose node in [ids] with its own children, so the
-  // handedness adapter is invisible and its prefab content appears in its place.
-  List<LocalId> _splicedChildren(List<LocalId> ids) {
-    if (_composed == null || !ids.any(_isSyntheticComposedNode)) return ids;
-    final out = <LocalId>[];
-    for (final id in ids) {
-      if (_isSyntheticComposedNode(id)) {
-        out.addAll(_splicedChildren(displayDocument.nodes[id]?.children ?? []));
-      } else {
-        out.add(id);
-      }
-    }
-    return out;
-  }
+      displayDocument.nodes[id]?.children ?? const [];
 
   /// The message of the most recent command failure, for the UI to surface.
   /// Set when [run] throws so a fire-and-forget edit (an inspector field, a
@@ -160,18 +166,40 @@ class EditorController extends ChangeNotifier {
     _ensureStageEnvironment(session.document);
     final controller = EditorController._(
       session,
-      Scene(),
+      // The env var forces the per-object light path, for A/B diagnosing
+      // clustered-lighting artifacts without a rebuild.
+      Scene()
+        ..punctualLightClustering =
+            Platform.environment['FLUTTER_SCENE_EDITOR_NO_LIGHT_CLUSTERING'] !=
+            '1',
       baseDirectory,
       componentRegistry ?? defaultComponentRegistry(),
     );
-    // Keep prefab-internal nodes (which live only in the composed document)
-    // selectable across edits, not just source nodes; but not synthetic compose
-    // machinery (the handedness adapter), which is not editable.
+    controller.fmatLibrary = EditorFmatLibrary(
+      resolvePath: controller._resolveAssetPath,
+      onReload: controller._onFmatReload,
+      onError: (message) => controller.lastError.value = message,
+      onStructuralChange: controller.recompose,
+    );
+    // Keep prefab-internal nodes selectable across source edits. Evaluated
+    // per check; a tear-off would bind the nodes map captured before the
+    // first compose and prune every prefab-member selection on each commit.
     session.selectionValidId = (id) =>
-        controller.displayDocument.nodes.containsKey(id) &&
-        !controller._isSyntheticComposedNode(id);
+        controller.displayDocument.nodes.containsKey(id);
     await controller._realizeAll();
     session.selection.addListener(controller._onSelectionChanged);
+    // The title marks unsaved work, so a dirtiness change is a rebuild.
+    session.addDirtyListener(controller.notifyListeners);
+    // Restore the document's carried editor state. The selection applies
+    // here; the shell reads [restoredEditorState] for the camera pose.
+    final editorState = session.document.editor;
+    if (editorState != null) {
+      controller.restoredEditorState = editorState;
+      final valid = editorState.selection
+          .where(session.document.nodes.containsKey)
+          .toList();
+      if (valid.isNotEmpty) session.selection.set(valid);
+    }
     return controller;
   }
 
@@ -183,8 +211,38 @@ class EditorController extends ChangeNotifier {
   // Editor selection-highlight color (linear RGBA), a warm orange.
   static final Vector4 _highlightColor = Vector4(1.0, 0.55, 0.1, 1.0);
 
+  /// A selected primitive like the Add menu's, drawn only in the viewport's
+  /// warm-up so adding the first one does not stall on its pipelines.
+  late final List<Node> warmUpNodes = [
+    Node(mesh: Mesh(CuboidGeometry(Vector3.all(1)), PhysicallyBasedMaterial()))
+      ..highlightColor = _highlightColor,
+  ];
+
   void _onSelectionChanged() {
     _syncHighlights();
+    notifyListeners();
+  }
+
+  // A hot-swapped `.fmat` shader repaints on its own (the shaders refreshed
+  // in place), but a sky shader also drives baked sky lighting, so any bound
+  // sky environment backed by an fmat re-bakes.
+  void _onFmatReload() {
+    void invalidate(SkyEnvironment? skyEnvironment) {
+      if (skyEnvironment?.source is PreprocessedSky) {
+        skyEnvironment!.invalidate();
+      }
+    }
+
+    invalidate(scene.skyEnvironment);
+    invalidate(scene.baseEnvironment?.skyEnvironment);
+    for (final node in _liveById.values) {
+      invalidate(
+        node
+            .getComponent<EnvironmentVolumeComponent>()
+            ?.settings
+            .skyEnvironment,
+      );
+    }
     notifyListeners();
   }
 
@@ -235,7 +293,7 @@ class EditorController extends ChangeNotifier {
         skybox: SkyboxSpec(PhysicalSkySpec()),
         skyEnvironment: SkyEnvironmentSpec(
           PhysicalSkySpec(),
-          castShadows: true,
+          sunLight: SunLightSpec(),
         ),
       ),
     );
@@ -297,6 +355,59 @@ class EditorController extends ChangeNotifier {
   /// The current selection.
   Selection get selection => session.selection;
 
+  /// Selects [ids], replacing the selection unless [mode] says otherwise
+  /// (`add`, `remove`, `toggle`).
+  ///
+  /// Goes through the `selectNodes` command, so a click, a script, and an
+  /// agent take one path, and the change lands on the undo history.
+  void select(Iterable<LocalId> ids, {String mode = 'replace'}) {
+    final nodeIds = [for (final id in ids) id.toToken()];
+    if (nodeIds.isEmpty && mode == 'replace') {
+      clearSelection();
+      return;
+    }
+    unawaited(run('selectNodes', {'nodeIds': nodeIds, 'mode': mode}));
+  }
+
+  /// Selects exactly [id].
+  void selectOnly(LocalId id) => select([id]);
+
+  /// Selects what an edit just created, without adding a step of its own.
+  /// The selection folds into the edit, so undo and redo move together.
+  void selectAfterEdit(Iterable<LocalId> ids) {
+    final list = ids.toList();
+    if (list.isEmpty) return;
+    selection.set(list);
+    session.history.syncSelectionAfter();
+    notifyListeners();
+  }
+
+  /// Clears the selection.
+  void clearSelection() {
+    if (selection.isEmpty) return;
+    unawaited(run('clearSelection'));
+  }
+
+  /// The outliner listens here; setting a node id asks it to expand the
+  /// node's ancestors and scroll the row into view.
+  final ValueNotifier<LocalId?> outlinerReveal = ValueNotifier(null);
+
+  /// Builds the editor-state block a save writes into the document (camera
+  /// pose plus selection). The app shell provides it; null saves whatever
+  /// the document already carries.
+  EditorStateSpec Function()? editorStateProvider;
+
+  /// The editor state the opened document carried, for the shell to restore
+  /// the viewport camera once it is up. Selection restores at open.
+  EditorStateSpec? restoredEditorState;
+
+  /// Asks the outliner to reveal [id] (expand ancestors, scroll to the row).
+  void revealInOutliner(LocalId id) {
+    // Re-notify even for a repeated id, a second create lands on a fresh row.
+    outlinerReveal.value = null;
+    outlinerReveal.value = id;
+  }
+
   /// Read-only scene-graph queries.
   SceneQuery get query => session.query;
 
@@ -320,8 +431,119 @@ class EditorController extends ChangeNotifier {
   List<ComponentPropertyDef> componentSchema(String type) =>
       _componentRegistry.codecFor(type)?.propertySchema ?? const [];
 
+  /// The full portable schema of component [type], or null when unknown.
+  ComponentSchema? componentSchemaFor(String type) =>
+      _componentRegistry.codecFor(type)?.schema;
+
+  // Claims-scan memo for [codecForLiveComponent]; entries are re-validated
+  // with claims() before use, so a replaced registration cannot go stale.
+  final Map<Type, ComponentCodec> _codecByRuntimeType = {};
+
+  /// The codec whose type claims live [component], or null. Foreign
+  /// components dispatch on their retained spec type; other components scan
+  /// the registry in registration order (memoized by runtime type).
+  ComponentCodec? codecForLiveComponent(Component component) {
+    if (component is ForeignComponent) {
+      return _componentRegistry.codecFor(component.spec.type);
+    }
+    final cached = _codecByRuntimeType[component.runtimeType];
+    if (cached != null && cached.claims(component)) return cached;
+    for (final type in _componentRegistry.types) {
+      final codec = _componentRegistry.codecFor(type);
+      if (codec != null && codec.claims(component)) {
+        _codecByRuntimeType[component.runtimeType] = codec;
+        return codec;
+      }
+    }
+    return null;
+  }
+
+  /// The registered component schemas that declare gizmos, for the
+  /// viewport's per-type visibility menu.
+  List<ComponentSchema> gizmoComponentSchemas() => [
+    for (final schema in _componentRegistry.schemas)
+      if (schema.gizmo != null) schema,
+  ];
+
+  /// Where each foreign (schema-only) component type came from, keyed by
+  /// type: `live` (fetched from the running app), `cache` (a prior fetch), or
+  /// a package name. Types absent from this map are compiled in.
+  final Map<String, String> foreignTypeProvenance = {};
+
+  /// Absolute source file declaring each component type, from project source
+  /// extraction; empty for compiled-in and package components.
+  final Map<String, String> componentSourcePaths = {};
+
+  /// Opens a source file in the user's editor. Wired by the host, which owns
+  /// the editor-command setting.
+  Future<void> Function(String path)? sourceFileOpener;
+
+  /// Registers placeholder codecs for [schemas] whose types have no codec in
+  /// this controller's registry, so documents carrying them realize as inert
+  /// data bags, the inspector edits them from the schema, and Add Component
+  /// offers them. Live-fetched schemas replace earlier placeholder versions
+  /// of the same type ([provenance] `live` wins over `cache`).
+  // Compiled-in codecs always win; live fetches and source extraction are
+  // peers (whichever arrived last is freshest); package manifests beat the
+  // cache; the cache never overwrites anything.
+  static int _provenanceRank(String? provenance) => switch (provenance) {
+    null => 3,
+    'live' || 'source' => 2,
+    'cache' => 0,
+    _ => 1,
+  };
+
+  void adoptForeignSchemas(
+    Iterable<ComponentSchema> schemas, {
+    required String provenance,
+  }) {
+    var changed = false;
+    final incomingRank = _provenanceRank(provenance);
+    for (final schema in schemas) {
+      final existing = _componentRegistry.codecFor(schema.type);
+      final existingRank = existing == null
+          ? -1
+          : _provenanceRank(foreignTypeProvenance[schema.type]);
+      if (incomingRank < existingRank) continue;
+      if (existingRank == 3) continue;
+      _componentRegistry.register(PlaceholderComponentCodec(schema));
+      foreignTypeProvenance[schema.type] = provenance;
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
+
+  /// Forgets foreign component types whose declarations were deleted:
+  /// unregisters their placeholder codecs so Add Component and the schema
+  /// lookups stop knowing them. Documents still carrying one keep it as a
+  /// lossless unknown-type placeholder. Compiled-in codecs are never
+  /// touched.
+  void retireForeignSchemas(Iterable<String> types) {
+    var changed = false;
+    for (final type in types) {
+      if (!foreignTypeProvenance.containsKey(type)) continue;
+      if (_componentRegistry.codecFor(type) is! PlaceholderComponentCodec) {
+        continue;
+      }
+      _componentRegistry.unregister(type);
+      foreignTypeProvenance.remove(type);
+      componentSourcePaths.remove(type);
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
+
   /// The live node realized from document node [id], or null.
   Node? liveNode(LocalId id) => _liveById[id];
+
+  /// The live material on [id]'s first mesh primitive (the material a preview
+  /// should show), or null when the node has no realized mesh.
+  Material? liveMeshMaterial(LocalId id) {
+    final primitives = _liveById[id]?.mesh?.primitives;
+    return primitives == null || primitives.isEmpty
+        ? null
+        : primitives.first.material;
+  }
 
   /// The source-document node id that owns [liveNode] (the node itself, or the
   /// enclosing prefab instance root for a node realized from inside a prefab),
@@ -331,7 +553,8 @@ class EditorController extends ChangeNotifier {
   /// Loads and caches the prefab document referenced by [source].
   ///
   /// Resolves [source.key] relative to [baseDirectory] (or treats it as
-  /// absolute when it starts with `/`). Results are cached keyed by
+  /// absolute when it is an absolute file path). Linked `.fscene`, `.fsceneb`,
+  /// `.glb`, and `.gltf` files are supported. Results are cached keyed by
   /// [source.key] so repeated calls from the inspector rebuild cheaply. Throws
   /// a [StateError] when [baseDirectory] is null and the path is relative, and
   /// an [IOException] when the file cannot be read.
@@ -347,6 +570,9 @@ class EditorController extends ChangeNotifier {
   /// the next [loadPrefabDocument] call. Call this after applying overrides
   /// back to the source file so the inspector reflects the updated content.
   void clearPrefabCache(String key) => _prefabCache.remove(key);
+
+  /// Resolves a scene asset key to an absolute local path when possible.
+  String? resolveAssetPath(String key) => _resolveFilePath(key, baseDirectory);
 
   /// Runs the command named [name] with [params], reflects the resulting
   /// transaction onto the live scene, and notifies listeners. Returns the
@@ -365,6 +591,45 @@ class EditorController extends ChangeNotifier {
     } catch (error) {
       // Surface the failure (a fire-and-forget caller would otherwise swallow
       // it) and rethrow so awaiting callers can still react.
+      lastError.value = '$name, $error';
+      rethrow;
+    }
+  }
+
+  /// Runs [calls] as one undoable step and reflects the result onto the live
+  /// scene. The out-of-process path for a script that edits in bulk; a
+  /// thousand calls are one round trip, one history entry, and one realize.
+  Future<Transaction> runAll(
+    Iterable<CommandCall> calls, {
+    String name = 'Batch edit',
+    Map<String, LocalId>? bindings,
+  }) async {
+    try {
+      final transaction = session.runAll(calls, name: name, bindings: bindings);
+      await _reflect(transaction);
+      notifyListeners();
+      return transaction;
+    } catch (error) {
+      lastError.value = '$name, $error';
+      rethrow;
+    }
+  }
+
+  /// Runs the command named [name] whatever its kind, so a caller that takes
+  /// commands from the registry (the palette, a menu, an extension) does not
+  /// have to know which ones are asynchronous. Application commands await
+  /// their work and return null; every other kind goes through [run].
+  Future<Transaction?> invoke(
+    String name, [
+    Map<String, Object?> params = const {},
+  ]) async {
+    final entry = session.registry.lookup(name);
+    if (entry?.kind != CommandKind.application) return run(name, params);
+    try {
+      await session.invoke(name, params);
+      notifyListeners();
+      return null;
+    } catch (error) {
       lastError.value = '$name, $error';
       rethrow;
     }
@@ -392,12 +657,12 @@ class EditorController extends ChangeNotifier {
     session.commitExternal(
       Transaction(name: 'Import glTF', records: graft.records),
     );
+    if (graft.records.any((r) => r.slot == ChangeSlot.poolPayload)) {
+      payloadsDirty = true;
+    }
     await _realizeAll();
     if (graft.rootIds.isNotEmpty) {
-      selection.selectOnly(graft.rootIds.first);
-      for (final id in graft.rootIds.skip(1)) {
-        selection.add(id);
-      }
+      selectAfterEdit(graft.rootIds);
     }
     notifyListeners();
   }
@@ -485,7 +750,7 @@ class EditorController extends ChangeNotifier {
       'nodeIds': [for (final id in tops) id.toToken()],
     });
     final created = attachedIds(tx);
-    if (created.isNotEmpty) selection.set(created);
+    if (created.isNotEmpty) selectAfterEdit(created);
   }
 
   /// Pastes the clipboard subtrees under the primary selection (the root list
@@ -499,7 +764,7 @@ class EditorController extends ChangeNotifier {
       'subtrees': _clipboard,
     });
     final created = attachedIds(tx);
-    if (created.isNotEmpty) selection.set(created);
+    if (created.isNotEmpty) selectAfterEdit(created);
   }
 
   /// Deletes the selection. Prefab-internal nodes are removed through their
@@ -571,12 +836,24 @@ class EditorController extends ChangeNotifier {
     LocalId dragged,
     LocalId? parent,
     int index,
+  ) => reparentGroupToContainer([dragged], parent, index);
+
+  /// Reparents every node in [ids] into [parent] (the root list when null)
+  /// at [index], as one undoable edit. Used by a multi-selection drag; ids
+  /// nested under other moved ids and moves that would create a cycle are
+  /// skipped by the command.
+  Future<void> reparentGroupToContainer(
+    List<LocalId> ids,
+    LocalId? parent,
+    int? index,
   ) async {
-    await _detachIfAttached(dragged);
-    await run('reparentNode', {
-      'nodeId': dragged.toToken(),
+    for (final id in ids) {
+      await _detachIfAttached(id);
+    }
+    await run('reparentNodes', {
+      'nodeIds': [for (final id in ids) id.toToken()],
       if (parent != null) 'newParentId': parent.toToken(),
-      'index': index,
+      if (index != null) 'index': index,
     });
   }
 
@@ -601,7 +878,7 @@ class EditorController extends ChangeNotifier {
       if (parent != null) 'parent': parent.toToken(),
     });
     final created = attachedIds(tx);
-    if (created.isNotEmpty) selection.set(created);
+    if (created.isNotEmpty) selectAfterEdit(created);
   }
 
   /// The node ids newly added to a container by [transaction] (the difference
@@ -645,6 +922,16 @@ class EditorController extends ChangeNotifier {
       return _override(memberOrigin(id)!, 'visible', visible);
     }
     return run('setNodeVisible', {'nodeId': id.toToken(), 'visible': visible});
+  }
+
+  /// Sets how node [id]'s meshes cast shadows (an override when [id] is
+  /// prefab content).
+  Future<void> setNodeShadowCastingRouted(LocalId id, String mode) {
+    if (!isEditableNode(id)) return Future.value();
+    if (isPrefabMember(id)) {
+      return _override(memberOrigin(id)!, 'shadowCasting', mode);
+    }
+    return run('setNodeShadowCasting', {'nodeId': id.toToken(), 'mode': mode});
   }
 
   /// Sets node [id]'s transform (overrides per supplied component when [id] is
@@ -698,6 +985,102 @@ class EditorController extends ChangeNotifier {
     });
   }
 
+  /// Commits several nodes' local transforms as one undoable edit (a
+  /// multi-selection drag). Ids with no source node (prefab members) are
+  /// skipped; route those through [setNodeTransformRouted] individually.
+  Future<void> setNodeTransformsBatch(
+    Map<LocalId, TrsTransform> transforms, {
+    String name = 'Set transforms',
+  }) async {
+    final records = <ChangeRecord>[];
+    for (final entry in transforms.entries) {
+      final node = document.nodes[entry.key];
+      if (node == null) continue;
+      records.add(
+        ChangeRecord(
+          targetId: entry.key,
+          slot: ChangeSlot.transform,
+          oldValue: TransformChange(node.transform),
+          newValue: TransformChange(entry.value),
+        ),
+      );
+    }
+    if (records.isEmpty) return;
+    final transaction = Transaction(name: name, records: records);
+    session.applyTransient(transaction);
+    session.commitExternal(transaction);
+    await _reflect(transaction);
+    notifyListeners();
+  }
+
+  /// Merges [raw] into component [type] on every node in [ids], as one
+  /// undoable edit. Ids inside prefab content route through the override
+  /// path individually (their state lives on the instance, not the node).
+  Future<void> setComponentPropertiesOnNodes(
+    Iterable<LocalId> ids,
+    String type,
+    Map<String, Object?> raw,
+  ) => setComponentPropertiesPerNode({for (final id in ids) id: raw}, type);
+
+  /// Like [setComponentPropertiesOnNodes], with per-node property maps (a
+  /// multi-selection edit of one axis keeps each node's other axes).
+  Future<void> setComponentPropertiesPerNode(
+    Map<LocalId, Map<String, Object?>> byNode,
+    String type,
+  ) async {
+    final records = <ChangeRecord>[];
+    for (final entry in byNode.entries) {
+      final id = entry.key;
+      final raw = entry.value;
+      if (!isEditableNode(id)) continue;
+      if (memberOrigin(id) != null) {
+        for (final property in raw.entries) {
+          await setComponentPropertyRouted(
+            id,
+            type,
+            property.key,
+            property.value!,
+          );
+        }
+        continue;
+      }
+      final node = document.nodes[id];
+      final existing = node?.components
+          .where((c) => c.type == type)
+          .firstOrNull;
+      if (node == null || existing == null) continue;
+      final coerced = optionalPropertyMap(
+        {'properties': raw},
+        'properties',
+        schema: componentSchemaFor(type),
+      );
+      final merged = ComponentSpec(
+        type,
+        properties: {...existing.properties, ...coerced},
+      );
+      records.add(
+        ChangeRecord(
+          targetId: id,
+          slot: ChangeSlot.components,
+          oldValue: ComponentListChange(List.of(node.components)),
+          newValue: ComponentListChange([
+            for (final component in node.components)
+              if (component.type == type) merged else component,
+          ]),
+        ),
+      );
+    }
+    if (records.isEmpty) return;
+    final transaction = Transaction(
+      name: 'Set component properties ($type)',
+      records: records,
+    );
+    session.applyTransient(transaction);
+    session.commitExternal(transaction);
+    await _reflect(transaction);
+    notifyListeners();
+  }
+
   Future<void> _override(
     PrefabMemberOrigin origin,
     String path,
@@ -708,6 +1091,69 @@ class EditorController extends ChangeNotifier {
     'path': path,
     'value': value,
   });
+
+  /// Authoring defaults seeded onto components the editor creates, where the
+  /// schema default is a trap. Lights default to `range = 0` (infinite reach),
+  /// which defeats light culling; an editor-created light starts bounded and
+  /// the author widens it deliberately.
+  static const Map<String, Map<String, Object?>> _creationDefaults = {
+    'pointLight': {'range': 10.0},
+    'spotLight': {'range': 10.0},
+    'rectAreaLight': {'range': 8.0},
+  };
+
+  /// Adds component [type] to node [id], routed: a source-document node gets
+  /// a plain component; a prefab member records it on the enclosing instance.
+  Future<void> addComponentRouted(LocalId id, String type) {
+    final defaults = _creationDefaults[type];
+    if (document.nodes.containsKey(id)) {
+      return run('addComponent', {
+        'nodeId': id.toToken(),
+        'componentType': type,
+        if (defaults != null) 'properties': defaults,
+      });
+    }
+    final origin = memberOrigin(id);
+    if (origin == null) return Future.value();
+    return run('addPrefabMemberComponent', {
+      'nodeId': origin.instanceId.toToken(),
+      'memberId': origin.prefabLocalId.toToken(),
+      'componentType': type,
+      if (defaults != null) 'properties': defaults,
+    });
+  }
+
+  /// Removes component [type] from node [id], routed like
+  /// [addComponentRouted]. On a member this removes only an instance-added
+  /// component; prefab-authored components are not removable here.
+  Future<void> removeComponentRouted(LocalId id, String type) {
+    if (document.nodes.containsKey(id)) {
+      return run('removeComponent', {
+        'nodeId': id.toToken(),
+        'componentType': type,
+      });
+    }
+    final origin = memberOrigin(id);
+    if (origin == null) return Future.value();
+    return run('removePrefabMemberComponent', {
+      'nodeId': origin.instanceId.toToken(),
+      'memberId': origin.prefabLocalId.toToken(),
+      'componentType': type,
+    });
+  }
+
+  /// The component types the enclosing instance has added to member [id]
+  /// (empty for source-document nodes), the set removable in the inspector.
+  Set<String> memberAddedComponentTypes(LocalId id) {
+    final origin = memberOrigin(id);
+    if (origin == null) return const {};
+    final instance = document.nodes[origin.instanceId]?.instance;
+    if (instance == null) return const {};
+    return {
+      for (final mc in instance.memberComponents)
+        if (mc.member == origin.prefabLocalId) mc.component.type,
+    };
+  }
 
   /// Undoes the last edit, reflecting it onto the live scene.
   Future<void> undo() async {
@@ -741,6 +1187,31 @@ class EditorController extends ChangeNotifier {
     previewEpoch.value++;
   }
 
+  /// Live-previews one component property on node [id] without touching the
+  /// document or history, so a slider/color drag (a light's color or
+  /// intensity, say) updates the viewport continuously. The final value is
+  /// committed once with `setComponentPropertyRouted` on release.
+  void previewComponentProperty(
+    LocalId id,
+    String componentType,
+    String name,
+    PropertyValue value,
+  ) {
+    final live = _liveById[id];
+    final realizer = _resourceRealizer;
+    if (live == null || realizer == null) return;
+    final codec = _componentRegistry.codecFor(componentType);
+    if (codec == null) return;
+    final context = RealizeContext(document, resources: realizer)
+      ..resolveNode = (nodeId) => _liveById[nodeId];
+    for (final component in live.getComponents<Component>()) {
+      if (codec.writeLiveProperty(component, name, value, context)) {
+        previewEpoch.value++;
+        return;
+      }
+    }
+  }
+
   /// Live-previews a material factor on node [id]'s realized mesh without
   /// touching the document or history, so a slider/color drag updates the
   /// viewport continuously. Commit the final value once with
@@ -753,6 +1224,12 @@ class EditorController extends ChangeNotifier {
     final color = _colorVec(raw);
     for (final primitive in mesh.primitives) {
       final material = primitive.material;
+      // An fmat material previews through its typed parameters, keyed by the
+      // sidecar-declared parameter name.
+      if (material is PreprocessedMaterial) {
+        _previewFmatParameter(material, key, raw, color);
+        continue;
+      }
       switch (key) {
         case 'baseColor' when color != null:
           if (material is PhysicallyBasedMaterial) {
@@ -763,6 +1240,10 @@ class EditorController extends ChangeNotifier {
         case 'emissive' when color != null:
           if (material is PhysicallyBasedMaterial) {
             material.emissiveFactor = color;
+          }
+        case 'emissiveStrength' when raw is num:
+          if (material is PhysicallyBasedMaterial) {
+            material.emissiveStrength = raw.toDouble();
           }
         case 'metallic' when raw is num:
           if (material is PhysicallyBasedMaterial) {
@@ -803,6 +1284,7 @@ class EditorController extends ChangeNotifier {
         'alphaCutoff' => material.alphaCutoff,
         'baseColor' => rgba(material.baseColorFactor),
         'emissive' => rgba(material.emissiveFactor),
+        'emissiveStrength' => material.emissiveStrength,
         _ => null,
       };
     }
@@ -810,6 +1292,35 @@ class EditorController extends ChangeNotifier {
       return rgba(material.baseColorFactor);
     }
     return null;
+  }
+
+  /// Live-previews one look property of the stage's global environment
+  /// resource during a slider drag (effects included), without touching the
+  /// document or history; commit with `setEnvironmentProperties` on release.
+  /// A non-global environment (a volume's) is ignored, its preview path
+  /// would wrongly restyle the whole scene.
+  void previewEnvironmentProperty(LocalId id, String key, Object value) {
+    if (document.stage.environmentRef != id) return;
+    final resource = document.resource(id);
+    if (resource is! EnvironmentResource) return;
+    _reapplyGlobalEnvironmentInPlace(
+      environmentResourceWithProperties(resource, {key: value}),
+    );
+  }
+
+  /// Live-previews one sun-light property of the stage's global environment
+  /// during a slider drag, without touching the document or history; commit
+  /// with `setEnvironmentSunLightProperties` on release. Ignores non-global
+  /// environments and ones without an analytic sun.
+  void previewEnvironmentSunProperty(LocalId id, String key, Object value) {
+    if (document.stage.environmentRef != id) return;
+    final resource = document.resource(id);
+    if (resource is! EnvironmentResource) return;
+    final preview = environmentResourceWithSunProperties(resource, {
+      key: value,
+    });
+    if (preview == null) return;
+    _reapplyGlobalEnvironmentInPlace(preview);
   }
 
   /// Live-previews scene-wide settings on the live scene without touching the
@@ -963,6 +1474,32 @@ class EditorController extends ChangeNotifier {
     }
   }
 
+  static void _previewFmatParameter(
+    PreprocessedMaterial material,
+    String key,
+    Object raw,
+    Vector4? color,
+  ) {
+    try {
+      if (color != null) {
+        material.parameters.setColor(
+          key,
+          ui.Color.from(
+            alpha: color.a,
+            red: color.r,
+            green: color.g,
+            blue: color.b,
+          ),
+        );
+      } else if (raw is num) {
+        material.parameters[key] = raw;
+      }
+    } catch (_) {
+      // An unknown or mistyped parameter is a benign preview no-op; the
+      // commit path reports real failures.
+    }
+  }
+
   static Vector4? _colorVec(Object raw) {
     if (raw is Map) {
       final r = raw['r'], g = raw['g'], b = raw['b'], a = raw['a'];
@@ -979,18 +1516,49 @@ class EditorController extends ChangeNotifier {
     ChangeSlot.transform,
     ChangeSlot.visible,
     ChangeSlot.layers,
+    ChangeSlot.shadowCastingMode,
     ChangeSlot.name,
   };
 
+  /// Whether any committed, undone, or redone transaction has touched the
+  /// payload pool since the last save. When set, a save must rewrite the
+  /// payload sidecar or the new bytes are lost on reopen (the lean `.fscene`
+  /// text carries only descriptors). Cleared by the save path.
+  bool payloadsDirty = false;
+
   Future<void> _reflect(Transaction transaction) async {
     if (transaction.isEmpty) return;
+    if (transaction.records.any((r) => r.slot == ChangeSlot.poolPayload)) {
+      payloadsDirty = true;
+    }
     // A stage-only edit just re-applies scene-wide settings; no re-realize.
     if (transaction.records.every((r) => r.slot == ChangeSlot.stage)) {
       await realizeStage(
         document,
         scene,
         environmentLoader: _loadAssetEnvironment,
+        fmatSkyLoader: fmatLibrary.loadSky,
       );
+      return;
+    }
+    // Creating an unreferenced resource has no live-scene effect. Primitive
+    // creation builds its geometry and material before attaching either to a
+    // node, so realizing the entire existing scene here is pure waste. An fmat
+    // material is the exception: compile it now (async) so the realizer has it
+    // cached when a mesh later references it, instead of the synchronous
+    // component realize degrading to unlit.
+    if (transaction.records.every(
+      (r) =>
+          r.slot == ChangeSlot.poolResource &&
+          r.oldValue is ResourceChange &&
+          (r.oldValue as ResourceChange).value == null,
+    )) {
+      final fmatCreates = transaction.records
+          .map((r) => r.targetId)
+          .where(_isFmatMaterial)
+          .toSet();
+      if (fmatCreates.isEmpty) return;
+      await _reflectMaterials(fmatCreates);
       return;
     }
     // An environment-resource edit re-resolves only the affected environments
@@ -1020,6 +1588,15 @@ class EditorController extends ChangeNotifier {
       );
       return;
     }
+    if (_reflectRemovedNodes(transaction)) return;
+    if (_reflectRestoredNodes(transaction)) return;
+    if (_reflectAddedNode(transaction)) return;
+    if (_reflectComponents(transaction)) return;
+    if (transaction.records.every((r) => r.slot == ChangeSlot.instance) &&
+        _reflectInstanceDelta(transaction)) {
+      return;
+    }
+    if (_reflectReparentedNodes(transaction)) return;
     final cheap = transaction.records.every(
       (r) => _cheapSlots.contains(r.slot),
     );
@@ -1041,19 +1618,36 @@ class EditorController extends ChangeNotifier {
   // would leave the render item pointing at the old object until the next full
   // re-realize. Mutating in place keeps the render item's material live.
   Future<void> _reflectMaterials(Set<LocalId> ids) async {
-    final realizer = ResourceRealizer(
-      document,
-      textureLoader: _loadAssetTexture,
-    );
-    // TODO(material-reflect-textures): preload re-decodes every texture in the
-    // document, not just the changed materials' own textures. Cheap for the
-    // common factor edit (no textures), but scope it to the changed materials'
-    // dependencies for texture-heavy scenes.
-    await realizer.preload(includeEnvironments: false);
+    // An fmat resource whose live material was built from a different `.fmat`
+    // (or never loaded and fell back to unlit) needs new shaders, which only
+    // a full realize swaps in.
+    if (_fmatMaterialsNeedRealize(ids)) {
+      await _realizeAll();
+      notifyListeners();
+      return;
+    }
+    // The composed document holds the resource objects captured at compose
+    // time, and a material edit replaces (or creates) the host document's
+    // object; refresh the composed copies (host resource ids pass through
+    // composition unchanged, so inserting a newly created one is safe) so
+    // the realizer reloads the fresh values in place instead of a full
+    // re-realize per slider commit.
+    final composed = _composed;
+    if (composed != null) {
+      for (final id in ids) {
+        final updated = document.resource(id);
+        if (updated != null) composed.resources[id] = updated;
+      }
+    }
+    final realizer = _resourceRealizer;
+    if (realizer == null) {
+      await _realizeAll();
+      return;
+    }
     final rebuilt = <LocalId, Material>{};
     for (final id in ids) {
       if (document.resource(id) is MaterialResource) {
-        rebuilt[id] = realizer.material(id);
+        rebuilt[id] = await realizer.reloadMaterial(id);
       }
     }
     if (rebuilt.isEmpty) return;
@@ -1074,14 +1668,511 @@ class EditorController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Whether resource [id] is an fmat material (which compiles asynchronously).
+  bool _isFmatMaterial(LocalId id) {
+    final res = document.resource(id);
+    return res is MaterialResource && res.type == 'fmat';
+  }
+
+  // Whether any changed fmat material resource cannot be reconciled onto its
+  // live material in place: the live side is not a PreprocessedMaterial (an
+  // earlier load failed and degraded to unlit) or was built from a different
+  // `.fmat` source.
+  bool _fmatMaterialsNeedRealize(Set<LocalId> ids) {
+    final fmatIds = <LocalId, String?>{};
+    for (final id in ids) {
+      final res = document.resource(id);
+      if (res is MaterialResource && res.type == 'fmat') {
+        fmatIds[id] = res.asset?.key;
+      }
+    }
+    if (fmatIds.isEmpty) return false;
+    for (final node in _liveById.values) {
+      for (final mesh in node.getComponents<MeshComponent>()) {
+        for (final primitive in mesh.mesh.primitives) {
+          final origin = resourceOrigin(primitive.material);
+          if (origin == null || !fmatIds.containsKey(origin.resourceId)) {
+            continue;
+          }
+          final material = primitive.material;
+          if (material is! PreprocessedMaterial ||
+              fmatSourcePathOf(material) != fmatIds[origin.resourceId]) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // Adds the empty node produced by createNode directly to the retained live
+  // graph. More complex structural edits still use the full realization path.
+  bool _reflectAddedNode(Transaction transaction) {
+    if (_composed != null || _realizedRoot == null) return false;
+    if (transaction.records.any(
+      (record) =>
+          record.slot != ChangeSlot.poolNode &&
+          record.slot != ChangeSlot.children &&
+          record.slot != ChangeSlot.roots,
+    )) {
+      return false;
+    }
+    final additions = transaction.records.where(
+      (record) =>
+          record.slot == ChangeSlot.poolNode &&
+          record.oldValue is NodeChange &&
+          (record.oldValue as NodeChange).value == null &&
+          document.nodes.containsKey(record.targetId),
+    );
+    if (additions.length != 1) return false;
+    final id = additions.single.targetId;
+    final spec = document.nodes[id]!;
+    if (spec.components.isNotEmpty ||
+        spec.children.isNotEmpty ||
+        spec.skin != null ||
+        spec.instance != null) {
+      return false;
+    }
+    LocalId? parentId;
+    for (final entry in document.nodes.entries) {
+      if (entry.value.children.contains(id)) {
+        parentId = entry.key;
+        break;
+      }
+    }
+    final parent = parentId == null ? _realizedRoot : _liveById[parentId];
+    if (parent == null) return false;
+    final live = tagNodeId(
+      Node(name: spec.name)
+        ..layers = spec.layers
+        ..visible = spec.visible
+        ..shadowCastingMode = shadowCastingModeFromName(spec.shadowCastingMode),
+      id,
+    );
+    applyTransformSpec(live, spec.transform);
+    parent.add(live);
+    _liveById[id] = live;
+    _sourceIdByLive[live] = id;
+    return true;
+  }
+
+  // Removes live nodes for a structural deletion, including undoing a freshly
+  // created node. The document records already identify the entire removed
+  // subtree, so no unrelated node or resource needs to be rebuilt.
+  bool _reflectRemovedNodes(Transaction transaction) {
+    if (_composed != null || _realizedRoot == null) return false;
+    if (transaction.records.any(
+      (record) =>
+          record.slot != ChangeSlot.poolNode &&
+          record.slot != ChangeSlot.children &&
+          record.slot != ChangeSlot.roots,
+    )) {
+      return false;
+    }
+    final removed = <LocalId, Node>{};
+    for (final record in transaction.records) {
+      if (record.slot != ChangeSlot.poolNode ||
+          document.nodes.containsKey(record.targetId)) {
+        continue;
+      }
+      final live = _liveById[record.targetId];
+      if (live != null) removed[record.targetId] = live;
+    }
+    if (removed.isEmpty) return false;
+    final removedNodes = removed.values.toSet();
+    for (final live in removed.values) {
+      final parent = live.parent;
+      if (parent != null && !removedNodes.contains(parent)) {
+        parent.remove(live);
+      }
+    }
+    for (final entry in removed.entries) {
+      _liveById.remove(entry.key);
+      _sourceIdByLive.remove(entry.value);
+    }
+    return true;
+  }
+
+  // Rebuilds live nodes for a structural restoration (undoing a delete).
+  // Such a transaction touches no resources, so the retained realizer serves
+  // the subtree realize and nothing else rebuilds; without this, undoing a
+  // delete re-realized the whole scene (seconds in a large document).
+  bool _reflectRestoredNodes(Transaction transaction) {
+    final realizer = _resourceRealizer;
+    if (_composed != null || _realizedRoot == null || realizer == null) {
+      return false;
+    }
+    // Skins bind only during a full realize, so a skinned document takes the
+    // slow path.
+    if (document.skins.isNotEmpty) return false;
+    if (transaction.records.any(
+      (record) =>
+          record.slot != ChangeSlot.poolNode &&
+          record.slot != ChangeSlot.children &&
+          record.slot != ChangeSlot.roots,
+    )) {
+      return false;
+    }
+    final restored = <LocalId, NodeSpec>{};
+    for (final record in transaction.records) {
+      if (record.slot != ChangeSlot.poolNode) continue;
+      final spec = document.nodes[record.targetId];
+      if (spec == null || _liveById.containsKey(record.targetId)) continue;
+      restored[record.targetId] = spec;
+    }
+    if (restored.isEmpty) return false;
+    for (final spec in restored.values) {
+      if (spec.skin != null || spec.instance != null) return false;
+    }
+    // Animation channels bind their target nodes at full realize, so a
+    // restored node that an animation drives would come back unbound; only
+    // such documents take the slow path.
+    if (document.animations.isNotEmpty) {
+      final restoredNames = restored.values.map((s) => s.name).toSet();
+      for (final animation in document.animations.values) {
+        for (final (target, targetName) in [
+          for (final c in animation.channels) (c.target, c.targetName),
+          for (final c in animation.pathChannels) (c.target, c.targetName),
+        ]) {
+          if (restored.containsKey(target) ||
+              restoredNames.contains(targetName)) {
+            return false;
+          }
+        }
+      }
+    }
+    // Build the whole restored forest detached, so any bail below leaves the
+    // live graph untouched and the full realize can take over.
+    final nodes = <LocalId, Node>{};
+    final context = RealizeContext(document, resources: realizer)
+      ..resolveNode = (id) => nodes[id] ?? _liveById[id];
+    for (final spec in restored.values) {
+      final node = tagNodeId(
+        Node(name: spec.name)
+          ..layers = spec.layers
+          ..visible = spec.visible
+          ..shadowCastingMode = shadowCastingModeFromName(
+            spec.shadowCastingMode,
+          ),
+        spec.id,
+      );
+      applyTransformSpec(node, spec.transform);
+      nodes[spec.id] = node;
+    }
+    for (final spec in restored.values) {
+      final node = nodes[spec.id]!;
+      for (final childId in spec.children) {
+        final child = nodes[childId];
+        // A delete captures its entire subtree, so every child of a restored
+        // node is restored with it; anything else is a shape this path does
+        // not understand.
+        if (child == null) return false;
+        node.add(child);
+      }
+      for (final componentSpec in spec.components) {
+        final component = _componentRegistry.realize(componentSpec, context);
+        if (component == null) return false;
+        node.addComponent(component);
+      }
+    }
+    context.runAfterRealize();
+    // Attach each restored top-level subtree under its live parent (or the
+    // realized root for document roots). Live child order may differ from the
+    // document's; the outliner and serialization read the document, and draw
+    // order does not depend on sibling order.
+    final topLevel = restored.keys.where((id) {
+      for (final other in restored.values) {
+        if (other.children.contains(id)) return false;
+      }
+      return true;
+    });
+    final attachments = <(Node, Node)>[];
+    for (final id in topLevel) {
+      Node? parent;
+      if (document.roots.contains(id)) {
+        parent = _realizedRoot;
+      } else {
+        for (final entry in document.nodes.entries) {
+          if (entry.value.children.contains(id)) {
+            parent = _liveById[entry.key];
+            break;
+          }
+        }
+      }
+      if (parent == null) return false;
+      attachments.add((parent, nodes[id]!));
+    }
+    for (final (parent, node) in attachments) {
+      parent.add(node);
+    }
+    for (final entry in nodes.entries) {
+      _liveById[entry.key] = entry.value;
+      _sourceIdByLive[entry.value] = entry.key;
+    }
+    _syncHighlights();
+    return true;
+  }
+
+  // Moves live nodes for a reparent or reorder (children/roots list records,
+  // plus the world-preserving transform records that ride along), so an
+  // outliner drag does not re-realize the scene.
+  bool _reflectReparentedNodes(Transaction transaction) {
+    if (_composed != null || _realizedRoot == null) return false;
+    if (transaction.records.any(
+      (record) =>
+          record.slot != ChangeSlot.children &&
+          record.slot != ChangeSlot.roots &&
+          record.slot != ChangeSlot.transform,
+    )) {
+      return false;
+    }
+    final containers = [
+      for (final record in transaction.records)
+        if (record.slot != ChangeSlot.transform) record,
+    ];
+    if (containers.isEmpty) return false;
+    // A list change that adds or removes nodes is structural (delete,
+    // restore, graft), not a reparent; every mentioned id must be a live
+    // document node already.
+    for (final record in containers) {
+      for (final change in [record.oldValue, record.newValue]) {
+        if (change is! IdListChange) return false;
+        for (final id in change.value) {
+          if (!document.nodes.containsKey(id) || !_liveById.containsKey(id)) {
+            return false;
+          }
+        }
+      }
+      if (record.slot == ChangeSlot.children &&
+          (!document.nodes.containsKey(record.targetId) ||
+              !_liveById.containsKey(record.targetId))) {
+        return false;
+      }
+    }
+    // Reattach any node whose live parent no longer matches the document.
+    for (final record in containers) {
+      final Node parentLive;
+      final List<LocalId> current;
+      if (record.slot == ChangeSlot.roots) {
+        parentLive = _realizedRoot!;
+        current = document.roots;
+      } else {
+        parentLive = _liveById[record.targetId]!;
+        current = document.nodes[record.targetId]!.children;
+      }
+      for (final id in current) {
+        final live = _liveById[id]!;
+        if (!identical(live.parent, parentLive)) {
+          live.parent?.remove(live);
+          parentLive.add(live);
+        }
+      }
+    }
+    for (final record in transaction.records) {
+      if (record.slot != ChangeSlot.transform) continue;
+      final docNode = document.nodes[record.targetId];
+      final live = _liveById[record.targetId];
+      if (docNode != null && live != null) {
+        live.localTransform = docNode.transform.toMatrix4();
+      }
+    }
+    return true;
+  }
+
+  // Replaces components only on the nodes whose component lists changed.
+  // Component codecs are synchronous once the retained resource realizer has
+  // loaded the document, so this avoids rebuilding unrelated nodes/resources.
+  bool _reflectComponents(Transaction transaction) {
+    if (_resourceRealizer == null) return false;
+    if (!transaction.records.every(
+      (record) => record.slot == ChangeSlot.components,
+    )) {
+      return false;
+    }
+    final ids = transaction.records.map((record) => record.targetId).toSet();
+    final context = RealizeContext(document, resources: _resourceRealizer)
+      ..resolveNode = (id) => _liveById[id];
+    final replacements = <Node, List<Component>>{};
+    for (final id in ids) {
+      final spec = document.nodes[id];
+      final live = _liveById[id];
+      if (spec == null || live == null) return false;
+      // A prefab instance's composed node merges prefab-authored components
+      // with the host spec's, so realizing from the host spec alone would
+      // wipe the authored ones (and the composed mirror below would bake the
+      // wipe in). Instance edits take the full realize path.
+      if (spec.instance != null) return false;
+      final components = <Component>[];
+      for (final componentSpec in spec.components) {
+        final component = _componentRegistry.realize(componentSpec, context);
+        if (component == null) return false;
+        components.add(component);
+      }
+      replacements[live] = components;
+    }
+    for (final entry in replacements.entries) {
+      for (final component in entry.key.getComponents<Component>().toList()) {
+        entry.key.removeComponent(component);
+      }
+      for (final component in entry.value) {
+        entry.key.addComponent(component);
+      }
+    }
+    // Mirror onto the composed document (the display tree), which holds its
+    // own node copies when the scene has prefab instances; without this the
+    // inspector shows stale values after the in-place edit.
+    if (_composed != null) {
+      for (final id in ids) {
+        final composedNode = _composed!.nodes[id];
+        final spec = document.nodes[id];
+        if (composedNode == null || spec == null || composedNode == spec) {
+          continue;
+        }
+        composedNode.components
+          ..clear()
+          ..addAll(spec.components);
+      }
+    }
+    context.runAfterRealize();
+    return true;
+  }
+
+  // A prefab-instance edit that only adds or updates override values (the
+  // routed member property commit) patches the composed document and the
+  // affected live member in place. Anything structural (a removed override,
+  // changed attachments or member components, a different source) returns
+  // false for the full realize. Override objects pass through unchanged
+  // rebuilds by identity, so identity comparison finds the delta.
+  bool _reflectInstanceDelta(Transaction transaction) {
+    final composed = _composed;
+    if (composed == null || _resourceRealizer == null) return false;
+    final changes = <(LocalId, PropertyOverride)>[];
+    for (final record in transaction.records) {
+      if (record.slot != ChangeSlot.instance) return false;
+      final old = (record.oldValue as PrefabInstanceChange).value;
+      final next = (record.newValue as PrefabInstanceChange).value;
+      if (old == null || next == null) return false;
+      if (old.source.key != next.source.key ||
+          old.load != next.load ||
+          !identical(old.attachments, next.attachments) ||
+          !identical(old.removedNodes, next.removedNodes) ||
+          !identical(old.addedComponents, next.addedComponents) ||
+          !identical(old.removedComponentTypes, next.removedComponentTypes) ||
+          !identical(old.memberComponents, next.memberComponents)) {
+        return false;
+      }
+      final previous = <(LocalId, String), PropertyOverride>{
+        for (final o in old.overrides) (o.target, o.path): o,
+      };
+      for (final o in next.overrides) {
+        final before = previous.remove((o.target, o.path));
+        if (before == null || !identical(before.value, o.value)) {
+          changes.add((record.targetId, o));
+        }
+      }
+      // A leftover means an override was removed; its value reverts to the
+      // prefab's own, which only a recompose can recover.
+      if (previous.isNotEmpty) return false;
+    }
+    for (final (instanceId, override) in changes) {
+      final composedId = _composedMemberId(instanceId, override.target);
+      if (composedId == null) return false;
+      applyPrefabOverride(
+        composed,
+        PropertyOverride(
+          target: composedId,
+          path: override.path,
+          value: override.value,
+        ),
+      );
+      if (!_reapplyComposedNode(composedId, override.path)) return false;
+    }
+    return true;
+  }
+
+  // The composed-document node the member [prefabLocalId] of [instanceId]
+  // expanded to (the instance node itself for the merged prefab root).
+  LocalId? _composedMemberId(LocalId instanceId, LocalId prefabLocalId) {
+    if (_memberOrigins[instanceId]?.prefabLocalId == prefabLocalId) {
+      return instanceId;
+    }
+    for (final entry in _memberOrigins.entries) {
+      if (entry.value.instanceId == instanceId &&
+          entry.value.prefabLocalId == prefabLocalId) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  // Refreshes the slice of live node [id] that composed-document property
+  // [path] feeds: components re-realize from the composed spec for a
+  // component path, the transform and flags copy directly. Unknown paths
+  // return false so the caller falls back to the full realize.
+  // Mirrors an override the compose layer already applied to the composed
+  // spec onto the live node, dispatching on the compose layer's own path
+  // classification so the grammar lives in one place.
+  bool _reapplyComposedNode(LocalId id, String path) {
+    final composed = _composed;
+    final realizer = _resourceRealizer;
+    final spec = composed?.nodes[id];
+    final live = _liveById[id];
+    if (composed == null || realizer == null || spec == null || live == null) {
+      return false;
+    }
+    switch (prefabOverrideAspect(path)) {
+      case PrefabOverrideAspect.name:
+        return true;
+      case PrefabOverrideAspect.visible:
+        live.visible = spec.visible;
+        return true;
+      case PrefabOverrideAspect.layers:
+        live.layers = spec.layers;
+        return true;
+      case PrefabOverrideAspect.shadowCasting:
+        live.shadowCastingMode = shadowCastingModeFromName(
+          spec.shadowCastingMode,
+        );
+        return true;
+      case PrefabOverrideAspect.transform:
+        live.localTransform = spec.transform.toMatrix4();
+        return true;
+      case PrefabOverrideAspect.unsupported:
+        return false;
+      case PrefabOverrideAspect.components:
+        break;
+    }
+    final context = RealizeContext(composed, resources: realizer)
+      ..resolveNode = (nodeId) => _liveById[nodeId];
+    final components = <Component>[];
+    for (final componentSpec in spec.components) {
+      final component = _componentRegistry.realize(componentSpec, context);
+      if (component == null) return false;
+      components.add(component);
+    }
+    for (final component in live.getComponents<Component>().toList()) {
+      live.removeComponent(component);
+    }
+    for (final component in components) {
+      live.addComponent(component);
+    }
+    context.runAfterRealize();
+    return true;
+  }
+
   // Copies the renderable fields of the freshly realized [from] onto the live
   // [into], in place. Only same-type materials are reconciled (a material's
   // type does not change through setMaterialProperties).
+  // Copies every property the realizer's _pbr reads from the document; a
+  // field missed here silently never reaches the live material on commit
+  // (the slider preview writes it directly, so the miss shows up as edits
+  // capped at the slider's reach).
   static void _applyMaterialInto(Material from, Material into) {
     if (from is PhysicallyBasedMaterial && into is PhysicallyBasedMaterial) {
       into
         ..baseColorFactor = from.baseColorFactor
         ..emissiveFactor = from.emissiveFactor
+        ..emissiveStrength = from.emissiveStrength
         ..metallicFactor = from.metallicFactor
         ..roughnessFactor = from.roughnessFactor
         ..occlusionStrength = from.occlusionStrength
@@ -1090,15 +2181,33 @@ class EditorController extends ChangeNotifier {
         ..alphaMode = from.alphaMode
         ..alphaCutoff = from.alphaCutoff
         ..baseColorTexture = from.baseColorTexture
+        ..baseColorTextureTransform = from.baseColorTextureTransform
+        ..baseColorTextureTexCoord = from.baseColorTextureTexCoord
         ..metallicRoughnessTexture = from.metallicRoughnessTexture
+        ..metallicRoughnessTextureTransform =
+            from.metallicRoughnessTextureTransform
+        ..metallicRoughnessTextureTexCoord =
+            from.metallicRoughnessTextureTexCoord
         ..normalTexture = from.normalTexture
+        ..normalTextureTransform = from.normalTextureTransform
+        ..normalTextureTexCoord = from.normalTextureTexCoord
         ..occlusionTexture = from.occlusionTexture
-        ..emissiveTexture = from.emissiveTexture;
+        ..occlusionTextureTransform = from.occlusionTextureTransform
+        ..occlusionTextureTexCoord = from.occlusionTextureTexCoord
+        ..emissiveTexture = from.emissiveTexture
+        ..emissiveTextureTransform = from.emissiveTextureTransform
+        ..emissiveTextureTexCoord = from.emissiveTextureTexCoord;
     } else if (from is UnlitMaterial && into is UnlitMaterial) {
       into
         ..baseColorFactor = from.baseColorFactor
         ..doubleSided = from.doubleSided
         ..baseColorTexture = from.baseColorTexture;
+    } else if (from is PreprocessedMaterial && into is PreprocessedMaterial) {
+      // Both instances were built from the same compiled `.fmat` entry (the
+      // asset-change case re-realizes instead), so the layouts agree and the
+      // fresh instance's parameter state (document overrides over sidecar
+      // defaults) copies over wholesale.
+      into.parameters.copyStateFrom(from.parameters);
     }
   }
 
@@ -1126,6 +2235,7 @@ class EditorController extends ChangeNotifier {
           document,
           scene,
           environmentLoader: _loadAssetEnvironment,
+          fmatSkyLoader: fmatLibrary.loadSky,
         );
       }
       if (resource is EnvironmentResource) {
@@ -1149,10 +2259,15 @@ class EditorController extends ChangeNotifier {
             environmentIntensity: resource.environmentIntensity,
             exposure: resource.exposure,
             toneMapping: resource.toneMapping,
+            agxWhite: resource.agxWhite,
+            agxContrast: resource.agxContrast,
+            environmentRotationY: resource.environmentRotationY,
             radianceCubeSize: resource.radianceCubeSize,
             skybox: resource.skybox,
             skyEnvironment: resource.skyEnvironment,
+            effects: resource.effects,
             environmentLoader: _loadAssetEnvironment,
+            fmatSkyLoader: fmatLibrary.loadSky,
           );
         }
         _builtRadianceSize[ref.id] = resource.radianceCubeSize;
@@ -1202,6 +2317,10 @@ class EditorController extends ChangeNotifier {
     environmentIntensity: resource.environmentIntensity,
     exposure: resource.exposure,
     toneMapping: resource.toneMapping,
+    agxWhite: resource.agxWhite,
+    agxContrast: resource.agxContrast,
+    environmentRotationY: resource.environmentRotationY,
+    effects: resource.overridesEffects ? resource.effects : null,
     skybox: resource.skybox,
     skyEnvironment: resource.skyEnvironment,
   );
@@ -1226,6 +2345,11 @@ class EditorController extends ChangeNotifier {
         case ChangeSlot.layers:
           live?.layers = docNode.layers;
           composedNode?.layers = docNode.layers;
+        case ChangeSlot.shadowCastingMode:
+          live?.shadowCastingMode = shadowCastingModeFromName(
+            docNode.shadowCastingMode,
+          );
+          composedNode?.shadowCastingMode = docNode.shadowCastingMode;
         case ChangeSlot.name:
           composedNode?.name = docNode.name;
         default:
@@ -1261,6 +2385,7 @@ class EditorController extends ChangeNotifier {
       toRealize,
       environmentLoader: _loadAssetEnvironment,
       textureLoader: _loadAssetTexture,
+      fmatMaterialLoader: _loadFmatMaterial,
     );
     await realizer.preload();
     final root = await realizeSceneAsync(
@@ -1270,12 +2395,15 @@ class EditorController extends ChangeNotifier {
     );
     scene.removeAll();
     scene.add(root);
+    _resourceRealizer = realizer;
+    _realizedRoot = root;
     // Apply the document's scene-wide settings (environment/lighting, exposure,
     // tone mapping, anti-aliasing) to the live scene.
     await realizeStage(
       document,
       scene,
       environmentLoader: _loadAssetEnvironment,
+      fmatSkyLoader: fmatLibrary.loadSky,
     );
     _recordBuiltRadianceSizes();
     _liveById.clear();
@@ -1321,6 +2449,7 @@ class EditorController extends ChangeNotifier {
   }
 
   final Map<String, ui.Image> _diskTextureCache = {};
+  final Map<String, Future<FmatMaterialRegistry>> _diskFmatRegistryCache = {};
 
   // The texture loader handed to the realizers, so a TextureResource.asset that
   // resolves to a file on disk (an editor-imported image under imported/) is
@@ -1345,35 +2474,159 @@ class EditorController extends ChangeNotifier {
     }
   }
 
-  String? _resolveAssetPath(String key) {
-    if (key.startsWith('/')) return key;
-    final dir = baseDirectory;
-    return dir == null ? null : '$dir/$key';
+  String? _resolveAssetPath(String key) => _resolveFilePath(key, baseDirectory);
+
+  // Loads an fmat material for the realizer: compiles the `.fmat` source on
+  // demand (engaging the watcher for live hot swaps), falling back to cooked
+  // build output when the toolchain or source is unavailable.
+  Future<PreprocessedMaterial> _loadFmatMaterial(AssetRef asset) async {
+    final compiled = await fmatLibrary.loadMaterial(asset);
+    if (compiled != null) return compiled;
+    return _loadDiskFmatMaterial(asset);
+  }
+
+  Future<PreprocessedMaterial> _loadDiskFmatMaterial(AssetRef asset) async {
+    final outputDirectory = _findMaterialOutputDirectory();
+    if (outputDirectory == null) {
+      // TODO(fmat-editor): Compile source materials when cooked output is absent.
+      throw StateError(
+        'No compiled material output for "${asset.key}"; no '
+        'build/shaderbundles exists at or above "$baseDirectory"',
+      );
+    }
+    final indexFiles =
+        outputDirectory
+            .listSync()
+            .whereType<File>()
+            .where((file) => file.path.endsWith('.index.json'))
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path));
+    for (final indexFile in indexFiles) {
+      final indexJson = (jsonDecode(await indexFile.readAsString()) as Map)
+          .cast<String, Object?>();
+      final materials = (indexJson['materials'] as Map).values;
+      final matches = materials.any(
+        (entry) => (entry as Map)['source'] == asset.key,
+      );
+      if (!matches) continue;
+      final package = indexJson['package'] as String;
+      final bundleName = indexJson['bundleName'] as String;
+      final shaderKey = indexJson['shaderBundleAssetKey'] as String;
+      final sidecarKey = indexJson['sidecarAssetKey'] as String;
+      final indexKey =
+          'packages/$package/flutter_scene/fmat/$bundleName/'
+          '$bundleName.index.json';
+      final registry = await _diskFmatRegistryCache.putIfAbsent(
+        indexFile.path,
+        () => FmatMaterialRegistry.load(
+          bundle: _DiskAssetBundle({
+            indexKey: indexFile,
+            shaderKey: File(
+              '${outputDirectory.path}${Platform.pathSeparator}'
+              '$bundleName.shaderbundle',
+            ),
+            sidecarKey: File(
+              '${outputDirectory.path}${Platform.pathSeparator}'
+              '$bundleName.fmat.json',
+            ),
+          }),
+          assetKeys: [indexKey],
+        ),
+      );
+      return registry.loadMaterial(asset.key);
+    }
+    throw StateError('No compiled material entry exists for "${asset.key}"');
+  }
+
+  // The nearest cooked material output at or above the scene. Searching for
+  // the output itself rather than for where the asset key resolves, since a
+  // "../" key resolves against the scene's own directory and would stop the
+  // walk there.
+  Directory? _findMaterialOutputDirectory() {
+    var directory = baseDirectory == null
+        ? null
+        : Directory(baseDirectory!).absolute;
+    while (directory != null) {
+      final candidate = Directory(
+        '${directory.path}${Platform.pathSeparator}build'
+        '${Platform.pathSeparator}shaderbundles',
+      );
+      if (candidate.existsSync()) return candidate;
+      final parent = directory.parent;
+      directory = parent.path == directory.path ? null : parent;
+    }
+    return null;
   }
 
   Future<SceneDocument> _loadPrefab(AssetRef ref) async {
     final key = ref.key;
-    final String path;
-    if (key.startsWith('/')) {
-      // An absolute path needs no base directory (the common case for a prefab
-      // added to an unsaved scene, where the picked file is stored absolute).
-      path = key;
+    final path = _resolveFilePath(key, baseDirectory);
+    if (path == null) {
+      throw StateError(
+        'Cannot resolve relative prefab "$key" without a base directory',
+      );
+    }
+    final lowerPath = path.toLowerCase();
+    final SceneDocument prefab;
+    if (lowerPath.endsWith('.fsceneb')) {
+      prefab = readFsceneb(await File(path).readAsBytes());
+    } else if (lowerPath.endsWith('.glb')) {
+      prefab = importGlbToSceneDocument(await File(path).readAsBytes());
+    } else if (lowerPath.endsWith('.gltf')) {
+      final directory = File(path).parent.path;
+      prefab = importGltfToSceneDocument(
+        await File(path).readAsBytes(),
+        resolveUri: (uri) {
+          final file = File('$directory${Platform.pathSeparator}$uri');
+          return file.existsSync() ? file.readAsBytesSync() : null;
+        },
+      );
     } else {
-      final dir = baseDirectory;
-      if (dir == null) {
-        throw StateError(
-          'Cannot resolve relative prefab "$key" without a base directory',
+      prefab = readFscene(await File(path).readAsString());
+    }
+    _resolveDocumentFileAssets(prefab, File(path).parent.path);
+    return prefab;
+  }
+
+  // A linked scene owns its relative prefab and image paths. Composition loses
+  // that file boundary, so resolve those paths before returning the document.
+  void _resolveDocumentFileAssets(SceneDocument prefab, String directory) {
+    for (final node in prefab.nodes.values) {
+      final instance = node.instance;
+      if (instance == null) continue;
+      final path = _resolveFilePath(instance.source.key, directory)!;
+      node.instance = instance.copyWith(source: AssetRef(path));
+    }
+    for (final entry in prefab.resources.entries.toList()) {
+      final resource = entry.value;
+      if (resource is TextureResource && resource.asset != null) {
+        prefab.resources[entry.key] = TextureResource(
+          resource.id,
+          asset: AssetRef(_resolveFilePath(resource.asset!.key, directory)!),
+          content: resource.content,
+        );
+      } else if (resource is EnvironmentResource &&
+          resource.environment is AssetEnvironment) {
+        final environment = resource.environment as AssetEnvironment;
+        resource.environment = AssetEnvironment(
+          AssetRef(_resolveFilePath(environment.asset.key, directory)!),
         );
       }
-      path = '$dir/$key';
     }
-    // Prefab sources may be authored `.fscene` text or imported `.fsceneb`
-    // binary (a linked glTF asset carries its geometry/texture payloads).
-    if (path.endsWith('.fsceneb')) {
-      return readFsceneb(await File(path).readAsBytes());
-    }
-    return readFscene(await File(path).readAsString());
   }
+
+  String? _resolveFilePath(String key, String? directory) {
+    if (_isAbsoluteFilePath(key)) return key;
+    if (directory == null) return null;
+    return File(
+      '$directory${Platform.pathSeparator}$key',
+    ).absolute.uri.normalizePath().toFilePath();
+  }
+
+  bool _isAbsoluteFilePath(String path) =>
+      path.startsWith('/') ||
+      path.startsWith(r'\\') ||
+      RegExp(r'^[A-Za-z]:[\\/]').hasMatch(path);
 
   void _index(Node node, LocalId? sourceAncestor) {
     final id = nodeFsceneId(node);
@@ -1390,10 +2643,25 @@ class EditorController extends ChangeNotifier {
   @override
   void dispose() {
     session.selection.removeListener(_onSelectionChanged);
+    session.removeDirtyListener(notifyListeners);
+    fmatLibrary.dispose();
     lastError.dispose();
     previewEpoch.dispose();
     scene.removeAll();
     super.dispose();
+  }
+}
+
+final class _DiskAssetBundle extends CachingAssetBundle {
+  _DiskAssetBundle(this.files);
+
+  final Map<String, File> files;
+
+  @override
+  Future<ByteData> load(String key) async {
+    final file = files[key];
+    if (file == null) throw FlutterError('Unknown disk asset "$key"');
+    return ByteData.sublistView(await file.readAsBytes());
   }
 }
 

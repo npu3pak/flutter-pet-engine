@@ -4,11 +4,12 @@
 // TODO(docking): drop these ignores when the windowing API is stable.
 // ignore_for_file: invalid_use_of_internal_member
 // ignore_for_file: implementation_imports
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/src/foundation/_features.dart' show isWindowingEnabled;
 import 'package:flutter/src/widgets/_window.dart';
 
 import 'dock_layout.dart';
+import 'editor_theme.dart';
 
 /// A panel hosted by the [DockingShell].
 class DockPanel {
@@ -62,8 +63,7 @@ class DockingShell extends StatefulWidget {
 
   final List<DockPanel> panels;
 
-  /// The starting arrangement. Captured once when the shell is first built;
-  /// later mutations flow out through [onLayoutChanged].
+  /// The arrangement to render. A new instance replaces the active layout.
   final DockLayout layout;
 
   final ValueChanged<DockLayout>? onLayoutChanged;
@@ -73,7 +73,7 @@ class DockingShell extends StatefulWidget {
 }
 
 class _DockingShellState extends State<DockingShell> {
-  late final DockLayout _layout = widget.layout;
+  late DockLayout _layout = widget.layout;
 
   // One key per panel so its subtree state (viewport camera, scroll
   // positions) survives docking moves, tab switches, and float/dock moves.
@@ -81,11 +81,24 @@ class _DockingShellState extends State<DockingShell> {
 
   // One native window per floating panel, keyed by panel id and kept in sync
   // with the layout's floating list.
-  final Map<String, WindowController> _floatControllers = {};
+  final Map<String, RegularWindowController> _floatControllers = {};
 
   @override
   void initState() {
     super.initState();
+    _normalizeFloatingPanels();
+  }
+
+  @override
+  void didUpdateWidget(DockingShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.layout, widget.layout)) {
+      _layout = widget.layout;
+      _normalizeFloatingPanels();
+    }
+  }
+
+  void _normalizeFloatingPanels() {
     // A layout persisted with floats can be restored on a build without the
     // windowing flag; re-dock those panels instead of losing them.
     if (!isWindowingEnabled && _layout.floating.isNotEmpty) {
@@ -126,7 +139,7 @@ class _DockingShellState extends State<DockingShell> {
     for (final id in _layout.floating) {
       _floatControllers.putIfAbsent(
         id,
-        () => WindowController(
+        () => RegularWindowController(
           size: const Size(480, 640),
           title: _panelById(id)?.title ?? id,
           delegate: _FloatWindowDelegate(() => _redock(id)),
@@ -155,9 +168,9 @@ class _DockingShellState extends State<DockingShell> {
         views: [
           for (final id in _layout.floating)
             if (_floatControllers[id] != null)
-              Window(
+              RegularWindow(
                 controller: _floatControllers[id]!,
-                child: _FloatWindowScaffold(
+                child: FloatWindowScaffold(
                   theme: theme,
                   child: _panelContent(id),
                 ),
@@ -213,13 +226,13 @@ class _DockingShellState extends State<DockingShell> {
 
 /// Re-docks the panel instead of destroying the window outright when the user
 /// clicks the native close button; the shell then tears the window down.
-class _FloatWindowDelegate with WindowControllerDelegate {
+class _FloatWindowDelegate with RegularWindowControllerDelegate {
   _FloatWindowDelegate(this.onCloseRequested);
 
   final VoidCallback onCloseRequested;
 
   @override
-  void onWindowCloseRequested(WindowController controller) {
+  void onWindowCloseRequested(RegularWindowController controller) {
     onCloseRequested();
   }
 }
@@ -231,8 +244,19 @@ class _FloatWindowDelegate with WindowControllerDelegate {
 /// TODO(docking): the editor's keyboard shortcuts are only bound in the main
 /// window's shell; route them here too so panels stay fully usable while
 /// floating.
-class _FloatWindowScaffold extends StatelessWidget {
-  const _FloatWindowScaffold({required this.theme, required this.child});
+///
+/// The nested [MaterialApp] must not cut the panel off from the editor's
+/// theme scopes. Those live above the shell (`EditorThemeScope` sits in the
+/// app's `MaterialApp.builder`), and forui resolves `FTheme` plus an
+/// `InheritedModel` accessibility scope by context, so a floating panel that
+/// lost them would throw on mount the way dialog windows did in issue #344.
+@visibleForTesting
+class FloatWindowScaffold extends StatelessWidget {
+  const FloatWindowScaffold({
+    super.key,
+    required this.theme,
+    required this.child,
+  });
 
   final ThemeData theme;
   final Widget child;
@@ -438,19 +462,13 @@ class _DockTab extends StatelessWidget {
         if (onFloat != null)
           PopupMenuItem(
             value: onFloat,
-            height: 28,
-            child: const Text(
-              'Move to New Window',
-              style: TextStyle(fontSize: 12),
-            ),
+            height: editorMenuItemHeight,
+            child: const Text('Move to New Window'),
           ),
         PopupMenuItem(
           value: onHide,
-          height: 28,
-          child: Text(
-            closable ? 'Close' : 'Hide',
-            style: const TextStyle(fontSize: 12),
-          ),
+          height: editorMenuItemHeight,
+          child: Text(closable ? 'Close' : 'Hide'),
         ),
       ],
     );
@@ -524,7 +542,6 @@ class _WeightedSplit extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final horizontal = split.axis == Axis.horizontal;
-    final scheme = Theme.of(context).colorScheme;
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -573,15 +590,12 @@ class _WeightedSplit extends StatelessWidget {
                   child: Container(
                     width: horizontal ? _thickness : null,
                     height: horizontal ? null : _thickness,
-                    color: scheme.outlineVariant,
+                    color: Colors.transparent,
                     alignment: Alignment.center,
                     child: Container(
-                      width: horizontal ? 2 : 24,
-                      height: horizontal ? 24 : 2,
-                      decoration: BoxDecoration(
-                        color: scheme.onSurfaceVariant,
-                        borderRadius: BorderRadius.circular(1),
-                      ),
+                      width: horizontal ? 1 : double.infinity,
+                      height: horizontal ? double.infinity : 1,
+                      color: Theme.of(context).dividerColor,
                     ),
                   ),
                 ),

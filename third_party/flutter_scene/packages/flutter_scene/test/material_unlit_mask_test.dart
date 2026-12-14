@@ -2,13 +2,9 @@ import 'package:flutter_scene/scene.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_test/flutter_test.dart';
 
-// Coverage for the unlit MASK alpha mode and the two-sided culling it
-// enables. Cutout walls (gates, open doors, fences) must stay in the opaque
-// pass with a depth-writing alpha test, so `doubleSided` is honored.
-//
-// Building the GPU material needs a Flutter GPU context the headless harness
-// lacks (see material_double_sided_test.dart); the pass split and the cull
-// mode are pure Dart and tested here.
+// Coverage for the fork's unlit MASK alpha mode and the two-sided culling it
+// enables. Cutout walls (gates, open doors, fences) stay in the opaque pass
+// with a coverage pre-draw, so `doubleSided` is honored.
 
 void main() {
   group('UnlitMaterial MASK alpha mode', () {
@@ -46,11 +42,11 @@ void main() {
       expect(material.renderCullMode, gpu.CullMode.none);
     });
 
-    test('blend stays back-face culled even when double-sided', () {
+    test('blend respects doubleSided (0.24 double-sided translucent)', () {
       final material = UnlitMaterial()
         ..alphaMode = AlphaMode.blend
         ..doubleSided = true;
-      expect(material.renderCullMode, gpu.CullMode.backFace);
+      expect(material.renderCullMode, gpu.CullMode.none);
     });
   });
 }

@@ -11,30 +11,37 @@ export 'src/id.dart'
 export 'src/specs.dart'
     show
         AnimationChannelSpec,
+        AnimationPathChannelSpec,
         AnimationProperty,
         AnimationSpec,
         AssetEnvironment,
         Attachment,
         BoundsSpec,
         ComponentSpec,
+        ConstantEnvironment,
         CuboidGeometrySpec,
         EmptyEnvironment,
+        EnvironmentEffectsSpec,
         EnvironmentResource,
         EnvironmentSkySpec,
         EnvironmentSpec,
         FmatSkySpec,
         GeometryResource,
         GradientSkySpec,
-        Handedness,
+        IcosphereGeometrySpec,
         LoadPolicy,
         MaterialResource,
         MatrixTransform,
+        MorphTargetsSpec,
         NodeSpec,
+        EditorCameraSpec,
+        EditorStateSpec,
         PayloadEncoding,
         PayloadEnvironment,
         PayloadSpec,
         PhysicalSkySpec,
         PlaneGeometrySpec,
+        MemberComponent,
         PrefabInstanceSpec,
         ProceduralGeometry,
         PropertyOverride,
@@ -48,11 +55,13 @@ export 'src/specs.dart'
         SphereGeometrySpec,
         StageMetadata,
         StudioEnvironment,
+        SunLightSpec,
         TextureResource,
+        TorusGeometrySpec,
         TransformSpec,
-        TrsTransform,
-        UpAxis;
-export 'src/scene_document.dart' show SceneDocument;
+        TrsTransform;
+export 'src/scene_document.dart'
+    show SceneDocument, UnknownChunk, currentFsceneVersion;
 export 'src/property_value.dart'
     show
         AssetRef,
@@ -65,6 +74,7 @@ export 'src/property_value.dart'
         Matrix4Value,
         NodeRefValue,
         PropertyValue,
+        UnknownValue,
         QuaternionValue,
         ResourceRefValue,
         StringValue,
@@ -73,13 +83,22 @@ export 'src/property_value.dart'
         Vec4Value;
 export 'src/diff.dart' show diffScene, NodeChange, SceneDiff;
 export 'src/log.dart' show sceneLog;
+export 'src/mesh_grid_split.dart'
+    show
+        MeshGridCell,
+        applyMeshSplitHints,
+        countResourceReferences,
+        documentWorldMatrix,
+        isPayloadReferenced,
+        splitTriangleMeshByGrid,
+        splittableVertexLayouts;
 export 'src/binary/fsceneb.dart'
     show FscenebFormatException, kFscenebVersion, readFsceneb, writeFsceneb;
 export 'src/json/fscene_json.dart'
     show
-        currentFsceneVersion,
         decodeDocument,
         encodeDocument,
+        encodeNode,
         encodeResource,
         encodeSkySource,
         encodeStage,
@@ -102,6 +121,8 @@ export 'src/compose/compose.dart'
         composeScene,
         composeSceneAsync,
         PrefabMemberOrigin,
+        PrefabOverrideAspect,
+        prefabOverrideAspect,
         PrefabResolver;
 
 // Physics is an optional contract, exported from `package:scene/physics.dart`.

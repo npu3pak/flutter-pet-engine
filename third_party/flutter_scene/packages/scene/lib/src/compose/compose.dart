@@ -184,11 +184,6 @@ void _expandInstance(
   final prefab = _compose(resolve(spec.source), resolve, visiting);
   visiting.remove(sourceKey);
 
-  // A prefab authored in the opposite handedness gets a mirror adapter node
-  // between the instance and the prefab content (so it realizes correctly in
-  // the host's space); the adapter suppresses the single-root merge.
-  final needsAdapter = prefab.stage.handedness != out.stage.handedness;
-
   // Deterministic remapping: nodes, skins, and animations derive their id
   // from (instance id, prefab id), so the same node keeps the same id across
   // recomposes and a prefab edit hot-reloads as a fine-grained patch.
@@ -197,9 +192,7 @@ void _expandInstance(
   // uploads its GPU resources once). A single-root prefab merges its root
   // into the instance node (so the instance node "is" the prefab root, which
   // is what overrides and added/removed components target).
-  final singleRoot = !needsAdapter && prefab.roots.length == 1
-      ? prefab.roots.single
-      : null;
+  final singleRoot = prefab.roots.length == 1 ? prefab.roots.single : null;
   final remap = <LocalId, LocalId>{};
   for (final id in prefab.nodes.keys) {
     remap[id] = id == singleRoot ? instance.id : _instanceId(instance.id, id);
@@ -247,10 +240,17 @@ void _expandInstance(
   }
   for (final node in prefab.nodes.values) {
     if (node.id == singleRoot) {
-      // Merge the prefab root into the instance node, keeping the instance's
-      // own transform, name, and layers (its placement in the host). An
-      // unnamed instance inherits the prefab root's name.
+      // Merge the prefab root into the instance node. The instance transform
+      // places the prefab in the host, outside the prefab root's own local
+      // transform. Keep the instance name and layers. An unnamed instance
+      // inherits the prefab root's name.
       if (instance.name.isEmpty) instance.name = node.name;
+      final rootTransform = node.transform.toMatrix4();
+      if (!rootTransform.isIdentity()) {
+        instance.transform = MatrixTransform(
+          instance.transform.toMatrix4() * rootTransform,
+        );
+      }
       instance.components.addAll([
         for (final c in node.components) _remapComponent(c, remapId),
       ]);
@@ -269,17 +269,7 @@ void _expandInstance(
       );
     }
   }
-  if (needsAdapter) {
-    final adapter = NodeSpec(
-      id: _instanceId(instance.id, const LocalId(0, 0), domain: 1),
-      name: 'handedness',
-      transform: MatrixTransform(Matrix4.diagonal3Values(1.0, 1.0, -1.0)),
-      children: [for (final r in prefab.roots) remapId(r)],
-      excludeFromWindingParity: true,
-    );
-    out.addNode(adapter);
-    instance.children.add(adapter.id);
-  } else if (singleRoot == null) {
+  if (singleRoot == null) {
     instance.children.addAll([for (final r in prefab.roots) remapId(r)]);
   }
 
@@ -289,7 +279,7 @@ void _expandInstance(
 /// Derives the composed id of a per-instance entity (node, skin, animation)
 /// from the instance node's id plus the entity's id in the prefab. Stable
 /// across recomposes; distinct per instance. [domain] separates synthesized
-/// ids (the handedness adapter) from remapped prefab ids.
+/// ids from remapped prefab ids.
 LocalId _instanceId(LocalId instance, LocalId target, {int domain = 0}) =>
     _hashedId([
       instance.session,
@@ -338,6 +328,22 @@ void _applyDelta(
   PrefabInstanceSpec spec,
   LocalId Function(LocalId) remapId,
 ) {
+  // Components the instance adds to prefab member nodes, applied before the
+  // overrides so an override can address their properties. Replaces a
+  // same-type prefab component, matching addComponent's semantics. Deep-copy
+  // on entry (ids kept): overrides mutate composed component properties in
+  // place, and an aliased spec would write those into the host document's
+  // own delta, breaking undo.
+  for (final add in spec.memberComponents) {
+    final node = out.node(remapId(add.member));
+    if (node == null) {
+      sceneLog('fscene: member component target ${add.member} not found');
+      continue;
+    }
+    node.components
+      ..removeWhere((c) => c.type == add.component.type)
+      ..add(_remapComponent(add.component, (id) => id));
+  }
   for (final override in spec.overrides) {
     final node = out.node(remapId(override.target));
     if (node == null) {
@@ -364,7 +370,11 @@ void _applyDelta(
     final parentNode = parent == null ? instance : out.node(remapId(parent));
     (parentNode ?? instance).children.add(child);
   }
-  instance.components.addAll(spec.addedComponents);
+  // Same deep copy as member components, for the same aliasing reason.
+  instance.components.addAll([
+    for (final component in spec.addedComponents)
+      _remapComponent(component, (id) => id),
+  ]);
   if (spec.removedComponentTypes.isNotEmpty) {
     instance.components.removeWhere(
       (c) => spec.removedComponentTypes.contains(c.type),
@@ -384,7 +394,7 @@ void _applyDelta(
 /// The grammar for [PropertyOverride.path] is the same as the override grammar
 /// used during composition: `name`, `layers`, `visible`, `transform.matrix`,
 /// `transform.trs.t`, `transform.trs.r`, `transform.trs.s`, and
-/// `components.<type>.<prop>`.
+/// `components.<type>.<prop>`, including nested map/list segments.
 /// {@category Composition}
 void applyPrefabOverride(SceneDocument document, PropertyOverride override) {
   final node = document.node(override.target);
@@ -395,6 +405,57 @@ void applyPrefabOverride(SceneDocument document, PropertyOverride override) {
     return;
   }
   _setProperty(node, override.path, override.value);
+}
+
+/// The node aspect a prefab override [path] addresses. The compose layer
+/// owns the override path grammar (see [applyPrefabOverride]); consumers
+/// that mirror an already-applied override onto live state dispatch on this
+/// instead of re-parsing paths.
+/// {@category Documents}
+enum PrefabOverrideAspect {
+  /// `name`.
+  name,
+
+  /// `visible`.
+  visible,
+
+  /// `layers`.
+  layers,
+
+  /// `shadowCasting`.
+  shadowCasting,
+
+  /// `transform.matrix` or `transform.trs.<field>`.
+  transform,
+
+  /// `components.<type>.<property>[...]`.
+  components,
+
+  /// A path this grammar does not know.
+  unsupported,
+}
+
+/// Classifies override [path] per the grammar [applyPrefabOverride] applies.
+/// {@category Documents}
+PrefabOverrideAspect prefabOverrideAspect(String path) {
+  switch (path) {
+    case 'name':
+      return PrefabOverrideAspect.name;
+    case 'visible':
+      return PrefabOverrideAspect.visible;
+    case 'layers':
+      return PrefabOverrideAspect.layers;
+    case 'shadowCasting':
+      return PrefabOverrideAspect.shadowCasting;
+  }
+  final parts = path.split('.');
+  if (parts.length >= 2 && parts[0] == 'transform') {
+    return PrefabOverrideAspect.transform;
+  }
+  if (parts.length >= 3 && parts[0] == 'components') {
+    return PrefabOverrideAspect.components;
+  }
+  return PrefabOverrideAspect.unsupported;
 }
 
 void _setProperty(NodeSpec node, String path, PropertyValue value) {
@@ -412,6 +473,10 @@ void _setProperty(NodeSpec node, String path, PropertyValue value) {
       node.visible = value.value;
       return;
     }
+    if (parts[0] == 'shadowCasting' && value is StringValue) {
+      node.shadowCastingMode = value.value;
+      return;
+    }
   }
   if (parts.length >= 2 && parts[0] == 'transform') {
     if (parts[1] == 'matrix' && value is Matrix4Value) {
@@ -423,10 +488,18 @@ void _setProperty(NodeSpec node, String path, PropertyValue value) {
       return;
     }
   }
-  if (parts.length == 3 && parts[0] == 'components') {
+  if (parts.length >= 3 && parts[0] == 'components') {
     for (final component in node.components) {
       if (component.type == parts[1]) {
-        component.properties[parts[2]] = value;
+        if (parts.length == 3) {
+          component.properties[parts[2]] = value;
+        } else if (!_setNestedProperty(
+          component.properties[parts[2]],
+          parts.sublist(3),
+          value,
+        )) {
+          sceneLog('fscene: override "$path" found no nested property');
+        }
         return;
       }
     }
@@ -434,6 +507,35 @@ void _setProperty(NodeSpec node, String path, PropertyValue value) {
     return;
   }
   sceneLog('fscene: unsupported override path "$path"');
+}
+
+bool _setNestedProperty(
+  PropertyValue? current,
+  List<String> path,
+  PropertyValue value,
+) {
+  if (current == null || path.isEmpty) return false;
+  final segment = path.first;
+  if (current is MapValue) {
+    if (path.length == 1) {
+      if (!current.values.containsKey(segment)) return false;
+      current.values[segment] = value;
+      return true;
+    }
+    return _setNestedProperty(current.values[segment], path.sublist(1), value);
+  }
+  if (current is ListValue) {
+    final index = int.tryParse(segment);
+    if (index == null || index < 0 || index >= current.values.length) {
+      return false;
+    }
+    if (path.length == 1) {
+      current.values[index] = value;
+      return true;
+    }
+    return _setNestedProperty(current.values[index], path.sublist(1), value);
+  }
+  return false;
 }
 
 void _setTrs(NodeSpec node, String component, PropertyValue value) {
@@ -445,6 +547,8 @@ void _setTrs(NodeSpec node, String component, PropertyValue value) {
     translation = current.translation.clone();
     rotation = current.rotation.clone();
     scale = current.scale.clone();
+  } else {
+    current.toMatrix4().decompose(translation, rotation, scale);
   }
   switch (component) {
     case 't' when value is Vec3Value:
@@ -487,7 +591,6 @@ NodeSpec _remapNode(
   layers: node.layers,
   skin: node.skin == null ? null : remap(node.skin!),
   instance: keepInstance ? node.instance : null,
-  excludeFromWindingParity: node.excludeFromWindingParity,
   visible: node.visible,
 );
 
@@ -523,11 +626,22 @@ ResourceSpec _remapResource(ResourceSpec r, LocalId Function(LocalId) remap) =>
         procedural: r.procedural,
         bounds: r.bounds,
         topology: r.topology,
+        morphTargets: r.morphTargets == null
+            ? null
+            : MorphTargetsSpec(
+                deltas: remap(r.morphTargets!.deltas),
+                targetCount: r.morphTargets!.targetCount,
+                hasNormalDeltas: r.morphTargets!.hasNormalDeltas,
+                hasTangentDeltas: r.morphTargets!.hasTangentDeltas,
+                targetNames: r.morphTargets!.targetNames,
+                defaultWeights: r.morphTargets!.defaultWeights,
+              ),
       ),
       TextureResource() => TextureResource(
         remap(r.id),
         payload: r.payload == null ? null : remap(r.payload!),
         asset: r.asset,
+        content: r.content,
       ),
       MaterialResource() => MaterialResource(
         remap(r.id),
@@ -552,11 +666,16 @@ ResourceSpec _remapResource(ResourceSpec r, LocalId Function(LocalId) remap) =>
         environmentIntensity: r.environmentIntensity,
         exposure: r.exposure,
         toneMapping: r.toneMapping,
+        agxWhite: r.agxWhite,
+        agxContrast: r.agxContrast,
+        environmentRotationY: r.environmentRotationY,
         radianceCubeSize: r.radianceCubeSize,
         skybox: r.skybox == null ? null : _copySkybox(r.skybox!),
         skyEnvironment: r.skyEnvironment == null
             ? null
             : _copySkyEnvironment(r.skyEnvironment!),
+        effects: EnvironmentEffectsSpec.copy(r.effects),
+        overridesEffects: r.overridesEffects,
       ),
     };
 
@@ -595,12 +714,20 @@ AnimationSpec _remapAnimation(
         keyframes: remap(ch.keyframes),
       ),
   ],
+  pathChannels: [
+    for (final ch in a.pathChannels)
+      AnimationPathChannelSpec(
+        target: remap(ch.target),
+        targetName: ch.targetName,
+        path: ch.path,
+        timeline: remap(ch.timeline),
+        keyframes: remap(ch.keyframes),
+        step: ch.step,
+      ),
+  ],
 );
 
 StageMetadata _copyStage(StageMetadata s) => StageMetadata(
-  upAxis: s.upAxis,
-  handedness: s.handedness,
-  unitsPerMeter: s.unitsPerMeter,
   antiAliasingMode: s.antiAliasingMode,
   renderScale: s.renderScale,
   filterQuality: s.filterQuality,
@@ -617,8 +744,26 @@ SkyEnvironmentSpec _copySkyEnvironment(SkyEnvironmentSpec s) =>
       intervalSeconds: s.intervalSeconds,
       faceResolution: s.faceResolution,
       equirectWidth: s.equirectWidth,
-      castShadows: s.castShadows,
+      sunLight: s.sunLight == null ? null : _copySunLight(s.sunLight!),
     );
+
+SunLightSpec _copySunLight(SunLightSpec s) => SunLightSpec(
+  castsShadow: s.castsShadow,
+  intensityScale: s.intensityScale,
+  priority: s.priority,
+  cacheStaticShadows: s.cacheStaticShadows,
+  shadowSoftness: s.shadowSoftness,
+  shadowMaxDistance: s.shadowMaxDistance,
+  shadowCascadeCount: s.shadowCascadeCount,
+  shadowMapResolution: s.shadowMapResolution,
+  shadowDepthBias: s.shadowDepthBias,
+  shadowNormalBias: s.shadowNormalBias,
+  shadowFadeRange: s.shadowFadeRange,
+  shadowCascadeSplitLambda: s.shadowCascadeSplitLambda,
+  shadowAmbientStrength: s.shadowAmbientStrength,
+  shadowFilter: s.shadowFilter,
+  shadowCasterFaces: s.shadowCasterFaces,
+);
 
 SkySourceSpec _copySkySource(SkySourceSpec source) => switch (source) {
   EnvironmentSkySpec(:final blurriness) => EnvironmentSkySpec(

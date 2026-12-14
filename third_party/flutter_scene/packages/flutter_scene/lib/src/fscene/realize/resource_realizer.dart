@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show AssetBundle, rootBundle;
 import 'package:vector_math/vector_math.dart';
@@ -16,19 +17,31 @@ import 'package:flutter_scene/src/fscene/realize/views.dart';
 import 'package:flutter_scene/src/fmat/material_registry.dart';
 import 'package:flutter_scene/src/geometry/geometry.dart';
 import 'package:flutter_scene/src/geometry/interleaved_layout.dart';
+import 'package:flutter_scene/src/geometry/morph_targets.dart';
+import 'package:flutter_scene/src/geometry/morphed_geometry.dart';
 import 'package:flutter_scene/src/geometry/primitives.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/texture/texture2d.dart';
 import 'package:flutter_scene/src/importer/constants.dart';
 import 'package:flutter_scene/src/material/material.dart';
+import 'package:flutter_scene/src/material/physical_material.dart';
 import 'package:flutter_scene/src/material/physically_based_material.dart';
+import 'package:flutter_scene/src/material/preprocessed_material.dart';
 import 'package:flutter_scene/src/material/unlit_material.dart';
-import 'package:flutter_scene/src/texture/compressed_texture.dart';
+import 'package:flutter_scene/src/texture/basisu/basis_ktx2_loader.dart';
+import 'package:flutter_scene/src/texture/encoded_image.dart';
+import 'package:flutter_scene/src/render/mip_sampling_probe.dart';
+import 'package:flutter_scene/src/texture/mipmap.dart';
+import 'package:flutter_scene/src/texture/mipmap_async.dart';
 
 /// Loads a decoded [ui.Image] for a [TextureResource.asset] from outside the
 /// asset bundle (the editor loads a user-imported image from disk). Returns
 /// null to fall back to the asset bundle (the in-bundle example assets).
 typedef TextureAssetLoader = Future<ui.Image?> Function(AssetRef asset);
+
+/// Loads a compiled `.fmat` material from outside the active asset bundle.
+typedef FmatMaterialLoader =
+    Future<PreprocessedMaterial> Function(AssetRef asset);
 
 /// Turns a document's resources into live, GPU-backed [Geometry] and
 /// [Material] objects, memoizing each so a resource shared by many nodes is
@@ -45,11 +58,13 @@ class ResourceRealizer {
   /// [environmentLoader] builds an [AssetEnvironment] from outside the bundle
   /// (the editor loads a user-picked file from disk). [textureLoader] decodes a
   /// [TextureResource.asset] from outside the bundle the same way.
+  /// [fmatMaterialLoader] loads compiled `.fmat` output from outside the bundle.
   ResourceRealizer(
     this.document, {
     AssetBundle? bundle,
     this.environmentLoader,
     this.textureLoader,
+    this.fmatMaterialLoader,
   }) : bundle = bundle ?? rootBundle;
 
   /// The document whose resources are realized.
@@ -66,10 +81,108 @@ class ResourceRealizer {
   /// to use the bundle. See [TextureAssetLoader].
   final TextureAssetLoader? textureLoader;
 
+  /// Loads a compiled `.fmat` from outside the asset bundle.
+  final FmatMaterialLoader? fmatMaterialLoader;
+
   final Map<LocalId, Geometry> _geometries = {};
   final Map<LocalId, Material> _materials = {};
   final Map<LocalId, gpu.Texture> _textures = {};
   final Map<LocalId, EnvironmentSettings> _environments = {};
+
+  /// Carries realized resources over from [previous] (the realizer the live
+  /// scene was built with) for every resource whose spec and payload bytes
+  /// are unchanged, so a hot reload rebuilds only what actually changed
+  /// instead of re-uploading the whole document (seconds for a large scene).
+  /// Call before [preload]; [preload] skips carried-over entries.
+  ///
+  /// Unchanged payload bytes are detected by object identity, which holds for
+  /// sidecar-cached source loads and for documents sharing chunk buffers; a
+  /// byte-equal but distinct buffer just rebuilds that resource.
+  void adoptUnchanged(ResourceRealizer previous) {
+    const equality = DeepCollectionEquality();
+    final oldResources = _encodedResources(previous.document);
+    final newResources = _encodedResources(document);
+
+    bool payloadUnchanged(LocalId id) {
+      final old = previous.document.payloads[id];
+      final current = document.payloads[id];
+      if (old == null || current == null) return false;
+      return old.encoding == current.encoding &&
+          old.layout == current.layout &&
+          old.format == current.format &&
+          old.width == current.width &&
+          old.height == current.height &&
+          old.length == current.length &&
+          identical(old.bytes, current.bytes);
+    }
+
+    bool specUnchanged(LocalId id) =>
+        equality.equals(oldResources[id], newResources[id]);
+
+    final adoptedTextures = <LocalId>{};
+    for (final entry in document.resources.entries) {
+      final id = entry.key;
+      final resource = entry.value;
+      if (!specUnchanged(id)) continue;
+      switch (resource) {
+        case GeometryResource():
+          if (resource.vertices case final vertices?
+              when !payloadUnchanged(vertices)) {
+            continue;
+          }
+          if (resource.indices case final indices?
+              when !payloadUnchanged(indices)) {
+            continue;
+          }
+          final geometry = previous._geometries[id];
+          if (geometry != null) _geometries[id] = geometry;
+        case TextureResource():
+          if (resource.payload case final payload?
+              when !payloadUnchanged(payload)) {
+            continue;
+          }
+          final texture = previous._textures[id];
+          if (texture != null) {
+            _textures[id] = texture;
+            adoptedTextures.add(id);
+          }
+        case EnvironmentResource():
+          if (resource.environment case PayloadEnvironment(
+            :final payload,
+          ) when !payloadUnchanged(payload)) {
+            continue;
+          }
+          final environment = previous._environments[id];
+          if (environment != null) _environments[id] = environment;
+        default:
+          break;
+      }
+    }
+    // A material realizes against its referenced textures, so it carries over
+    // only when they all did.
+    for (final entry in document.resources.entries) {
+      final id = entry.key;
+      final resource = entry.value;
+      if (resource is! MaterialResource || !specUnchanged(id)) continue;
+      final textureRefs = [
+        for (final value in resource.properties.values)
+          if (value case ResourceRefValue(:final id)) id,
+      ];
+      if (!textureRefs.every(adoptedTextures.contains)) continue;
+      final material = previous._materials[id];
+      if (material != null) _materials[id] = material;
+    }
+  }
+
+  static Map<LocalId, Object?> _encodedResources(SceneDocument document) {
+    final encoded = (encodeDocument(document)['resources'] as Map?) ?? const {};
+    final byId = <LocalId, Object?>{};
+    for (final entry in encoded.entries) {
+      // Encoded keys are '<prefix>:<idToken>'; parse strips the prefix.
+      byId[LocalId.parse(entry.key as String)] = entry.value;
+    }
+    return byId;
+  }
 
   /// The live geometry for resource [id], realized and memoized on first use.
   /// The result is stamped with its origin so the serializer can recover it.
@@ -99,6 +212,36 @@ class ResourceRealizer {
   Material material(LocalId id) =>
       _materials[id] ??= tagResourceOrigin(_buildMaterial(id), document, id);
 
+  /// Rebuilds one material while retaining already loaded texture resources.
+  ///
+  /// Editors use this after changing a material descriptor. Re-running
+  /// [preload] would decode every texture in the document even though the
+  /// changed material normally references the same textures.
+  Future<Material> reloadMaterial(LocalId id) async {
+    final resource = document.resource(id);
+    if (resource is! MaterialResource) {
+      throw FsceneFormatException('Resource $id is not a material');
+    }
+    for (final value in resource.properties.values) {
+      if (value case ResourceRefValue(:final id)) {
+        final textureResource = document.resource(id);
+        if (textureResource is TextureResource && !_textures.containsKey(id)) {
+          await _preloadTexture(textureResource);
+        }
+      }
+    }
+    _materials.remove(id);
+    switch (resource.type) {
+      case 'fmat':
+        await _preloadFmat(resource);
+      case 'physical':
+        await _preloadPhysical(resource);
+      default:
+        _materials[id] = tagResourceOrigin(_buildMaterial(id), document, id);
+    }
+    return _materials[id]!;
+  }
+
   /// The live texture for resource [id], realized and memoized on first use.
   gpu.Texture texture(LocalId id) => _textures[id] ??= tagResourceOrigin(
     _buildTextureOrPlaceholder(id),
@@ -125,9 +268,13 @@ class ResourceRealizer {
   /// are built in [preload]; this returns the cached result.
   EnvironmentSettings? environment(LocalId id) => _environments[id];
 
-  /// Resolves the resources that need asynchronous work (external image
-  /// assets, encoded image payloads, and `fmat` materials), caching them so
-  /// the synchronous realize path finds them ready.
+  /// Resolves the resources that want asynchronous work (every texture, and
+  /// `fmat` materials), caching them so the synchronous realize path finds
+  /// them ready.
+  ///
+  /// External image assets and encoded payloads have no synchronous path at
+  /// all; an embedded `rgba8` payload does, but preloading it builds its mip
+  /// chain on a background isolate instead of the calling thread.
   ///
   /// Await this before realizing a document that may reference such resources
   /// (the async loaders do). A resource that fails to load degrades to a
@@ -142,7 +289,11 @@ class ResourceRealizer {
     // texture resource, which must be decoded before the override resolves it.
     final textures = <Future<void>>[];
     for (final resource in document.resources.values) {
-      if (resource is TextureResource && _needsAsyncTexture(resource)) {
+      // Every texture preloads, not only the ones the sync path cannot do at
+      // all: an rgba8 payload realizes synchronously but builds its mip chain
+      // on the calling thread, and preloading moves that off it. Entries
+      // carried over by [adoptUnchanged] are already live.
+      if (resource is TextureResource && !_textures.containsKey(resource.id)) {
         textures.add(_preloadTexture(resource));
       }
     }
@@ -150,8 +301,13 @@ class ResourceRealizer {
 
     final materials = <Future<void>>[];
     for (final resource in document.resources.values) {
-      if (resource is MaterialResource && resource.type == 'fmat') {
-        materials.add(_preloadFmat(resource));
+      if (resource is MaterialResource &&
+          !_materials.containsKey(resource.id)) {
+        if (resource.type == 'fmat') {
+          materials.add(_preloadFmat(resource));
+        } else if (resource.type == 'physical') {
+          materials.add(_preloadPhysical(resource));
+        }
       }
     }
     await Future.wait(materials);
@@ -161,31 +317,32 @@ class ResourceRealizer {
     // synchronous component realize path.
     if (!includeEnvironments) return;
     for (final resource in document.resources.values) {
-      if (resource is EnvironmentResource) {
-        _environments[resource.id] = await realizeEnvironmentSettings(
-          environment: resource.environment,
-          environmentIntensity: resource.environmentIntensity,
-          exposure: resource.exposure,
-          toneMapping: resource.toneMapping,
-          radianceCubeSize: resource.radianceCubeSize,
-          skybox: resource.skybox,
-          skyEnvironment: resource.skyEnvironment,
-          bundle: bundle,
-          environmentLoader: environmentLoader,
-          payloadLookup: document.payload,
+      if (resource is EnvironmentResource &&
+          !_environments.containsKey(resource.id)) {
+        // Origin-tagged below so a component holding the realized settings
+        // can recover the source resource at serialize time.
+        _environments[resource.id] = tagResourceOrigin(
+          await realizeEnvironmentSettings(
+            environment: resource.environment,
+            environmentIntensity: resource.environmentIntensity,
+            exposure: resource.exposure,
+            toneMapping: resource.toneMapping,
+            agxWhite: resource.agxWhite,
+            agxContrast: resource.agxContrast,
+            environmentRotationY: resource.environmentRotationY,
+            radianceCubeSize: resource.radianceCubeSize,
+            skybox: resource.skybox,
+            skyEnvironment: resource.skyEnvironment,
+            effects: resource.effects,
+            bundle: bundle,
+            environmentLoader: environmentLoader,
+            payloadLookup: document.payload,
+          ),
+          document,
+          resource.id,
         );
       }
     }
-  }
-
-  bool _needsAsyncTexture(TextureResource res) {
-    if (res.asset != null) return true;
-    final payload = res.payload;
-    if (payload == null) return false;
-    // Only raw rgba8 payloads realize synchronously (a plain upload). Encoded
-    // (PNG/JPEG) images decode asynchronously, and KTX2 block payloads
-    // transcode on a background isolate, so both go through preload.
-    return document.payload(payload)?.format != 'rgba8';
   }
 
   Future<void> _preloadTexture(TextureResource res) async {
@@ -202,38 +359,113 @@ class ResourceRealizer {
   }
 
   Future<gpu.Texture> _loadTextureAsync(TextureResource res) async {
+    final content = textureContentFromName(res.content);
     final asset = res.asset;
     if (asset != null) {
       // Prefer a disk-loaded image (an editor-imported texture under
       // `imported/`); fall back to the asset bundle for in-bundle assets.
       final loaded = await textureLoader?.call(asset);
-      return gpuTextureFromImage(
-        loaded ?? await imageFromAsset(asset.key, bundle: bundle),
+      if (loaded != null) return _mippedTextureFromImage(loaded, content);
+      return _textureFromEncoded(
+        await bytesFromAsset(asset.key, bundle: bundle),
+        content,
       );
     }
+    final payload = document.payload(res.payload!);
     final bytes = _payloadBytes(res.payload!, 'image');
-    // KTX2 block payloads transcode off the main isolate; other encoded images
-    // decode via dart:ui.
-    if (document.payload(res.payload!)?.format == 'ktx2') {
-      return gpuTextureFromKtx2Async(bytes);
+    // KTX2 block payloads carry their own mip chain and transcode off the main
+    // isolate; the rest build one here, also off the main isolate.
+    if (payload?.format == 'ktx2') {
+      return gpuTextureFromAnyKtx2Async(bytes, content: content);
     }
-    return gpuTextureFromImage(await imageFromBytes(bytes));
+    if (payload?.format == 'rgba8') {
+      final width = payload!.width;
+      final height = payload.height;
+      if (width == null || height == null) {
+        throw FsceneFormatException(
+          'Image payload ${res.payload} is missing its width/height',
+        );
+      }
+      return _mippedTexture(
+        Uint8List.sublistView(bytes),
+        width,
+        height,
+        content,
+      );
+    }
+    return _textureFromEncoded(bytes, content);
   }
+
+  // The backend decodes and mips the image itself where it can (the web);
+  // otherwise the platform codec decodes it here.
+  Future<gpu.Texture> _textureFromEncoded(
+    Uint8List bytes,
+    TextureContent content,
+  ) async {
+    final direct = await gpuTextureFromEncodedBytes(bytes, content: content);
+    if (direct != null) return direct;
+    return _mippedTextureFromImage(await imageFromBytes(bytes), content);
+  }
+
+  // Decodes [image] to straight-alpha RGBA and uploads it with a mip chain
+  // built off the main isolate.
+  Future<gpu.Texture> _mippedTextureFromImage(
+    ui.Image image,
+    TextureContent content,
+  ) async {
+    final bytes = await image.toByteData(
+      format: ui.ImageByteFormat.rawStraightRgba,
+    );
+    if (bytes == null) {
+      throw FsceneFormatException('Failed to read RGBA data from an image');
+    }
+    return _mippedTexture(
+      bytes.buffer.asUint8List(),
+      image.width,
+      image.height,
+      content,
+    );
+  }
+
+  Future<gpu.Texture> _mippedTexture(
+    Uint8List pixels,
+    int width,
+    int height,
+    TextureContent content,
+  ) async => uploadMipLevels(
+    mipChainsAreSampled
+        ? await generateMipChainAsync(pixels, width, height, content)
+        : <MipLevel>[MipLevel(width, height, pixels)],
+    width,
+    height,
+  );
 
   Future<void> _preloadFmat(MaterialResource res) async {
     final asset = res.asset;
     if (asset == null) {
       debugPrint('fscene: fmat material ${res.id} has no asset; using unlit');
       _materials[res.id] = tagResourceOrigin(
-        _unlit(res.properties)..name = res.name,
+        _unlit(res.properties)
+          ..name = res.name
+          ..depthBias = readDouble(res.properties, 'depthBias', 0)
+          ..depthLayer = readInt(res.properties, 'depthLayer', 0),
         document,
         res.id,
       );
       return;
     }
     try {
-      final material = await loadFmatMaterial(asset.key, bundle: bundle);
-      material.name = res.name;
+      final material = fmatMaterialLoader == null
+          ? await loadFmatMaterial(asset.key, bundle: bundle)
+          : await fmatMaterialLoader!(asset);
+      material
+        ..name = res.name
+        ..depthBias = readDouble(res.properties, 'depthBias', 0)
+        ..depthLayer = readInt(
+          res.properties,
+          'depthLayer',
+          material.declaredDepthLayer,
+        );
       // Apply the document's parameter overrides (scalars, vectors, colors,
       // and texture-resource references) over the sidecar defaults.
       applyFmatParameterOverrides(
@@ -245,7 +477,29 @@ class ResourceRealizer {
     } catch (e) {
       debugPrint('fscene: failed to load fmat ${res.id} ("${asset.key}"): $e');
       _materials[res.id] = tagResourceOrigin(
-        _unlit(res.properties)..name = res.name,
+        _unlit(res.properties)
+          ..name = res.name
+          ..depthBias = readDouble(res.properties, 'depthBias', 0)
+          ..depthLayer = readInt(res.properties, 'depthLayer', 0),
+        document,
+        res.id,
+      );
+    }
+  }
+
+  Future<void> _preloadPhysical(MaterialResource res) async {
+    try {
+      final material = await PhysicallyBasedMaterial.fromDescriptor(
+        _physicalDescriptor(res),
+      );
+      material.name = res.name;
+      _materials[res.id] = tagResourceOrigin(material, document, res.id);
+    } catch (e) {
+      debugPrint(
+        'fscene: failed to realize physical material ${res.id}: $e; using PBR',
+      );
+      _materials[res.id] = tagResourceOrigin(
+        _pbr(res.properties)..name = res.name,
         document,
         res.id,
       );
@@ -288,24 +542,106 @@ class ResourceRealizer {
     final vertexBytes = _payloadBytes(vertexId, 'vertex');
     final vertexPayload = document.payload(vertexId)!;
     final layout = vertexPayload.layout;
-    final soa = layout == InterleavedLayoutAdapter.unskinnedSoaLayout;
-    final skinned = layout == 'skinned';
-    // The de-interleaved and interleaved unskinned payloads carry the same
-    // 48 bytes per vertex, just reordered; skinned is 80.
-    final perVertexBytes = skinned
-        ? kSkinnedPerVertexSize
-        : kUnskinnedPerVertexSize;
+    late final bool soa;
+    late final bool skinned;
+    late final bool legacy;
+    late final int perVertexBytes;
+    if (layout == InterleavedLayoutAdapter.unskinnedSoaLayout) {
+      soa = true;
+      skinned = false;
+      legacy = false;
+      perVertexBytes = kUnskinnedPerVertexSize;
+    } else if (layout == InterleavedLayoutAdapter.unskinnedInterleavedLayout) {
+      soa = false;
+      skinned = false;
+      legacy = false;
+      perVertexBytes = kUnskinnedPerVertexSize;
+    } else if (layout == InterleavedLayoutAdapter.skinnedLayout) {
+      soa = false;
+      skinned = true;
+      legacy = false;
+      perVertexBytes = kSkinnedPerVertexSize;
+    } else if (layout == 'unskinned_soa') {
+      soa = true;
+      skinned = false;
+      legacy = true;
+      perVertexBytes = InterleavedLayoutAdapter.legacyUnskinnedVertexBytes;
+    } else if (layout == 'skinned') {
+      soa = false;
+      skinned = true;
+      legacy = true;
+      perVertexBytes = InterleavedLayoutAdapter.legacySkinnedVertexBytes;
+    } else if (layout == 'unskinned' || layout == null) {
+      soa = false;
+      skinned = false;
+      legacy = true;
+      perVertexBytes = InterleavedLayoutAdapter.legacyUnskinnedVertexBytes;
+    } else {
+      throw FsceneFormatException(
+        'Geometry ${res.id} uses unknown vertex layout "$layout"',
+      );
+    }
+    if (vertexBytes.lengthInBytes % perVertexBytes != 0) {
+      throw FsceneFormatException(
+        'Geometry ${res.id} vertex payload has ${vertexBytes.lengthInBytes} '
+        'bytes, which is not divisible by its $perVertexBytes-byte layout',
+      );
+    }
     final vertexCount = vertexBytes.lengthInBytes ~/ perVertexBytes;
-    final geometry = skinned ? SkinnedGeometry() : UnskinnedGeometry();
+    final morphData = res.morphTargets == null
+        ? null
+        : _buildMorphData(res, res.morphTargets!, vertexCount);
+    final Geometry geometry = skinned
+        ? (morphData != null
+              ? MorphedSkinnedGeometry(morphData)
+              : SkinnedGeometry())
+        : (morphData != null
+              ? MorphedUnskinnedGeometry(morphData)
+              : UnskinnedGeometry());
 
-    ByteData? indexBytes;
+    // Held as the Uint8List the payload already is: these bytes are byte
+    // backed, so an upload crosses them natively as bytes and would pay a
+    // per-element read as any wider element type (see
+    // InterleavedLayoutAdapter.indexUploadView for the packer's opposite case).
+    Uint8List? indexBytes;
     var indexType = gpu.IndexType.int16;
     final indexId = res.indices;
     if (indexId != null) {
-      indexBytes = ByteData.sublistView(_payloadBytes(indexId, 'index'));
-      indexType = document.payload(indexId)!.format == 'uint32'
-          ? gpu.IndexType.int32
-          : gpu.IndexType.int16;
+      final rawIndexBytes = _payloadBytes(indexId, 'index');
+      final isUint32 = document.payload(indexId)!.format == 'uint32';
+      indexType = isUint32 ? gpu.IndexType.int32 : gpu.IndexType.int16;
+      final isTriangleTopology = res.topology == 'triangle';
+      if ((res.legacyWinding || document.formatVersion < 5) &&
+          isTriangleTopology) {
+        final migrated = Uint8List.fromList(rawIndexBytes);
+        if (isUint32) {
+          final u32 = migrated.buffer.asUint32List(
+            migrated.offsetInBytes,
+            migrated.lengthInBytes ~/ 4,
+          );
+          for (var i = 0; i + 2 < u32.length; i += 3) {
+            final tmp = u32[i + 1];
+            u32[i + 1] = u32[i + 2];
+            u32[i + 2] = tmp;
+          }
+        } else {
+          final u16 = migrated.buffer.asUint16List(
+            migrated.offsetInBytes,
+            migrated.lengthInBytes ~/ 2,
+          );
+          for (var i = 0; i + 2 < u16.length; i += 3) {
+            final tmp = u16[i + 1];
+            u16[i + 1] = u16[i + 2];
+            u16[i + 2] = tmp;
+          }
+        }
+        indexBytes = migrated;
+      } else {
+        // TODO(winding): Support legacy winding migration for triangleStrip
+        // topology (requires vertex-order reversal, not index-triple swap).
+        // TODO(winding): Support non-indexed geometry winding migration.
+        indexBytes = rawIndexBytes;
+      }
     }
 
     // Set baked bounds before upload so the position scan is skipped; without
@@ -317,7 +653,41 @@ class ResourceRealizer {
       geometry.setLocalBounds(aabb, _circumscribedSphere(aabb));
     }
 
-    if (soa) {
+    if (legacy && soa) {
+      (geometry as UnskinnedGeometry).uploadUnskinnedAttributeStreams(
+        InterleavedLayoutAdapter.upgradeLegacyUnskinnedSoa(
+          vertexBytes,
+          vertexCount,
+        ),
+        vertexCount,
+        indices: indexBytes,
+        indexType: indexType,
+      );
+    } else if (soa && morphData != null) {
+      // Morphed geometry keeps its base interleaved for CPU re-blending, so
+      // a structure-of-arrays payload (the emitter writes morphed geometry
+      // interleaved, but be tolerant) is interleaved once here.
+      final streams = InterleavedLayoutAdapter.sliceUnskinnedStreams(
+        vertexBytes,
+        vertexCount,
+      );
+      final interleaved = InterleavedLayoutAdapter.packUnskinned(
+        positions: Float32List.sublistView(streams.position),
+        vertexCount: vertexCount,
+        normals: Float32List.sublistView(streams.normal),
+        texCoords: Float32List.sublistView(streams.texCoord),
+        texCoords1: Float32List.sublistView(streams.texCoord1),
+        colors: Float32List.sublistView(streams.color),
+        tangents: Float32List.sublistView(streams.tangent),
+      );
+      geometry.uploadVertexData(
+        // Packed into floats just above, so uploaded as floats.
+        Float32List.sublistView(interleaved),
+        vertexCount,
+        indexBytes,
+        indexType: indexType,
+      );
+    } else if (soa) {
       // De-interleaved payload: upload each attribute stream straight to its
       // GPU buffer, no realize-time reshuffle.
       (geometry as UnskinnedGeometry).uploadUnskinnedAttributeStreams(
@@ -332,8 +702,21 @@ class ResourceRealizer {
     } else {
       // Interleaved payload (skinned, or a pre-SoA unskinned document): the
       // unskinned path de-interleaves once here.
+      final upgraded = legacy
+          ? skinned
+                ? InterleavedLayoutAdapter.upgradeLegacySkinnedInterleaved(
+                    ByteData.sublistView(vertexBytes),
+                    vertexCount,
+                  )
+                : InterleavedLayoutAdapter.upgradeLegacyUnskinnedInterleaved(
+                    ByteData.sublistView(vertexBytes),
+                    vertexCount,
+                  )
+          : null;
       geometry.uploadVertexData(
-        ByteData.sublistView(vertexBytes),
+        // An upgrade repacks into floats; a pass-through stays the payload's
+        // own bytes. Either way the upload gets the store's element type.
+        upgraded == null ? vertexBytes : Float32List.sublistView(upgraded),
         vertexCount,
         indexBytes,
         indexType: indexType,
@@ -341,6 +724,50 @@ class ResourceRealizer {
     }
     geometry.primitiveType = _topology(res.topology);
     return geometry;
+  }
+
+  /// Reads a geometry's morph delta payload into engine [MorphTargetData]:
+  /// the dense position slab, then the normal and tangent slabs when the
+  /// spec declares them.
+  MorphTargetData _buildMorphData(
+    GeometryResource res,
+    MorphTargetsSpec spec,
+    int vertexCount,
+  ) {
+    final bytes = _payloadBytes(spec.deltas, 'morph delta');
+    final floats = bytes.offsetInBytes % 4 == 0
+        ? bytes.buffer.asFloat32List(
+            bytes.offsetInBytes,
+            bytes.lengthInBytes ~/ 4,
+          )
+        : Float32List.sublistView(Uint8List.fromList(bytes));
+    final slab = spec.targetCount * vertexCount * 3;
+    final sections =
+        1 + (spec.hasNormalDeltas ? 1 : 0) + (spec.hasTangentDeltas ? 1 : 0);
+    if (floats.length < slab * sections) {
+      throw FsceneFormatException(
+        'Geometry ${res.id} morph delta payload has ${floats.length} floats; '
+        'expected ${slab * sections} for ${spec.targetCount} targets of '
+        '$vertexCount vertices',
+      );
+    }
+    var offset = slab;
+    Float32List? section(bool present) {
+      if (!present) return null;
+      final result = Float32List.sublistView(floats, offset, offset + slab);
+      offset += slab;
+      return result;
+    }
+
+    return MorphTargetData(
+      vertexCount: vertexCount,
+      targetCount: spec.targetCount,
+      positionDeltas: Float32List.sublistView(floats, 0, slab),
+      normalDeltas: section(spec.hasNormalDeltas),
+      tangentDeltas: section(spec.hasTangentDeltas),
+      targetNames: spec.targetNames,
+      defaultWeights: spec.defaultWeights,
+    );
   }
 
   gpu.PrimitiveType _topology(String name) {
@@ -393,6 +820,20 @@ class ResourceRealizer {
       ),
     SphereGeometrySpec(:final radius, :final segments, :final rings) =>
       SphereGeometry(radius: radius, segments: segments, rings: rings),
+    TorusGeometrySpec(
+      :final radius,
+      :final tubeRadius,
+      :final radialSegments,
+      :final tubularSegments,
+    ) =>
+      TorusGeometry(
+        radius: radius,
+        tubeRadius: tubeRadius,
+        radialSegments: radialSegments,
+        tubularSegments: tubularSegments,
+      ),
+    IcosphereGeometrySpec(:final radius, :final subdivisions) =>
+      IcosphereGeometry(radius: radius, subdivisions: subdivisions),
   };
 
   Material _buildMaterial(LocalId id) {
@@ -400,7 +841,10 @@ class ResourceRealizer {
     if (res is! MaterialResource) {
       throw FsceneFormatException('Resource $id is not a material');
     }
-    return _materialForType(res)..name = res.name;
+    return _materialForType(res)
+      ..name = res.name
+      ..depthBias = readDouble(res.properties, 'depthBias', 0)
+      ..depthLayer = readInt(res.properties, 'depthLayer', 0);
   }
 
   Material _materialForType(MaterialResource res) {
@@ -408,6 +852,11 @@ class ResourceRealizer {
       case 'unlit':
         return _unlit(res.properties);
       case 'physicallyBased':
+        return _pbr(res.properties);
+      case 'physical':
+        debugPrint(
+          'fscene: physical material needs the async loader; using core PBR',
+        );
         return _pbr(res.properties);
       case 'fmat':
         // Resolved by preload(); reaching here is the synchronous path.
@@ -472,21 +921,21 @@ class ResourceRealizer {
       );
       return _placeholderTexture();
     }
-    final texture = gpu.gpuContext.createTexture(
-      gpu.StorageMode.hostVisible,
+    // Through Texture2D so the upload carries a role-aware mip chain; only
+    // the compressed (ktx2) payloads ship their own. This builds the chain on
+    // the calling thread, which only a synchronous realize reaches: preload()
+    // takes every texture through the isolate first.
+    return Texture2D.fromPixels(
+      Uint8List.sublistView(bytes),
       width,
       height,
-    );
-    texture.overwrite(ByteData.sublistView(bytes));
-    return texture;
+      content: textureContentFromName(res.content),
+    ).gpuTexture;
   }
 
   // Resolves a texture property to either a gpu.Texture or, when the ref
   // points at a render-texture resource, the live RenderTexture handle
   // (material slots accept both).
-  // TODO(mipmaps): route offline rgba8 payload textures through Texture2D so
-  // they get mipmaps too; ktx2 payloads already carry their chain
-  // in-container.
   TextureSource? _textureRef(Map<String, PropertyValue> p, String key) {
     final v = p[key];
     if (v is! ResourceRefValue) return null;
@@ -502,7 +951,17 @@ class ResourceRealizer {
     if (base != null) m.baseColorFactor = base;
     final baseColorTexture = _textureRef(p, 'baseColorTexture');
     if (baseColorTexture != null) m.baseColorTexture = baseColorTexture;
+    m.baseColorTextureTransform = _textureTransform(
+      p,
+      'baseColorTextureTransform',
+    );
+    m.baseColorTextureTexCoord = _textureTexCoord(
+      p,
+      'baseColorTextureTransform',
+    );
     m.doubleSided = readBool(p, 'doubleSided', m.doubleSided);
+    m.displayReferred = readBool(p, 'displayReferred', m.displayReferred);
+    m.alphaMode = _alphaMode(readString(p, 'alphaMode', 'opaque'));
     return m;
   }
 
@@ -518,6 +977,7 @@ class ResourceRealizer {
     if (base != null) m.baseColorFactor = base;
     final emissive = readColor(p, 'emissive');
     if (emissive != null) m.emissiveFactor = emissive;
+    m.emissiveStrength = readDouble(p, 'emissiveStrength', m.emissiveStrength);
     m.metallicFactor = readDouble(p, 'metallic', m.metallicFactor);
     m.roughnessFactor = readDouble(p, 'roughness', m.roughnessFactor);
     m.occlusionStrength = readDouble(
@@ -527,20 +987,172 @@ class ResourceRealizer {
     );
     final baseColorTexture = _textureRef(p, 'baseColorTexture');
     if (baseColorTexture != null) m.baseColorTexture = baseColorTexture;
+    m.baseColorTextureTransform = _textureTransform(
+      p,
+      'baseColorTextureTransform',
+    );
+    m.baseColorTextureTexCoord = _textureTexCoord(
+      p,
+      'baseColorTextureTransform',
+    );
     final metallicRoughnessTexture = _textureRef(p, 'metallicRoughnessTexture');
     if (metallicRoughnessTexture != null) {
       m.metallicRoughnessTexture = metallicRoughnessTexture;
     }
+    m.metallicRoughnessTextureTransform = _textureTransform(
+      p,
+      'metallicRoughnessTextureTransform',
+    );
+    m.metallicRoughnessTextureTexCoord = _textureTexCoord(
+      p,
+      'metallicRoughnessTextureTransform',
+    );
     final normalTexture = _textureRef(p, 'normalTexture');
     if (normalTexture != null) m.normalTexture = normalTexture;
+    m.normalTextureTransform = _textureTransform(p, 'normalTextureTransform');
+    m.normalTextureTexCoord = _textureTexCoord(p, 'normalTextureTransform');
     final occlusionTexture = _textureRef(p, 'occlusionTexture');
     if (occlusionTexture != null) m.occlusionTexture = occlusionTexture;
+    m.occlusionTextureTransform = _textureTransform(
+      p,
+      'occlusionTextureTransform',
+    );
+    m.occlusionTextureTexCoord = _textureTexCoord(
+      p,
+      'occlusionTextureTransform',
+    );
     final emissiveTexture = _textureRef(p, 'emissiveTexture');
     if (emissiveTexture != null) m.emissiveTexture = emissiveTexture;
+    m.emissiveTextureTransform = _textureTransform(
+      p,
+      'emissiveTextureTransform',
+    );
+    m.emissiveTextureTexCoord = _textureTexCoord(p, 'emissiveTextureTransform');
     m.normalScale = readDouble(p, 'normalScale', m.normalScale);
     m.doubleSided = readBool(p, 'doubleSided', m.doubleSided);
     m.alphaMode = _alphaMode(readString(p, 'alphaMode', 'opaque'));
     m.alphaCutoff = readDouble(p, 'alphaCutoff', m.alphaCutoff);
     return m;
+  }
+
+  PhysicalMaterialDescriptor _physicalDescriptor(MaterialResource resource) {
+    final p = resource.properties;
+    return PhysicalMaterialDescriptor(
+      name: resource.name,
+      baseColorTexture: _physicalTexture(p, 'baseColorTexture'),
+      baseColor: readColor(p, 'baseColor'),
+      metallicRoughnessTexture: _physicalTexture(p, 'metallicRoughnessTexture'),
+      metallic: readDouble(p, 'metallic', 1.0),
+      roughness: readDouble(p, 'roughness', 1.0),
+      normalTexture: _physicalTexture(p, 'normalTexture'),
+      normalScale: readDouble(p, 'normalScale', 1.0),
+      occlusionTexture: _physicalTexture(p, 'occlusionTexture'),
+      occlusionStrength: readDouble(p, 'occlusionStrength', 1.0),
+      emissiveTexture: _physicalTexture(p, 'emissiveTexture'),
+      emissive: readColor(p, 'emissive'),
+      emissiveStrength: readDouble(p, 'emissiveStrength', 1.0),
+      specularTexture: _physicalTexture(p, 'specularTexture'),
+      specular: readDouble(p, 'specular', 1.0),
+      specularColorTexture: _physicalTexture(p, 'specularColorTexture'),
+      specularColor: readColor(p, 'specularColor'),
+      ior: readDouble(p, 'ior', 1.5),
+      clearcoatTexture: _physicalTexture(p, 'clearcoatTexture'),
+      clearcoat: readDouble(p, 'clearcoat', 0.0),
+      clearcoatRoughnessTexture: _physicalTexture(
+        p,
+        'clearcoatRoughnessTexture',
+      ),
+      clearcoatRoughness: readDouble(p, 'clearcoatRoughness', 0.0),
+      clearcoatNormalTexture: _physicalTexture(p, 'clearcoatNormalTexture'),
+      clearcoatNormalScale: switch (p['clearcoatNormalScale']) {
+        DoubleValue(:final value) => Vector2.all(value),
+        _ => readVec2(p, 'clearcoatNormalScale', Vector2.all(1.0)),
+      },
+      sheenColorTexture: _physicalTexture(p, 'sheenColorTexture'),
+      sheenColor: readColor(p, 'sheenColor'),
+      sheenRoughnessTexture: _physicalTexture(p, 'sheenRoughnessTexture'),
+      sheenRoughness: readDouble(p, 'sheenRoughness', 0.0),
+      transmissionTexture: _physicalTexture(p, 'transmissionTexture'),
+      transmission: readDouble(p, 'transmission', 0.0),
+      diffuseTransmissionTexture: _physicalTexture(
+        p,
+        'diffuseTransmissionTexture',
+      ),
+      diffuseTransmission: readDouble(p, 'diffuseTransmission', 0.0),
+      diffuseTransmissionColorTexture: _physicalTexture(
+        p,
+        'diffuseTransmissionColorTexture',
+      ),
+      diffuseTransmissionColor: readColor(p, 'diffuseTransmissionColor'),
+      thicknessTexture: _physicalTexture(p, 'thicknessTexture'),
+      thickness: readDouble(p, 'thickness', 0.0),
+      attenuationDistance: readDouble(
+        p,
+        'attenuationDistance',
+        double.infinity,
+      ),
+      attenuationColor: readColor(p, 'attenuationColor'),
+      dispersion: readDouble(p, 'dispersion', 0.0),
+      iridescenceTexture: _physicalTexture(p, 'iridescenceTexture'),
+      iridescence: readDouble(p, 'iridescence', 0.0),
+      iridescenceIor: readDouble(p, 'iridescenceIor', 1.3),
+      iridescenceThicknessTexture: _physicalTexture(
+        p,
+        'iridescenceThicknessTexture',
+      ),
+      iridescenceThicknessMinimum: readDouble(
+        p,
+        'iridescenceThicknessMinimum',
+        100.0,
+      ),
+      iridescenceThicknessMaximum: readDouble(
+        p,
+        'iridescenceThicknessMaximum',
+        400.0,
+      ),
+      anisotropyTexture: _physicalTexture(p, 'anisotropyTexture'),
+      anisotropy: readDouble(p, 'anisotropy', 0.0),
+      anisotropyRotation: readDouble(p, 'anisotropyRotation', 0.0),
+      alphaMode: _alphaMode(readString(p, 'alphaMode', 'opaque')),
+      alphaCutoff: readDouble(p, 'alphaCutoff', 0.5),
+      doubleSided: readBool(p, 'doubleSided', false),
+    );
+  }
+
+  PhysicalTexture _physicalTexture(
+    Map<String, PropertyValue> properties,
+    String key,
+  ) {
+    final transformKey = '${key}Transform';
+    final transformValue = properties[transformKey];
+    final texCoord = transformValue is MapValue
+        ? readInt(transformValue.values, 'texCoord', 0)
+        : 0;
+    return PhysicalTexture(
+      source: _textureRef(properties, key),
+      transform: _textureTransform(properties, transformKey),
+      texCoord: texCoord,
+    );
+  }
+
+  TextureTransform _textureTransform(
+    Map<String, PropertyValue> properties,
+    String key,
+  ) {
+    final value = properties[key];
+    if (value is! MapValue) return TextureTransform();
+    final values = value.values;
+    return TextureTransform(
+      offset: readVec2(values, 'offset', Vector2.zero()),
+      scale: readVec2(values, 'scale', Vector2.all(1.0)),
+      rotation: readDouble(values, 'rotation', 0.0),
+    );
+  }
+
+  int _textureTexCoord(Map<String, PropertyValue> properties, String key) {
+    final value = properties[key];
+    return value is MapValue
+        ? readInt(value.values, 'texCoord', 0).clamp(0, 1)
+        : 0;
   }
 }

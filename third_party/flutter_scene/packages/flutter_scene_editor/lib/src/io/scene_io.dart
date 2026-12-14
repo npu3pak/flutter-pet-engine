@@ -6,13 +6,17 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:scene/scene.dart';
 // ignore: implementation_imports
 import 'package:flutter_scene/src/importer/in_memory_import.dart';
+// ignore: implementation_imports
+import 'package:flutter_scene/src/importer/inline_assets.dart';
 import 'package:flutter_scene_editor_core/flutter_scene_editor_core.dart';
 import 'package:vector_math/vector_math.dart';
 
 import '../controller/editor_controller.dart';
+import '../project/fproject.dart' show findSceneProjectContext;
 import 'glb_import_options.dart';
 
 const _fsceneTypeGroup = XTypeGroup(
@@ -30,17 +34,35 @@ const _environmentTypeGroup = XTypeGroup(
   extensions: <String>['hdr', 'exr', 'png', 'jpg', 'jpeg'],
 );
 
-/// Shows the native open dialog filtered to environment images (`.hdr`/`.exr`
-/// plus LDR equirect formats), and returns the chosen path, or null on cancel.
-Future<String?> pickEnvironmentPath() async {
+/// Session-local directory history for dialogs that should not follow the
+/// active scene after their first successful selection.
+class FileDialogHistory {
+  String? _prefabDirectory;
+
+  /// The active scene directory until a prefab has been added, then the most
+  /// recently added prefab's directory.
+  String? prefabInitialDirectory(String? sceneDirectory) =>
+      _prefabDirectory ?? sceneDirectory;
+
+  /// Remembers the selected prefab only after its instance was added.
+  void rememberPrefab(String path) {
+    _prefabDirectory = File(path).parent.path;
+  }
+}
+
+/// Shows the native open dialog filtered to equirectangular environment images,
+/// starting in [initialDirectory], and returns the chosen path, or null on
+/// cancel.
+Future<String?> pickEnvironmentPath({String? initialDirectory}) async {
   final file = await openFile(
     acceptedTypeGroups: const [_environmentTypeGroup],
+    initialDirectory: initialDirectory,
   );
   return file?.path;
 }
 
-/// Imports the equirectangular environment image at [path] (a `.hdr`/`.exr`
-/// HDR map or an LDR image) and sets it as an environment resource's look.
+/// Imports the equirectangular environment image at [path] and sets it as an
+/// environment resource's lighting source and visible background.
 ///
 /// [environmentId] is the target environment resource (the stage's global
 /// environment or a volume's); when null the stage's global resource is used
@@ -53,22 +75,18 @@ Future<String> importEnvironmentMap(
   EditorController controller,
   String path, {
   LocalId? environmentId,
+  bool showAsBackground = true,
 }) async {
   final assetRef = _importFileAsset(controller.baseDirectory, path);
-  // Use the HDR for both lighting and the background. Sky-driven lighting owns
-  // the scene environment, so turn it off and show the environment as the
-  // skybox. Target the given environment resource, else the stage's global one.
+  // Use the image for both lighting and the background. Target the given
+  // environment resource, else the stage's global one.
   final envId = environmentId ?? controller.document.stage.environmentRef;
   if (envId == null) return assetRef;
   final id = envId.toToken();
-  await controller.run('setEnvironmentProperties', {
+  await controller.run('setEnvironmentImage', {
     'environmentId': id,
-    'properties': {'environment': 'asset', 'environmentAsset': assetRef},
-  });
-  await controller.run('setEnvironmentSkybox', {
-    'environmentId': id,
-    'sky': 'environment',
-    'lightScene': false,
+    'asset': assetRef,
+    'showAsBackground': showAsBackground,
   });
   return assetRef;
 }
@@ -79,9 +97,12 @@ const _imageTypeGroup = XTypeGroup(
 );
 
 /// Shows the native open dialog filtered to image files, and returns the chosen
-/// path, or null on cancel.
-Future<String?> pickImagePath() async {
-  final file = await openFile(acceptedTypeGroups: const [_imageTypeGroup]);
+/// path, or null on cancel. The dialog starts in [initialDirectory].
+Future<String?> pickImagePath({String? initialDirectory}) async {
+  final file = await openFile(
+    acceptedTypeGroups: const [_imageTypeGroup],
+    initialDirectory: initialDirectory,
+  );
   return file?.path;
 }
 
@@ -126,6 +147,107 @@ Future<LocalId?> importMaterialTexture(
   return textureId;
 }
 
+const _fmatTypeGroup = XTypeGroup(
+  label: 'Material shader',
+  extensions: <String>['fmat'],
+);
+
+/// Shows the native open dialog filtered to `.fmat` material shaders, and
+/// returns the chosen path, or null on cancel.
+Future<String?> pickFmatPath() async {
+  final file = await openFile(acceptedTypeGroups: const [_fmatTypeGroup]);
+  return file?.path;
+}
+
+/// The asset key for a picked `.fmat`: relative when [path] is under the scene
+/// directory, absolute otherwise. The source is referenced in place, never
+/// copied, since editing the original (and hot swapping the compiled shaders)
+/// is the point of an fmat material.
+/// Returns a document-relative ref for the `.fmat` at [path] (`../materials/
+/// glass.fmat` style, matching prefab refs) whenever the file lies inside the
+/// scene's enclosing project, else [path] unchanged. Absolute refs do not
+/// survive outside the authoring machine and the runtime material registry
+/// cannot resolve them, so relative is the persistent form; a file outside
+/// the project stays absolute (session-only) rather than climbing across the
+/// disk. The project root comes from the same bounded, `.fproject`-aware
+/// ancestor discovery the rest of the editor uses.
+String referenceFmatAsset(String? sceneDir, String path) {
+  if (sceneDir == null) return path;
+  final sep = Platform.pathSeparator;
+  final from = _normalizePath(Directory(sceneDir).absolute.path);
+  final target = _normalizePath(File(path).absolute.path);
+  final context = findSceneProjectContext('$from${sep}scene.fscene');
+  final projectRoot = context.fprojectPath != null
+      ? File(context.fprojectPath!).absolute.parent.path
+      : context.pubspecDirectory;
+  if (projectRoot == null) return path;
+  final normalizedRoot = _normalizePath(projectRoot);
+  final rootPrefix = normalizedRoot.endsWith(sep)
+      ? normalizedRoot
+      : '$normalizedRoot$sep';
+  if (!target.startsWith(rootPrefix)) return path;
+  final fromParts = from.split(sep).where((s) => s.isNotEmpty).toList();
+  final targetParts = target.split(sep).where((s) => s.isNotEmpty).toList();
+  var common = 0;
+  while (common < fromParts.length &&
+      common < targetParts.length &&
+      fromParts[common] == targetParts[common]) {
+    common++;
+  }
+  return [
+    for (var i = common; i < fromParts.length; i++) '..',
+    ...targetParts.sublist(common),
+  ].join('/');
+}
+
+/// Folds `.` and `..` segments so prefix and segment comparisons see
+/// canonical paths (keys resolved against a scene directory carry `..`).
+String _normalizePath(String path) {
+  final sep = Platform.pathSeparator;
+  final normalized = path.replaceAll('/', sep).replaceAll('\\', sep);
+  final root = normalized.startsWith(sep)
+      ? sep
+      : RegExp(r'^[A-Za-z]:').matchAsPrefix(normalized)?.group(0) ?? '';
+  final out = <String>[];
+  for (final segment in normalized.substring(root.length).split(sep)) {
+    if (segment.isEmpty || segment == '.') continue;
+    if (segment == '..') {
+      if (out.isNotEmpty) out.removeLast();
+      continue;
+    }
+    out.add(segment);
+  }
+  return '$root${root == sep ? '' : sep}${out.join(sep)}';
+}
+
+/// Creates an fmat material resource referencing the `.fmat` at [path] and
+/// assigns it to [nodeId]'s mesh component. Returns the new material id, or
+/// null when nothing was created.
+Future<LocalId?> assignFmatMaterial(
+  EditorController controller,
+  LocalId nodeId,
+  String path,
+) async {
+  final assetRef = referenceFmatAsset(controller.baseDirectory, path);
+  final before = Set.of(controller.document.resources.keys);
+  await controller.run('createMaterial', {
+    'type': 'fmat',
+    'asset': assetRef,
+    'name': _modelBaseName(path),
+  });
+  final added = controller.document.resources.keys.where(
+    (id) => !before.contains(id),
+  );
+  if (added.isEmpty) return null;
+  final materialId = added.first;
+  // Routed, so assigning to a prefab-internal mesh records an override on
+  // the enclosing instance instead of failing on the missing source node.
+  await controller.setComponentPropertyRouted(nodeId, 'mesh', 'material', {
+    '\$resource': materialId.toToken(),
+  });
+  return materialId;
+}
+
 String _fileExtension(String path) {
   final name = path.split(Platform.pathSeparator).last;
   final dot = name.lastIndexOf('.');
@@ -143,6 +265,16 @@ String _importFileAsset(String? sceneDir, String sourcePath) {
     // reference to relative on the first Save As.
     return sourcePath;
   }
+  final root = Directory(sceneDir).absolute.path;
+  final source = File(sourcePath).absolute.path;
+  final rootPrefix = root.endsWith(Platform.pathSeparator)
+      ? root
+      : '$root${Platform.pathSeparator}';
+  if (source.startsWith(rootPrefix)) {
+    return source
+        .substring(rootPrefix.length)
+        .replaceAll(Platform.pathSeparator, '/');
+  }
   final importedDir = Directory('$sceneDir${Platform.pathSeparator}imported')
     ..createSync(recursive: true);
   final ext = _fileExtension(sourcePath);
@@ -152,9 +284,13 @@ String _importFileAsset(String? sceneDir, String sourcePath) {
 }
 
 /// Shows the native open dialog filtered to glTF models (`.glb`/`.gltf`), and
-/// returns the chosen path, or null when the user cancels.
-Future<String?> pickModelPath() async {
-  final file = await openFile(acceptedTypeGroups: const [_modelTypeGroup]);
+/// returns the chosen path, or null when the user cancels. The dialog starts in
+/// [initialDirectory].
+Future<String?> pickModelPath({String? initialDirectory}) async {
+  final file = await openFile(
+    acceptedTypeGroups: const [_modelTypeGroup],
+    initialDirectory: initialDirectory,
+  );
   return file?.path;
 }
 
@@ -205,12 +341,168 @@ Future<EditorController> importModel(
   );
 }
 
+/// Rebuilds [fresh] carrying whatever unknown keys [loaded] arrived with. A
+/// save replaces the editor state wholesale from the live camera and
+/// selection, which would otherwise drop them.
+EditorStateSpec keepEditorStateUnknown(
+  EditorStateSpec fresh,
+  EditorStateSpec? loaded,
+) {
+  if (loaded == null) return fresh;
+  final camera = fresh.camera;
+  final loadedCamera = loaded.camera;
+  return EditorStateSpec(
+    camera: camera == null || loadedCamera == null
+        ? camera
+        : EditorCameraSpec(
+            azimuth: camera.azimuth,
+            elevation: camera.elevation,
+            radius: camera.radius,
+            target: camera.target,
+            orthographic: camera.orthographic,
+            unknown: {...loadedCamera.unknown, ...camera.unknown},
+          ),
+    selection: fresh.selection,
+    unknown: {...loaded.unknown, ...fresh.unknown},
+  );
+}
+
 /// Writes [controller]'s document to a `.fscene` file at [path].
 ///
 /// Throws an [IOException] on write failure.
 Future<void> saveFscene(EditorController controller, String path) async {
+  // Document-relative `.fmat` refs were authored against the scene's
+  // previous directory; re-relativize them against the destination so Save
+  // As stays portable, and fold in absolute refs recorded while the scene
+  // was unsaved (the session-only form).
+  _rewriteFmatRefsForSave(controller, File(path).absolute.parent.path);
+  // Carry the current editor state (camera pose, selection) in the document.
+  final editorState = controller.editorStateProvider?.call();
+  if (editorState != null) {
+    controller.document.editor = keepEditorStateUnknown(
+      editorState,
+      controller.document.editor,
+    );
+  }
+  // Payload bytes live in the sidecar, not the lean text, so a session that
+  // touched the payload pool (a mesh split, an embedded import) must rewrite
+  // it or those bytes are lost on reopen. Name the sidecar before writing
+  // the text so the manifest references it.
+  final document = controller.document;
+  final rewriteSidecar =
+      controller.payloadsDirty && document.payloads.isNotEmpty;
+  if (rewriteSidecar) {
+    // Name the sidecar after the file being written, not after whatever the
+    // opened document carried. A Save As that kept the source name would
+    // write this document's payload pool over the original's sidecar, and
+    // leave the original reading bytes it did not produce.
+    final stem = File(path).uri.pathSegments.last.replaceAll('.fscene', '');
+    final expected = '$stem.payloads.fsceneb';
+    if (document.payloadSource != expected) {
+      document.payloadSource = expected;
+    }
+  }
   await File(path).writeAsString(controller.session.toFscene());
+  if (rewriteSidecar) {
+    await _writePayloadSidecar(document, path);
+  }
+  // Cleared whatever the pool held: a save that emptied it has nothing left
+  // to write, and leaving the flag set would rewrite on every later save.
+  controller.payloadsDirty = false;
 }
+
+/// Rewrites the payload sidecar beside the scene at [scenePath] from the
+/// document's in-memory payload pool (fully populated, since open inlines
+/// every sidecar byte). Writes to a temp file and renames so a crash cannot
+/// leave a truncated sidecar behind.
+///
+/// TODO(sidecar-incremental): this rewrites every payload on any payload
+/// change; a big scene pays the full serialize (gzip per non-image chunk).
+/// An append-or-patch scheme would make payload-touching saves cheap.
+Future<void> _writePayloadSidecar(
+  SceneDocument document,
+  String scenePath,
+) async {
+  final sidecarDoc = SceneDocument(documentId: document.documentId);
+  for (final entry in document.payloads.entries) {
+    final spec = entry.value;
+    if (spec.bytes == null) {
+      // A byte-less entry cannot be embedded; it was already degraded to a
+      // placeholder at load, so keep whatever the old sidecar had for it.
+      debugPrint(
+        'flutter_scene_editor: payload ${entry.key.toToken()} has no bytes; '
+        'not rewritten into the sidecar',
+      );
+      continue;
+    }
+    sidecarDoc.payloads[entry.key] = spec;
+  }
+  final sidecarPath =
+      '${File(scenePath).absolute.parent.path}${Platform.pathSeparator}'
+      '${document.payloadSource}';
+  final temp = File('$sidecarPath.tmp');
+  await temp.writeAsBytes(writeFsceneb(sidecarDoc));
+  await temp.rename(sidecarPath);
+}
+
+void _rewriteFmatRefsForSave(EditorController controller, String directory) {
+  final oldBase = controller.baseDirectory;
+  final sep = Platform.pathSeparator;
+
+  String? rewritten(String key) {
+    final absolute = _isAbsolutePath(key)
+        ? _normalizePath(key)
+        : oldBase == null
+        ? null
+        : _normalizePath('${Directory(oldBase).absolute.path}$sep$key');
+    if (absolute == null) return null;
+    final next = referenceFmatAsset(directory, absolute);
+    return next == key ? null : next;
+  }
+
+  final document = controller.document;
+  for (final entry in document.resources.entries.toList()) {
+    final resource = entry.value;
+    if (resource is MaterialResource &&
+        resource.type == 'fmat' &&
+        resource.asset != null) {
+      final next = rewritten(resource.asset!.key);
+      if (next != null) {
+        document.resources[entry.key] = resource.copyWith(
+          asset: AssetRef(next),
+        );
+      }
+    } else if (resource is EnvironmentResource) {
+      final skybox = resource.skybox;
+      if (skybox != null && skybox.source is FmatSkySpec) {
+        final sky = skybox.source as FmatSkySpec;
+        final next = rewritten(sky.asset.key);
+        if (next != null) {
+          skybox.source = FmatSkySpec(
+            AssetRef(next),
+            properties: sky.properties,
+          );
+        }
+      }
+      final skyEnvironment = resource.skyEnvironment;
+      if (skyEnvironment != null && skyEnvironment.source is FmatSkySpec) {
+        final sky = skyEnvironment.source as FmatSkySpec;
+        final next = rewritten(sky.asset.key);
+        if (next != null) {
+          skyEnvironment.source = FmatSkySpec(
+            AssetRef(next),
+            properties: sky.properties,
+          );
+        }
+      }
+    }
+  }
+}
+
+bool _isAbsolutePath(String path) =>
+    path.startsWith('/') ||
+    path.startsWith('\\') ||
+    RegExp(r'^[A-Za-z]:[/\\]').hasMatch(path);
 
 /// Reads a `.fscene` file from [path] and returns a fresh [EditorController].
 /// The file's directory becomes the base for resolving prefab references.
@@ -218,27 +510,46 @@ Future<void> saveFscene(EditorController controller, String path) async {
 /// Throws an [IOException] on read failure and a [FormatException] on bad JSON.
 Future<EditorController> openFscene(String path) async {
   final source = await File(path).readAsString();
-  return EditorController.fromFscene(
-    source,
+  final document = readFscene(source);
+  final payloadAsset = resolveExternalPayloadAsset(document, File(path).uri);
+  if (payloadAsset != null) {
+    inlineExternalPayloadAsset(document, payloadAsset);
+  }
+  return EditorController.fromImportedScene(
+    document,
     baseDirectory: File(path).parent.path,
   );
 }
 
 /// Shows the native open dialog filtered to `.fscene`, and returns the chosen
-/// path, or null when the user cancels.
-Future<String?> pickOpenPath() async {
-  final file = await openFile(acceptedTypeGroups: const [_fsceneTypeGroup]);
+/// path, or null when the user cancels. The dialog starts in
+/// [initialDirectory].
+Future<String?> pickOpenPath({String? initialDirectory}) async {
+  final file = await openFile(
+    acceptedTypeGroups: const [_fsceneTypeGroup],
+    initialDirectory: initialDirectory,
+  );
   return file?.path;
 }
 
 /// Shows the native save dialog, and returns the chosen path, or null when the
-/// user cancels.
-Future<String?> pickSavePath({String? suggestedName}) async {
+/// user cancels. The dialog starts in [initialDirectory].
+Future<String?> pickSavePath({
+  String? suggestedName,
+  String? initialDirectory,
+}) async {
+  final name = suggestedName ?? 'scene.fscene';
+  final stem = name.toLowerCase().endsWith('.fscene')
+      ? name.substring(0, name.length - '.fscene'.length)
+      : name;
   final location = await getSaveLocation(
     acceptedTypeGroups: const [_fsceneTypeGroup],
-    suggestedName: suggestedName ?? 'scene.fscene',
+    suggestedName: stem,
+    initialDirectory: initialDirectory,
   );
-  return location?.path;
+  final path = location?.path;
+  if (path == null || path.toLowerCase().endsWith('.fscene')) return path;
+  return '$path.fscene';
 }
 
 /// Reads the prefab `.fscene` at [sourcePath], bakes [instance]'s delta into it

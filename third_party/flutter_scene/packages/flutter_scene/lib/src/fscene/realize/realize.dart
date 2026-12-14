@@ -5,6 +5,7 @@ import 'package:vector_math/vector_math.dart';
 import 'package:flutter_scene/src/animation.dart' as engine;
 
 import 'package:flutter_scene/src/components/component.dart';
+import 'package:flutter_scene/src/light.dart' show ShadowCastingMode;
 import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/builtin_codecs.dart';
 import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
@@ -34,19 +35,43 @@ void applyTransformSpec(Node node, TransformSpec spec) {
   }
 }
 
-/// Returns a registry preloaded with the built-in component codecs.
+/// The [ShadowCastingMode] a document's `shadowCastingMode` name realizes to.
+///
+/// An unknown or absent name resolves to [ShadowCastingMode.on], so a
+/// document written by a newer engine still loads.
+/// {@category Assets and loading}
+ShadowCastingMode shadowCastingModeFromName(String name) =>
+    ShadowCastingMode.values.firstWhere(
+      (mode) => mode.name == name,
+      orElse: () => ShadowCastingMode.on,
+    );
+
+FsceneComponentRegistry? _defaultRegistry;
+
+/// The process-wide component registry, preloaded with the built-in codecs.
+///
+/// This is the registry every load and realize call uses when none is passed
+/// explicitly, so a package registrar called once in `main()` (for example
+/// `registerFmodComponentCodecs()`) makes its component types loadable
+/// everywhere, with no per-call plumbing. Tests wanting isolation construct
+/// their own [FsceneComponentRegistry] and pass it explicitly.
 FsceneComponentRegistry defaultComponentRegistry() {
+  final existing = _defaultRegistry;
+  if (existing != null) return existing;
   final registry = FsceneComponentRegistry();
   registerBuiltinComponentCodecs(registry);
-  return registry;
+  return _defaultRegistry = registry;
 }
+
+/// Replaces the process-wide registry (null restores the built-ins on next
+/// use). For tests that must not leak registrations across cases.
+@visibleForTesting
+void debugResetDefaultComponentRegistry() => _defaultRegistry = null;
 
 /// Realizes [document] into a live [Node] graph.
 ///
-/// Returns a synthesized root node that carries the handedness convention
-/// from the document's stage (a `scale(1, 1, -1)` mirror with winding parity
-/// excluded for a right-handed document, matching the model importers); the
-/// document's own root nodes are its children. Components are built through
+/// Returns a synthesized native-space root whose children are the document's
+/// root nodes. Components are built through
 /// [registry] (the built-ins by default); a component whose type has no codec
 /// is skipped with a debug warning.
 ///
@@ -110,8 +135,8 @@ Node _realizeWith(
     final node = tagNodeId(
       Node(name: spec.name)
         ..layers = spec.layers
-        ..excludeFromWindingParity = spec.excludeFromWindingParity
-        ..visible = spec.visible,
+        ..visible = spec.visible
+        ..shadowCastingMode = shadowCastingModeFromName(spec.shadowCastingMode),
       spec.id,
     );
     applyTransformSpec(node, spec.transform);
@@ -159,10 +184,7 @@ Node _realizeWith(
   // into mesh primitives) runs once every component exists.
   context.runAfterRealize();
 
-  final root = Node(
-    name: 'root',
-    localTransform: _handednessTransform(document),
-  )..excludeFromWindingParity = true;
+  final root = Node(name: 'root')..isImportRoot = true;
   for (final rootId in document.roots) {
     final node = nodes[rootId];
     if (node == null) {
@@ -179,30 +201,21 @@ Node _realizeWith(
   return root;
 }
 
-Matrix4 _handednessTransform(SceneDocument document) =>
-    document.stage.handedness == Handedness.right
-    ? Matrix4.diagonal3Values(1.0, 1.0, -1.0)
-    : Matrix4.identity();
-
 /// Serializes the live [Node] graph rooted at [root] into a new
 /// [SceneDocument].
 ///
 /// [root] is treated as the synthesized realization root (as returned by
-/// [realizeScene]): its handedness is read back into the stage, and its
-/// children become the document's root nodes. Nodes realized from a document
-/// keep their identity-tag ids, so a load/edit/save cycle is rename-proof and
-/// diff-friendly; untagged (hand-built) nodes mint fresh ids. Skins, the
-/// root's parsed animations, and lazy prefab placeholders serialize too; a
-/// loaded lazy subtree serializes as its placeholder (the streamed content
-/// belongs to the referenced prefab, not this document). Components are
-/// serialized through [registry] (the built-ins by default); a component no
-/// codec claims is skipped with a debug warning.
+/// [realizeScene]) and its children become the document's root nodes. Nodes
+/// realized from a document keep their identity-tag ids, so a load/edit/save
+/// cycle is rename-proof and diff-friendly; untagged (hand-built) nodes mint
+/// fresh ids. Skins, the root's parsed animations, and lazy prefab placeholders
+/// serialize too; a loaded lazy subtree serializes as its placeholder (the
+/// streamed content belongs to the referenced prefab, not this document).
+/// Components are serialized through [registry] (the built-ins by default); a
+/// component no codec claims is skipped with a debug warning.
 SceneDocument serializeScene(Node root, {FsceneComponentRegistry? registry}) {
   final reg = registry ?? defaultComponentRegistry();
   final document = SceneDocument();
-  document.stage.handedness = root.localTransform.determinant() < 0
-      ? Handedness.right
-      : Handedness.left;
   final context = SerializeContext(document);
 
   // First pass: assign every node its id, reusing realize-time identity tags
@@ -271,8 +284,8 @@ NodeSpec _serializeNode(
     layers: node.layers,
     skin: _serializeSkin(node.skin, document, context, ids),
     instance: lazyInstance,
-    excludeFromWindingParity: node.excludeFromWindingParity,
     visible: node.visible,
+    shadowCastingMode: node.shadowCastingMode.name,
   );
   document.addNode(spec);
 
@@ -332,8 +345,27 @@ void _serializeAnimations(
 ) {
   for (final animation in root.parsedAnimations) {
     final channels = <AnimationChannelSpec>[];
+    final pathChannels = <AnimationPathChannelSpec>[];
     for (final channel in animation.channels) {
       final resolver = channel.resolver;
+      final nodeName = channel.bindTarget.nodeName;
+      if (resolver is engine.PathTimelineResolver) {
+        final target = engine.resolveAnimationTarget(root, nodeName);
+        pathChannels.add(
+          AnimationPathChannelSpec(
+            target: (target != null ? ids[target] : null) ?? document.newId(),
+            targetName: nodeName,
+            path: resolver.path,
+            timeline: _floatsPayload(
+              document,
+              Float32List.fromList(resolver.times),
+            ),
+            keyframes: _floatsPayload(document, resolver.values),
+            step: resolver.step,
+          ),
+        );
+        continue;
+      }
       final AnimationProperty property;
       final List<double> times;
       final Float32List keyframes;
@@ -357,10 +389,7 @@ void _serializeAnimations(
           );
           continue;
       }
-      final nodeName = channel.bindTarget.nodeName;
-      final target = nodeName == root.name
-          ? root
-          : root.getChildByName(nodeName);
+      final target = engine.resolveAnimationTarget(root, nodeName);
       channels.add(
         AnimationChannelSpec(
           // An unresolved target keeps a dangling id; the name fallback
@@ -373,9 +402,14 @@ void _serializeAnimations(
         ),
       );
     }
-    if (channels.isEmpty) continue;
+    if (channels.isEmpty && pathChannels.isEmpty) continue;
     document.addAnimation(
-      AnimationSpec(document.newId(), name: animation.name, channels: channels),
+      AnimationSpec(
+        document.newId(),
+        name: animation.name,
+        channels: channels,
+        pathChannels: pathChannels,
+      ),
     );
   }
 }

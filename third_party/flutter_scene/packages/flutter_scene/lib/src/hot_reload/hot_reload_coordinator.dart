@@ -1,10 +1,20 @@
 import 'dart:convert';
+import 'dart:developer' as developer;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'package:scene/schema.dart' show encodeComponentSchemas;
+
+import 'package:flutter_scene/src/fscene/realize/realize.dart'
+    show defaultComponentRegistry;
+import 'package:flutter_scene/src/fscene/source/source_scene_loader.dart';
+import 'package:flutter_scene/src/generated_assets/generated_asset_lookup.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
+import 'package:flutter_scene/src/hot_reload/fingerprinted_bundle.dart';
 import 'package:flutter_scene/src/hot_reload/hot_reloadable_fmat.dart';
+import 'package:flutter_scene/src/importer/scene_registry.dart'
+    show clearSceneRegistryCache;
 import 'package:flutter_scene/src/node.dart';
 import 'package:flutter_scene/src/scene_encoder.dart';
 
@@ -31,10 +41,58 @@ import 'package:flutter_scene/src/scene_encoder.dart';
 /// its scene) alive. Everything here is gated on [kDebugMode] and tree-shaken
 /// from release builds.
 class HotReloadCoordinator {
-  HotReloadCoordinator._();
+  HotReloadCoordinator._() {
+    _registerDevService();
+  }
 
   /// The process-wide coordinator.
   static final HotReloadCoordinator instance = HotReloadCoordinator._();
+
+  /// Registers the debug VM-service dev channel an attached editor drives:
+  /// `ext.flutter_scene.reloadScene` refreshes changed assets without a hot
+  /// reload (reporting whether scenes load straight from project sources),
+  /// and `ext.flutter_scene.componentSchemas` exports the process registry's
+  /// component schemas as data, so an out-of-process editor renders
+  /// inspectors for component types it was never compiled with.
+  void _registerDevService() {
+    if (!kDebugMode) return;
+    try {
+      developer.registerExtension('ext.flutter_scene.reloadScene', (
+        method,
+        params,
+      ) async {
+        await refresh();
+        return developer.ServiceExtensionResponse.result(
+          jsonEncode({
+            'type': 'Success',
+            'sourceLoading': sceneSourceLoadingActive,
+          }),
+        );
+      });
+      developer.registerExtension('ext.flutter_scene.componentSchemas', (
+        method,
+        params,
+      ) async {
+        // Read live at call time, so registrations made after startup are
+        // always visible without any change notification.
+        return developer.ServiceExtensionResponse.result(
+          jsonEncode({
+            'type': 'Success',
+            'schemas': encodeComponentSchemas(
+              defaultComponentRegistry().schemas,
+            ),
+          }),
+        );
+      });
+    } catch (_) {
+      // Unsupported embedder, or already registered.
+    }
+  }
+
+  /// Notifies after each refresh pass so mounted `SceneView`s repaint (an
+  /// extension-driven refresh has no reassemble to do it).
+  Listenable get assetsRefreshed => _assetsRefreshed;
+  final _RefreshNotifier _assetsRefreshed = _RefreshNotifier();
 
   final List<_MaterialRegistration> _materials = <_MaterialRegistration>[];
   final List<_SceneRegistration> _scenes = <_SceneRegistration>[];
@@ -110,15 +168,19 @@ class HotReloadCoordinator {
     }
   }
 
-  /// Registers a texture [source] loaded from the cooked `.fstex` asset
+  /// Registers a texture [source] loaded from the cooked texture asset
   /// [assetKey]. On hot reload, when the asset's content changes, [onReload]
-  /// is invoked to re-read and re-upload it in place (see `loadTexture`); the
-  /// registration is dropped once [source] is collected. No-op outside debug.
+  /// is invoked with the key to re-read and re-upload it in place (see
+  /// `loadTexture`); the registration is dropped once [source] is collected.
+  /// [resolveAssetKey] re-resolves the key each pass, so a texture whose
+  /// cooked file is renamed (a `buildTextures` encoding switch swaps `.fstex`
+  /// and `.ktx2`) keeps reloading. No-op outside debug.
   void registerTexture(
     Object source, {
     required String assetKey,
     AssetBundle? bundle,
-    required Future<void> Function() onReload,
+    Future<String> Function()? resolveAssetKey,
+    required Future<void> Function(String assetKey) onReload,
   }) {
     if (!kDebugMode) return;
     _textures.add(
@@ -126,6 +188,7 @@ class HotReloadCoordinator {
         WeakReference<Object>(source),
         assetKey,
         bundle ?? rootBundle,
+        resolveAssetKey,
         onReload,
       ),
     );
@@ -169,6 +232,11 @@ class HotReloadCoordinator {
 
   void _seedBytesHash(String key, AssetBundle bundle, Map<String, int> store) {
     if (store.containsKey(key) || !_seeding.add(key)) return;
+    final fingerprint = _fingerprintFor(bundle, key);
+    if (fingerprint != null) {
+      store[key] = fingerprint;
+      return;
+    }
     bundle
         .load(key)
         .then((data) {
@@ -201,10 +269,26 @@ class HotReloadCoordinator {
     if (!kDebugMode) return;
     if (_refreshing) return;
     _refreshing = true;
-    _refresh().whenComplete(() => _refreshing = false);
+    refresh().whenComplete(() => _refreshing = false);
   }
 
+  /// One full refresh pass, awaitable and serialized (a call while a pass is
+  /// in flight runs its own pass after, so a save landing mid-refresh is
+  /// never missed). No-op outside debug.
+  Future<void> refresh() {
+    if (!kDebugMode) return Future.value();
+    final run = _refreshChain.then((_) => _refresh());
+    _refreshChain = run.catchError((Object _) {});
+    return run.whenComplete(_assetsRefreshed.notify);
+  }
+
+  Future<void> _refreshChain = Future.value();
+
   Future<void> _refresh() async {
+    // A regenerated source can repoint the manifest, so the cached index must
+    // not outlive a reload.
+    clearGeneratedAssetIndexCache();
+    clearSceneRegistryCache();
     _materials.removeWhere((r) => r.material.target == null);
     _scenes.removeWhere((r) => r.root.target == null);
     _textures.removeWhere((r) => r.source.target == null);
@@ -237,6 +321,15 @@ class HotReloadCoordinator {
     final changedKeys = <String>{};
     for (final entry in bundles.entries) {
       final key = entry.key;
+      // A file-backed key probes by stat instead of read+hash, so a huge
+      // payload sidecar does not cost seconds per refresh.
+      final fingerprint = _fingerprintFor(entry.value, key);
+      if (fingerprint != null) {
+        if (_sceneHashes[key] == fingerprint) continue; // unchanged
+        _sceneHashes[key] = fingerprint;
+        changedKeys.add(key);
+        continue;
+      }
       entry.value.evict(key);
       List<int> bytes;
       try {
@@ -266,11 +359,25 @@ class HotReloadCoordinator {
     }
   }
 
-  /// Re-reads any changed cooked `.fstex` texture asset and re-uploads it in
+  /// Re-reads any changed cooked texture asset and re-uploads it in
   /// place via each registration's reload closure, so materials bound to the
   /// live source pick up the new texture on their next frame.
   Future<void> _refreshChangedTextures() async {
     if (_textures.isEmpty) return;
+    for (final r in List.of(_textures)) {
+      final resolve = r.resolveAssetKey;
+      if (resolve == null || r.source.target == null) continue;
+      final String key;
+      try {
+        key = await resolve();
+      } catch (_) {
+        continue; // unresolvable this reload; keep the last key
+      }
+      if (key == r.assetKey) continue;
+      r.assetKey = key;
+      // Dropping the hash makes the pass below treat the new key as changed.
+      _textureHashes.remove(key);
+    }
     final bundles = <String, AssetBundle>{
       for (final r in _textures) r.assetKey: r.bundle,
     };
@@ -296,7 +403,7 @@ class HotReloadCoordinator {
       if (r.source.target == null) continue;
       if (!changedKeys.contains(r.assetKey)) continue;
       try {
-        await r.onReload();
+        await r.onReload(r.assetKey);
         debugPrint('flutter_scene: hot-reloaded texture "${r.assetKey}"');
       } catch (e) {
         debugPrint(
@@ -449,6 +556,9 @@ class HotReloadCoordinator {
     }
   }
 
+  static int? _fingerprintFor(AssetBundle bundle, String key) =>
+      bundle is FingerprintedAssetBundle ? bundle.fingerprintFor(key) : null;
+
   static int _fnv1a(String s) => _fnv1aBytes(s.codeUnits);
 
   static int _fnv1aBytes(List<int> units) {
@@ -459,6 +569,10 @@ class HotReloadCoordinator {
     }
     return hash;
   }
+}
+
+class _RefreshNotifier extends ChangeNotifier {
+  void notify() => notifyListeners();
 }
 
 class _MaterialRegistration {
@@ -476,12 +590,19 @@ class _MaterialRegistration {
 }
 
 class _TextureRegistration {
-  _TextureRegistration(this.source, this.assetKey, this.bundle, this.onReload);
+  _TextureRegistration(
+    this.source,
+    this.assetKey,
+    this.bundle,
+    this.resolveAssetKey,
+    this.onReload,
+  );
 
   final WeakReference<Object> source;
-  final String assetKey;
+  String assetKey;
   final AssetBundle bundle;
-  final Future<void> Function() onReload;
+  final Future<String> Function()? resolveAssetKey;
+  final Future<void> Function(String assetKey) onReload;
 }
 
 class _SceneRegistration {

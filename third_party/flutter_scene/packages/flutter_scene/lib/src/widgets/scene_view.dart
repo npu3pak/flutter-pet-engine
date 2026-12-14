@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart'
     show PipelineOwner, RenderCustomPaint, SemanticsBuilderCallback;
+import 'package:clock/clock.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/semantics.dart' show SemanticsBinding;
 import 'package:flutter/widgets.dart';
@@ -8,6 +9,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_scene/src/camera.dart';
 import 'package:flutter_scene/src/hot_reload/hot_reload_coordinator.dart';
 import 'package:flutter_scene/src/material/environment.dart';
+import 'package:flutter_scene/src/material/physical_material_variant.dart'
+    show retryFailedPhysicalMaterialResources;
+import 'package:flutter_scene/src/node.dart';
 import 'package:flutter_scene/src/tone_mapping.dart';
 import 'package:flutter_scene/src/widgets/declarative.dart';
 import 'package:flutter_scene/src/render_view.dart';
@@ -17,7 +21,7 @@ import 'package:flutter_scene/src/resource_group.dart';
 import 'package:flutter_scene/src/scene.dart';
 import 'package:flutter_scene/src/scene_pointer.dart';
 import 'package:flutter_scene/src/widgets/scene_view_semantics.dart';
-import 'package:flutter_scene/src/widget_texture.dart';
+import 'package:flutter_scene/src/widgets/widget_component_host.dart';
 
 /// Builds a [Camera] for the current frame from the [elapsed] time since the
 /// view started ticking. Use this for time-based cameras (for example an
@@ -36,6 +40,14 @@ typedef SceneViewsBuilder = List<RenderView> Function(Duration elapsed);
 /// since the previous tick. Drive per-frame app logic here, or advance the
 /// scene with a supplied timestep via [Scene.update] (after which [Scene.render]
 /// skips its implicit wall-clock tick for that frame).
+///
+/// [deltaSeconds] measures wall time between ticks (see [SceneView.clock]),
+/// not the ticker's frame-begin timestamps. Those timestamps alternate
+/// between tiny and double-length deltas when GPU load pushes frames past a
+/// vsync even though frames present at an even cadence, and motion
+/// integrated against them staggers. [elapsed] stays timestamp-based (its
+/// accumulation carries no such noise), so the deltas can drift from it by
+/// a bounded frame's worth of skew.
 /// {@category Widgets}
 typedef SceneTickCallback =
     void Function(Duration elapsed, double deltaSeconds);
@@ -45,6 +57,13 @@ typedef SceneTickCallback =
 /// {@category Widgets}
 typedef SceneLoadingBuilder =
     Widget Function(BuildContext context, double progress);
+
+/// Builds the widget shown when a [SceneView] cannot load the engine resources
+/// it needs to draw, given the [error]. Calling [retry] loads them again. See
+/// [SceneView.errorBuilder].
+/// {@category Widgets}
+typedef SceneErrorBuilder =
+    Widget Function(BuildContext context, Object error, VoidCallback retry);
 
 /// A widget that renders a [Scene] and drives its per-frame repaint.
 ///
@@ -98,10 +117,15 @@ class SceneView extends StatefulWidget {
     this.autoTick = true,
     this.pixelRatio,
     this.onTick,
+    this.clock,
+    this.maxFrameRate,
     this.loading,
     this.loadingBuilder,
+    this.errorBuilder,
     this.revealMinDuration = Duration.zero,
     this.warmUp = false,
+    this.warmUpAllShadingTiers = false,
+    this.warmUpExtraNodes = const [],
     this.debugWidgetInput = false,
     this.children = const [],
   }) : environment = null,
@@ -142,10 +166,15 @@ class SceneView extends StatefulWidget {
     this.autoTick = true,
     this.pixelRatio,
     this.onTick,
+    this.clock,
+    this.maxFrameRate,
     this.loading,
     this.loadingBuilder,
+    this.errorBuilder,
     this.revealMinDuration = Duration.zero,
     this.warmUp = false,
+    this.warmUpAllShadingTiers = false,
+    this.warmUpExtraNodes = const [],
     this.debugWidgetInput = false,
     this.children = const [],
   }) : scene = null,
@@ -158,7 +187,8 @@ class SceneView extends StatefulWidget {
        );
 
   /// The scene to render, owned and mutated by the application. Null when
-  /// the view owns its scene ([SceneView.declarative]).
+  /// the view owns its scene ([SceneView.declarative]), which it disposes
+  /// when it is disposed. An app-owned scene is the app's to dispose.
   final Scene? scene;
 
   /// Declarative scene widgets mounted at the scene root (via [SceneScope]).
@@ -201,6 +231,14 @@ class SceneView extends StatefulWidget {
   /// Leave `true` (the default) for animated content. Set `false` for a static
   /// scene that only needs to repaint when the app rebuilds the view (for
   /// example with a new [camera]).
+  ///
+  /// It can change over the view's life, to pause a view that is hidden, say.
+  /// Turning it back on continues the view's elapsed time from where it
+  /// stopped, and the first [onTick] after that reports a zero delta.
+  ///
+  /// The scene's own step is separate. [Scene.render] advances components and
+  /// animations by the wall time since it last ran, the time spent off
+  /// included, unless the app calls [Scene.update] itself.
   final bool autoTick;
 
   /// Logical-to-physical pixel multiplier for the offscreen render target,
@@ -220,6 +258,21 @@ class SceneView extends StatefulWidget {
   /// single-frame delta rather than the whole loading time.
   final SceneTickCallback? onTick;
 
+  /// The wall clock behind [SceneTickCallback] deltas. Null reads the
+  /// ambient `package:clock` [Clock] (the system clock in an app, the faked
+  /// clock under `flutter_test`); pass one directly for a driver that
+  /// controls time itself.
+  final Clock? clock;
+
+  /// Caps how often the view ticks and renders, in frames per second. Null
+  /// renders every display frame.
+  ///
+  /// Each frame renders on the display refresh nearest its deadline, so a
+  /// cap that divides the refresh rate gives an even cadence (60 on a 120 Hz
+  /// display renders every other refresh), which suits screen recording and
+  /// saves power. Skipped refreshes neither call [onTick] nor repaint.
+  final double? maxFrameRate;
+
   /// Resources this view waits for before it reveals the scene.
   ///
   /// While the group is loading (and while the engine's shared static
@@ -237,6 +290,17 @@ class SceneView extends StatefulWidget {
   /// the space is left blank until the scene is revealed.
   final SceneLoadingBuilder? loadingBuilder;
 
+  /// Builds the widget shown in place of the loading widget when the engine's
+  /// shared static resources fail to load ([Scene.initializeStaticResources]),
+  /// for example when a web build cannot fetch its shader bundle.
+  ///
+  /// Its `retry` callback loads them again and, on success, reveals the scene
+  /// as usual. The view never retries on its own; the app decides when.
+  /// Providing it gates the view like [loadingBuilder], and the error it
+  /// receives is not reported to [FlutterError.onError]. When null, the error
+  /// is reported and the view stays on its loading widget.
+  final SceneErrorBuilder? errorBuilder;
+
   /// The minimum time the loading widget stays up once shown, so a fast load
   /// does not flash it for a single frame. Defaults to [Duration.zero].
   final Duration revealMinDuration;
@@ -249,6 +313,17 @@ class SceneView extends StatefulWidget {
   /// view even without a [loading] group or [loadingBuilder]. Populate the
   /// scene before warm-up runs (loads tracked by [loading] are awaited first).
   final bool warmUp;
+
+  /// With [warmUp], also compile the lit shader tier the scene is not using
+  /// yet (see [Scene.warmUp]'s `allShadingTiers`), so turning ambient
+  /// occlusion or another tier-switching feature on or off later does not
+  /// stall a frame. Lengthens warm-up.
+  final bool warmUpAllShadingTiers;
+
+  /// With [warmUp], nodes the scene does not hold yet whose pipelines to
+  /// compile too (see [Scene.warmUp]'s `extraNodes`), such as content the app
+  /// adds after the reveal.
+  final List<Node> warmUpExtraNodes;
 
   /// Resolves the camera for a single-view frame.
   ///
@@ -298,27 +373,48 @@ class _SceneViewState extends State<SceneView>
     Duration.zero,
   );
   Ticker? _ticker;
-  Duration _lastTick = Duration.zero;
+
+  // The wall-clock instant of the previous tick, for [SceneTickCallback]
+  // deltas; null until the first revealed tick.
+  DateTime? _lastTickTime;
+
+  // When the next frame is due under [SceneView.maxFrameRate], in ticker
+  // time; null renders the next tick.
+  Duration? _frameDue;
+
+  Clock get _clock => widget.clock ?? clock;
 
   // Zero-based clock: the ticker's raw elapsed at the moment the scene is
   // revealed, subtracted from later ticks so the visible scene starts its time
   // (and its first frame delta) from zero rather than from app launch.
   Duration _tickOrigin = Duration.zero;
 
+  // Set when `autoTick` turns the ticker back on. A restarted ticker counts
+  // from zero, so the next tick moves the origin to continue the clock from
+  // where it stopped, with no step for the time spent off.
+  bool _resumed = false;
+
   // Whether the scene is being drawn yet. While gated (see `_gated`) it stays
   // false until static resources and the `loading` group are ready, and the
   // loading widget shows instead. Ungated views reveal immediately, so this is
   // true from the first frame and behavior matches a view with no loading args.
   bool _revealed = false;
+  // The static resource failure an `errorBuilder` is showing, cleared on retry.
+  Object? _loadError;
   // Bumps on each reveal watch so a stale async wait (after the loading group
   // is swapped) cannot reveal the wrong generation.
   int _revealGeneration = 0;
 
   // A view gates rendering only when it opts in with a `loading` group, a
-  // `loadingBuilder`, or `warmUp`; otherwise it renders as soon as it can,
-  // unchanged.
-  bool get _gated =>
-      widget.loading != null || widget.loadingBuilder != null || widget.warmUp;
+  // `loadingBuilder`, an `errorBuilder`, or `warmUp`; otherwise it renders as
+  // soon as it can, unchanged.
+  bool get _gated => _isGated(widget);
+
+  static bool _isGated(SceneView view) =>
+      view.loading != null ||
+      view.loadingBuilder != null ||
+      view.errorBuilder != null ||
+      view.warmUp;
 
   // Builds the semantics elements for the scene's SemanticsComponents and
   // widget surfaces; refreshed by the painter after each rendered frame.
@@ -335,13 +431,33 @@ class _SceneViewState extends State<SceneView>
     _scene.renderScene.semanticsComponentsChanged.addListener(
       _onSemanticsChanged,
     );
+    _scene.repaintRequested.addListener(_onRepaintRequested);
     if (widget.autoTick) {
       _ticker = createTicker(_onTick)..start();
+    }
+    if (kDebugMode) {
+      // Repaint after extension-driven asset refreshes (an editor's
+      // ext.flutter_scene.reloadScene has no reassemble to trigger one).
+      HotReloadCoordinator.instance.assetsRefreshed.addListener(
+        _onAssetsRefreshed,
+      );
     }
     _revealed = !_gated;
     if (_gated) {
       _startRevealWatch();
     }
+  }
+
+  void _onAssetsRefreshed() => _repaint.notify();
+
+  // A paced frame's GPU work, or a deferred load, finished. A running ticker
+  // paints on its next vsync, with a tick, so only its rate limit is reset.
+  void _onRepaintRequested() {
+    if (widget.autoTick && (_ticker?.isTicking ?? false) && _revealed) {
+      _frameDue = null;
+      return;
+    }
+    _repaint.notify();
   }
 
   // Creates the owned scene for the declarative form and applies every scene
@@ -384,9 +500,18 @@ class _SceneViewState extends State<SceneView>
   @override
   void didUpdateWidget(SceneView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.maxFrameRate != oldWidget.maxFrameRate) _frameDue = null;
     if (widget.autoTick != oldWidget.autoTick) {
-      _ticker?.dispose();
-      _ticker = widget.autoTick ? (createTicker(_onTick)..start()) : null;
+      // One ticker for the state's life, stopped and restarted: the
+      // single-ticker mixin rejects a second.
+      if (widget.autoTick) {
+        (_ticker ??= createTicker(_onTick)).start();
+        _resumed = true;
+        // The deadline was in the stopped ticker's time.
+        _frameDue = null;
+      } else {
+        _ticker?.stop();
+      }
     }
     final oldScene = oldWidget.scene ?? _ownedScene;
     if (widget.scene == null) {
@@ -401,6 +526,7 @@ class _SceneViewState extends State<SceneView>
     } else if (_ownedScene != null) {
       // Switched from the declarative form to an app-owned scene; drop the
       // owned scene so a later switch back starts fresh.
+      _ownedScene!.dispose();
       _ownedScene = null;
       _ownedDefaultEnvironment = null;
     }
@@ -408,20 +534,18 @@ class _SceneViewState extends State<SceneView>
       oldScene?.renderScene.semanticsComponentsChanged.removeListener(
         _onSemanticsChanged,
       );
+      oldScene?.repaintRequested.removeListener(_onRepaintRequested);
       _scene.renderScene.semanticsComponentsChanged.addListener(
         _onSemanticsChanged,
       );
+      _scene.repaintRequested.addListener(_onRepaintRequested);
       _sceneSemantics = SceneSemanticsCoordinator(_scene);
       _autoPointer = null;
     }
     // A new set of resources to wait for, a newly gated view, or a different
     // scene: hold the scene again until its loads and warm-up complete.
-    final gatedBefore =
-        oldWidget.loading != null ||
-        oldWidget.loadingBuilder != null ||
-        oldWidget.warmUp;
     if (widget.loading != oldWidget.loading ||
-        _gated != gatedBefore ||
+        _gated != _isGated(oldWidget) ||
         !identical(_scene, oldScene)) {
       _revealed = !_gated;
       if (_gated) {
@@ -438,8 +562,33 @@ class _SceneViewState extends State<SceneView>
   // is never drawn.
   Future<void> _startRevealWatch() async {
     final generation = ++_revealGeneration;
+    _loadError = null;
     final start = DateTime.now();
-    await Scene.initializeStaticResources();
+    try {
+      await Scene.initializeStaticResources();
+    } catch (error, stack) {
+      // No frame can be drawn without the static resources. An errorBuilder
+      // takes the failure and offers a retry; otherwise the view stays on its
+      // loading widget and reports the cause.
+      if (widget.errorBuilder != null) {
+        if (mounted && generation == _revealGeneration) {
+          setState(() => _loadError = error);
+        }
+        return;
+      }
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stack,
+          library: 'flutter_scene',
+          context: ErrorDescription(
+            'while initializing the engine resources a SceneView needs to '
+            'draw its first frame. The view stays on its loading widget.',
+          ),
+        ),
+      );
+      return;
+    }
     if (!mounted || generation != _revealGeneration) return;
     await widget.loading?.ready;
     if (!mounted || generation != _revealGeneration) return;
@@ -450,10 +599,20 @@ class _SceneViewState extends State<SceneView>
     if (!mounted || generation != _revealGeneration) return;
     await _childLoads.ready;
     if (!mounted || generation != _revealGeneration) return;
+    // Shaders the content started loading on first use (the physical
+    // materials) decide which pipelines warm-up compiles.
+    await _scene.deferredResourcesSettled(_warmUpViews());
+    if (!mounted || generation != _revealGeneration) return;
     // Compile the pipelines the first frame needs while the loading widget is
     // still up, so the reveal frame does not stall.
     if (widget.warmUp) {
-      await _scene.warmUp(_warmUpViews());
+      // In slices, so a slow device keeps answering input while it compiles.
+      await _scene.warmUp(
+        _warmUpViews(),
+        sliceBudget: const Duration(milliseconds: 50),
+        allShadingTiers: widget.warmUpAllShadingTiers,
+        extraNodes: widget.warmUpExtraNodes,
+      );
       if (!mounted || generation != _revealGeneration) return;
     }
     final remaining =
@@ -465,22 +624,52 @@ class _SceneViewState extends State<SceneView>
     setState(() => _revealed = true);
   }
 
+  // The errorBuilder's retry. A failed physical bundle loads again too, so
+  // the retried reveal waits for it rather than keeping the fallback shader.
+  void _retry() {
+    if (!mounted || _loadError == null) return;
+    setState(() => _loadError = null);
+    retryFailedPhysicalMaterialResources();
+    _startRevealWatch();
+  }
+
   // The views to warm up, matching what the first rendered frame will use.
   List<RenderView> _warmUpViews() => widget.viewsBuilder != null
       ? _viewsForFrame()
       : [RenderView(camera: _cameraForFrame())];
 
   void _onTick(Duration elapsed) {
+    final now = _clock.now();
     if (!_revealed) {
       // Hold the origin at the latest tick so the first revealed frame's delta
       // is a single frame, not the whole time spent on the loading screen.
       _tickOrigin = elapsed;
-      _lastTick = Duration.zero;
+      _lastTickTime = now;
+      _resumed = false;
       return;
     }
+    if (_resumed) {
+      _resumed = false;
+      _tickOrigin = elapsed - _elapsed.value;
+      _lastTickTime = now;
+    }
+    final rate = widget.maxFrameRate;
+    if (rate != null && rate > 0) {
+      final period = Duration(microseconds: (1e6 / rate).round());
+      final due = _frameDue;
+      // A quarter period of slack picks the refresh nearest the deadline.
+      if (due != null && elapsed < due - period ~/ 4) return;
+      // Deadlines advance by whole periods to hold the average rate; one
+      // missed by more than a period restarts from this frame.
+      _frameDue = due == null || elapsed - due > period
+          ? elapsed + period
+          : due + period;
+    }
     final revealElapsed = elapsed - _tickOrigin;
-    final deltaSeconds = (revealElapsed - _lastTick).inMicroseconds / 1e6;
-    _lastTick = revealElapsed;
+    final deltaSeconds = _lastTickTime == null
+        ? revealElapsed.inMicroseconds / 1e6
+        : now.difference(_lastTickTime!).inMicroseconds / 1e6;
+    _lastTickTime = now;
     _elapsed.value = revealElapsed;
     widget.onTick?.call(revealElapsed, deltaSeconds);
     _repaint.notify();
@@ -589,15 +778,22 @@ class _SceneViewState extends State<SceneView>
 
   @override
   void dispose() {
+    if (kDebugMode) {
+      HotReloadCoordinator.instance.assetsRefreshed.removeListener(
+        _onAssetsRefreshed,
+      );
+    }
     SemanticsBinding.instance.removeSemanticsEnabledListener(
       _onSemanticsChanged,
     );
     _scene.renderScene.semanticsComponentsChanged.removeListener(
       _onSemanticsChanged,
     );
+    _scene.repaintRequested.removeListener(_onRepaintRequested);
     _ticker?.dispose();
     _repaint.dispose();
     _elapsed.dispose();
+    _ownedScene?.dispose();
     super.dispose();
   }
 
@@ -636,6 +832,11 @@ class _SceneViewState extends State<SceneView>
 
   Widget _buildView(BuildContext context) {
     if (!_revealed) {
+      final error = _loadError;
+      final errorBuilder = widget.errorBuilder;
+      if (error != null && errorBuilder != null) {
+        return errorBuilder(context, error, _retry);
+      }
       return _buildLoading(context);
     }
     return Listener(
@@ -671,43 +872,12 @@ class _SceneViewState extends State<SceneView>
               semantics: _sceneSemantics,
               repaint: _repaint,
             ),
-            // Invisible hosts for the scene's WidgetComponents: each hosted
-            // subtree stays fully live (state, tickers, animations) while
-            // occupying no layout space and never painting to the screen; its
-            // visual output streams into the component's texture. The Overlay
-            // keeps dialogs, dropdowns, and tooltips inside the capture.
-            // Riding as the paint widget's child puts each subtree's
-            // semantics under the scene's semantics boundary, beside the
-            // nodes synthesized for SemanticsComponents.
+            // Invisible hosts for the scene's WidgetComponents (see
+            // WidgetComponentHosts). Riding as the paint widget's child puts
+            // each subtree's semantics under the scene's semantics boundary,
+            // beside the nodes synthesized for SemanticsComponents.
             child: SizedBox.expand(
-              child: ValueListenableBuilder<int>(
-                valueListenable: _scene.renderScene.widgetComponentsChanged,
-                builder: (context, _, _) => Stack(
-                  children: [
-                    for (final component
-                        in _scene.renderScene.widgetComponents
-                            .whereType<WidgetComponent>())
-                      WidgetTexture(
-                        key: ObjectKey(component),
-                        controller: component.controller,
-                        width: component.size.width,
-                        height: component.size.height,
-                        pixelRatio: component.pixelRatio,
-                        update: component.updatePolicy,
-                        // ExcludeSemantics gates the subtree's semantics
-                        // by the coordinator's per-frame decision (see
-                        // WidgetTextureController.semanticsHidden); the
-                        // subtree stays structurally present either way.
-                        child: ValueListenableBuilder<bool>(
-                          valueListenable: component.controller.semanticsHidden,
-                          builder: (context, hidden, child) =>
-                              ExcludeSemantics(excluding: hidden, child: child),
-                          child: _WidgetComponentHost(component: component),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
+              child: WidgetComponentHosts(renderScene: _scene.renderScene),
             ),
           ),
           if (widget.debugWidgetInput) _buildDebugOverlay(),
@@ -996,28 +1166,4 @@ class SceneScope extends InheritedWidget {
   @override
   bool updateShouldNotify(SceneScope oldWidget) =>
       scene != oldWidget.scene || elapsed != oldWidget.elapsed;
-}
-
-/// Hosts one [WidgetComponent]'s subtree inside its own [Overlay], so routes
-/// and overlay entries the subtree spawns (dialogs, dropdown menus,
-/// tooltips) render inside the captured texture instead of escaping to the
-/// app's root overlay.
-class _WidgetComponentHost extends StatefulWidget {
-  const _WidgetComponentHost({required this.component});
-
-  final WidgetComponent component;
-
-  @override
-  State<_WidgetComponentHost> createState() => _WidgetComponentHostState();
-}
-
-class _WidgetComponentHostState extends State<_WidgetComponentHost> {
-  @override
-  Widget build(BuildContext context) {
-    return Overlay(
-      initialEntries: [
-        OverlayEntry(builder: (context) => widget.component.child),
-      ],
-    );
-  }
 }

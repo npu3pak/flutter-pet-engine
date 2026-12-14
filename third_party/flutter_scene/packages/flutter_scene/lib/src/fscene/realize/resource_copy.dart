@@ -103,9 +103,14 @@ LocalId copyResourceInto(
           environmentIntensity: res.environmentIntensity,
           exposure: res.exposure,
           toneMapping: res.toneMapping,
+          agxWhite: res.agxWhite,
+          agxContrast: res.agxContrast,
+          environmentRotationY: res.environmentRotationY,
           radianceCubeSize: res.radianceCubeSize,
           skybox: res.skybox,
           skyEnvironment: res.skyEnvironment,
+          effects: EnvironmentEffectsSpec.copy(res.effects),
+          overridesEffects: res.overridesEffects,
         ),
       );
   }

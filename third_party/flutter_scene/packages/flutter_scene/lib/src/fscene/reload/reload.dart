@@ -34,14 +34,17 @@ Future<SceneDiff> reloadScene(
   SceneDocument newDocument, {
   FsceneComponentRegistry? registry,
   AssetBundle? bundle,
+  ResourceRealizer? resources,
 }) async {
   final diff = diffScene(oldDocument, newDocument);
   if (diff.isEmpty) return diff;
 
   final reg = registry ?? defaultComponentRegistry();
-  final resources = ResourceRealizer(newDocument, bundle: bundle);
-  await resources.preload();
-  final context = RealizeContext(newDocument, resources: resources);
+  // Callers on a reload loop pass a realizer pre-seeded via adoptUnchanged so
+  // only changed resources rebuild; a fresh one re-realizes everything.
+  final realizer = resources ?? ResourceRealizer(newDocument, bundle: bundle);
+  await realizer.preload();
+  final context = RealizeContext(newDocument, resources: realizer);
 
   // Index the live graph by document id.
   final live = <LocalId, Node>{};
@@ -71,7 +74,6 @@ Future<SceneDiff> reloadScene(
     final node = tagNodeId(
       Node(name: spec.name)
         ..layers = spec.layers
-        ..excludeFromWindingParity = spec.excludeFromWindingParity
         ..visible = spec.visible,
       id,
     );
@@ -98,7 +100,6 @@ Future<SceneDiff> reloadScene(
     final spec = newDocument.nodes[change.id]!;
     if (change.transform) {
       applyTransformSpec(node, spec.transform);
-      node.excludeFromWindingParity = spec.excludeFromWindingParity;
     }
     if (change.name) node.name = spec.name;
     if (change.layers) node.layers = spec.layers;

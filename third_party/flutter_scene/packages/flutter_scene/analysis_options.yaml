@@ -20,3 +20,6 @@ analyzer:
     asset_does_not_exist: ignore
     asset_directory_does_not_exist: ignore
     invalid_dependency: ignore
+    # Flutter 3.50 deprecates package:flutter/material.dart; upstream code has
+    # not migrated yet (fork-local analyzer setting only).
+    deprecated_member_use: ignore

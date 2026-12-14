@@ -62,7 +62,7 @@ class ParticleSystem {
     this.fixedStep = 1.0 / 60.0,
     this.maxFrameTime = 0.25,
     this.seed = 0,
-    double prewarm = 0.0,
+    this.prewarm = 0.0,
   }) : assert(maxParticles > 0),
        assert(duration > 0),
        assert(fixedStep > 0),
@@ -83,6 +83,9 @@ class ParticleSystem {
 
   /// The backing structure-of-arrays storage; a renderer reads its live prefix.
   final ParticleStorage storage;
+
+  /// Seconds simulated during construction to populate the initial state.
+  final double prewarm;
 
   /// Where particles spawn and which way they initially head.
   EmitterShape shape;
@@ -124,7 +127,7 @@ class ParticleSystem {
   /// The seed for all spawn randomness.
   final int seed;
 
-  final math.Random _random;
+  math.Random _random;
   double _accumulator = 0.0;
   double _systemTime = 0.0;
   final Vector4 _tmpColor = Vector4.zero();
@@ -147,9 +150,12 @@ class ParticleSystem {
 
   /// Removes every live particle and rewinds the clock (the seed stream and
   /// fractional spawn accumulator reset, so a restart replays identically).
+  ///
+  /// [prewarm] is not replayed; a reset system starts empty at time zero.
   void reset() {
     storage.clear();
     spawner.reset();
+    _random = math.Random(seed);
     _accumulator = 0.0;
     _systemTime = 0.0;
   }

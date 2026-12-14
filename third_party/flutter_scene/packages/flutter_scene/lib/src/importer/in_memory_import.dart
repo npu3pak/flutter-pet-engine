@@ -14,18 +14,23 @@ typedef GltfUriResolver = Uint8List? Function(String uri);
 /// Converts a single-file glTF binary (`.glb`) to an `.fscene` [SceneDocument]
 /// entirely in memory.
 ///
-/// The document declares right-handed coordinates; realize it with
-/// `realizeScene` (or write it with `writeFscene` / `writeFsceneb`). Uses no
-/// `dart:io`, so it runs at runtime on any platform.
+/// The document contains native scene coordinates. Realize it with
+/// `realizeScene` (or write it with `writeFscene`/`writeFsceneb`). Uses no
+/// `dart:io`, so it runs at runtime on any platform. [onWarning], when given,
+/// receives non-fatal import issues (currently, an unrecognized extension);
+/// without it they print instead.
 SceneDocument importGlbToSceneDocument(
   Uint8List glbBytes, {
   bool compressTextures = false,
+  GltfWarningCallback? onWarning,
 }) {
   final container = parseGlb(glbBytes);
   final doc = parseGltfJson(container.json);
+  _deliverWarnings(doc.warnings, onWarning);
+  final gltf = decodeMeshoptBufferViews(doc, container.binaryChunk);
   return buildSceneDocument(
-    doc,
-    container.binaryChunk,
+    gltf.doc,
+    gltf.bufferData,
     compressTextures: compressTextures,
   );
 }
@@ -36,18 +41,37 @@ SceneDocument importGlbToSceneDocument(
 /// The same conversion the `buildScenes` build hook performs, minus the file
 /// I/O. Uses no `dart:io`, so it runs at runtime on any platform. Single-file
 /// `.glb` only; multi-file `.gltf` (external `.bin`/image resources) is not
-/// supported by the offline importer.
+/// supported by the offline importer. [onWarning], when given, receives
+/// non-fatal import issues; without it they print instead.
 Uint8List importGlbToFscenebBytes(
   Uint8List glbBytes, {
   bool compressTextures = false,
+  GltfWarningCallback? onWarning,
 }) {
   final container = parseGlb(glbBytes);
   final doc = parseGltfJson(container.json);
+  _deliverWarnings(doc.warnings, onWarning);
+  final gltf = decodeMeshoptBufferViews(doc, container.binaryChunk);
   return emitFsceneb(
-    doc,
-    container.binaryChunk,
+    gltf.doc,
+    gltf.bufferData,
     compressTextures: compressTextures,
   );
+}
+
+// Delivers parse-time warnings to onWarning, or prints them when absent.
+void _deliverWarnings(
+  List<GltfImportWarning> warnings,
+  GltfWarningCallback? onWarning,
+) {
+  for (final warning in warnings) {
+    if (onWarning != null) {
+      onWarning(warning);
+    } else {
+      // ignore: avoid_print
+      print('glTF import: $warning');
+    }
+  }
 }
 
 /// Converts a multi-file glTF (`.gltf` JSON plus external `.bin` and image
@@ -59,17 +83,22 @@ Uint8List importGlbToFscenebBytes(
 /// are embedded into the document, so the result is self-contained (no leftover
 /// file references) and saves to a standalone `.fscene`. Throws a
 /// [FormatException] when a referenced resource cannot be resolved.
+/// [onWarning], when given, receives non-fatal import issues; without it
+/// they print instead.
 ///
 /// Single-file `.glb` uses [importGlbToSceneDocument] instead.
 SceneDocument importGltfToSceneDocument(
   Uint8List gltfBytes, {
   required GltfUriResolver resolveUri,
   bool compressTextures = false,
+  GltfWarningCallback? onWarning,
 }) {
   final normalized = _normalizeGltf(gltfBytes, resolveUri);
+  _deliverWarnings(normalized.doc.warnings, onWarning);
+  final gltf = decodeMeshoptBufferViews(normalized.doc, normalized.bufferData);
   return buildSceneDocument(
-    normalized.doc,
-    normalized.bufferData,
+    gltf.doc,
+    gltf.bufferData,
     compressTextures: compressTextures,
   );
 }
@@ -94,11 +123,15 @@ SceneDocument importGltfToSceneDocument(
     }
   }
 
+  // EXT_meshopt_compression placeholder buffers hold no data the decode path
+  // reads, so they contribute nothing to the blob and are never resolved.
+  final placeholders = meshoptPlaceholderBuffers(doc);
   final bufferBase = <int>[];
-  for (final buffer in doc.buffers) {
+  for (int i = 0; i < doc.buffers.length; i++) {
     padTo4();
     bufferBase.add(blob.length);
-    blob.add(_resolveResource(buffer.uri, resolveUri, what: 'buffer'));
+    if (placeholders.contains(i)) continue;
+    blob.add(_resolveResource(doc.buffers[i].uri, resolveUri, what: 'buffer'));
   }
 
   final bufferViews = [
@@ -108,6 +141,10 @@ SceneDocument importGltfToSceneDocument(
         byteLength: v.byteLength,
         byteOffset: v.byteOffset + bufferBase[v.buffer],
         byteStride: v.byteStride,
+        meshopt: v.meshopt?.rebased(
+          buffer: 0,
+          byteOffset: v.meshopt!.byteOffset + bufferBase[v.meshopt!.buffer],
+        ),
       ),
   ];
 
@@ -132,21 +169,7 @@ SceneDocument importGltfToSceneDocument(
     blob.add(bytes);
   }
 
-  final normalized = GltfDocument(
-    scene: doc.scene,
-    scenes: doc.scenes,
-    nodes: doc.nodes,
-    meshes: doc.meshes,
-    accessors: doc.accessors,
-    bufferViews: bufferViews,
-    buffers: doc.buffers,
-    materials: doc.materials,
-    textures: doc.textures,
-    images: images,
-    samplers: doc.samplers,
-    skins: doc.skins,
-    animations: doc.animations,
-  );
+  final normalized = doc.copyWith(bufferViews: bufferViews, images: images);
   return (doc: normalized, bufferData: blob.toBytes());
 }
 

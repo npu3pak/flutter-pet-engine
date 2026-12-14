@@ -13,15 +13,19 @@ List<double> _floats(Uint8List bytes) {
   ];
 }
 
+// The fork's interleaved unskinned layout is 18 floats (72 bytes) per vertex:
+// position (3), normal (3), uv0 (2), uv1 (2), color (4), tangent (4).
+const int _floatsPerVertex = 18;
+
 /// The (x, y, z) position of vertex [index] in a packed interleaved buffer.
 vm.Vector3 _position(List<double> floats, int index) {
-  final base = index * 12;
+  final base = index * _floatsPerVertex;
   return vm.Vector3(floats[base], floats[base + 1], floats[base + 2]);
 }
 
 /// The (u, v) texture coordinate of vertex [index].
 vm.Vector2 _uv(List<double> floats, int index) {
-  final base = index * 12 + 6;
+  final base = index * _floatsPerVertex + 6;
   return vm.Vector2(floats[base], floats[base + 1]);
 }
 

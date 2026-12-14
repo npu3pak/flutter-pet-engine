@@ -3,12 +3,13 @@ import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/material/engine_lighting.dart';
 import 'package:flutter_scene/src/material/material.dart';
-import 'package:flutter_scene/src/texture/texture2d.dart';
 import 'package:flutter_scene/src/material/physically_based_material.dart'
-    show AlphaMode;
-
-import 'package:vector_math/vector_math.dart';
+    show AlphaMode, TextureTransform;
+import 'package:flutter_scene/src/material/texture_transform_cache.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
+import 'package:flutter_scene/src/texture/texture2d.dart';
+import 'package:vector_math/vector_math.dart';
 
 /// A material that draws geometry with a flat color or texture, ignoring
 /// scene lighting.
@@ -20,6 +21,9 @@ import 'package:flutter_scene/src/render/frame_transients.dart';
 /// Wraps the `UnlitFragment` shader from the base shader library.
 /// {@category Materials}
 class UnlitMaterial extends Material {
+  @override
+  bool get participatesInDebugViews => true;
+
   /// Creates an [UnlitMaterial], optionally textured.
   ///
   /// When [colorTexture] is null a 1×1 white placeholder is used so the
@@ -40,6 +44,25 @@ class UnlitMaterial extends Material {
   /// placeholder so the final color reduces to [baseColorFactor].
   TextureSource? baseColorTexture;
 
+  /// UV transform applied to [baseColorTexture].
+  TextureTransform baseColorTextureTransform = TextureTransform();
+
+  /// Texture-coordinate channel used by [baseColorTexture].
+  int baseColorTextureTexCoord = 0;
+
+  // FragInfo (std140): vec4 color + 5 floats (vertex_color_weight, fade,
+  // display_referred, alpha_mode, alpha_cutoff), padded to 48 bytes.
+  static final Float32List _fragInfoScratch = Float32List(12);
+  static final ByteData _fragInfoBytes = ByteData.sublistView(_fragInfoScratch);
+
+  static final gpu.SamplerOptions _repeatSampler = gpu.SamplerOptions(
+    widthAddressMode: gpu.SamplerAddressMode.repeat,
+    heightAddressMode: gpu.SamplerAddressMode.repeat,
+  );
+
+  final TextureTransformCache _textureTransform =
+      TextureTransformCache.single();
+
   /// How the material's alpha is interpreted. [AlphaMode.opaque] ignores
   /// alpha; [AlphaMode.mask] discards fragments below [alphaCutoff] and
   /// draws the rest in the opaque pass (cutout walls, fences, foliage);
@@ -55,12 +78,68 @@ class UnlitMaterial extends Material {
   @override
   bool isOpaque() {
     // BLEND always goes through the translucent pass. OPAQUE and MASK are
-    // drawn in the opaque pass (MASK relies on the shader's alpha-test
-    // discard); a sub-1 baseColorFactor alpha still forces the translucent
-    // pass so directly-constructed translucent materials keep working.
+    // drawn in the opaque pass (MASK relies on the coverage pre-draw); a
+    // sub-1 baseColorFactor alpha still forces the translucent pass so
+    // directly-constructed translucent materials keep working.
     if (alphaMode == AlphaMode.blend) return false;
     return baseColorFactor.a >= 1.0;
   }
+
+  @override
+  bool get depthAlphaMasked => alphaMode == AlphaMode.mask;
+
+  static final Float32List _maskInfoScratch = Float32List(12);
+  static final ByteData _maskInfoBytes = ByteData.sublistView(_maskInfoScratch);
+
+  @override
+  void bindDepthAlphaMask(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer,
+  ) {
+    final params = _maskInfoScratch
+      ..[0] = alphaCutoff
+      ..[1] = baseColorFactor.a
+      ..[2] = vertexColorWeight
+      ..[3] = 0.0;
+    packTextureTransformRecord(
+      params,
+      4,
+      baseColorTextureTransform,
+      baseColorTextureTexCoord,
+    );
+    pass.bindUniform(
+      shader.cachedUniformSlot('MaskInfo'),
+      transientsBuffer.emplace(_maskInfoBytes),
+    );
+    final resolved = resolveTextureSource(baseColorTexture);
+    pass.bindTexture(
+      shader.cachedUniformSlot('mask_texture'),
+      Material.whitePlaceholder(resolved),
+      sampler: samplerOrPlaceholder(
+        resolved,
+        textureSourceSampler(baseColorTexture) ?? _repeatSampler,
+      ),
+    );
+  }
+
+  @override
+  bool get lodCrossFades => true;
+
+  /// Treats [baseColorTexture] and [baseColorFactor] as display-referred
+  /// (final screen values) instead of scene-referred radiance.
+  ///
+  /// The surface is drawn past the tone curve and composited onto the
+  /// resolved image, so an authored color arrives on screen unchanged. Use it
+  /// for captured widgets and other UI textured into the scene;
+  /// `WidgetComponent` sets it on the material it owns. The surface keeps its
+  /// depth test against the scene but takes no exposure, grading, tone
+  /// mapping, fog or bloom, and does not order against translucent geometry.
+  ///
+  /// With this set, [baseColorFactor] multiplies in display space rather than
+  /// linear space.
+  @override
+  bool displayReferred = false;
 
   /// Linear RGBA tint multiplied with [baseColorTexture].
   Vector4 baseColorFactor = Colors.white;
@@ -78,27 +157,38 @@ class UnlitMaterial extends Material {
   ) {
     super.bind(pass, transientsBuffer, lighting);
 
-    var fragInfo = Float32List.fromList([
-      baseColorFactor.r, baseColorFactor.g,
-      baseColorFactor.b, baseColorFactor.a, // color
-      vertexColorWeight, // vertex_color_weight
-      lodFade, // fade
-      alphaMode.index.toDouble(), // alpha_mode
-      alphaCutoff, // alpha_cutoff
-    ]);
+    _fragInfoScratch
+      ..fillRange(0, _fragInfoScratch.length, 0.0)
+      ..[0] = baseColorFactor.r
+      ..[1] = baseColorFactor.g
+      ..[2] = baseColorFactor.b
+      ..[3] = baseColorFactor.a
+      ..[4] = vertexColorWeight
+      ..[5] = lodFade
+      ..[6] = displayReferred ? 1.0 : 0.0
+      ..[7] = alphaMode.index.toDouble()
+      ..[8] = alphaCutoff;
     pass.bindUniform(
-      fragmentShader.getUniformSlot("FragInfo"),
-      transientsBuffer.emplace(ByteData.sublistView(fragInfo)),
+      fragmentShader.cachedUniformSlot("FragInfo"),
+      transientsBuffer.emplace(_fragInfoBytes),
     );
+    pass.bindUniform(
+      fragmentShader.cachedUniformSlot('TextureTransform'),
+      transientsBuffer.emplace(
+        _textureTransform.packSingle(
+          baseColorTextureTransform,
+          baseColorTextureTexCoord,
+        ),
+      ),
+    );
+    final resolved = resolveTextureSource(baseColorTexture);
     pass.bindTexture(
-      fragmentShader.getUniformSlot('base_color_texture'),
-      Material.whitePlaceholder(resolveTextureSource(baseColorTexture)),
-      sampler:
-          textureSourceSampler(baseColorTexture) ??
-          gpu.SamplerOptions(
-            widthAddressMode: gpu.SamplerAddressMode.repeat,
-            heightAddressMode: gpu.SamplerAddressMode.repeat,
-          ),
+      fragmentShader.cachedUniformSlot('base_color_texture'),
+      Material.whitePlaceholder(resolved),
+      sampler: samplerOrPlaceholder(
+        resolved,
+        textureSourceSampler(baseColorTexture) ?? _repeatSampler,
+      ),
     );
     // The unlit shader carries the FogInfo block (fog.glsl) too.
     EngineLightingUniforms.bindFog(
@@ -107,36 +197,11 @@ class UnlitMaterial extends Material {
       transientsBuffer,
       lighting,
     );
-  }
-
-  @override
-  bool get depthAlphaMasked => alphaMode == AlphaMode.mask;
-
-  @override
-  void bindDepthAlphaMask(
-    gpu.RenderPass pass,
-    gpu.Shader shader,
-    TransientWriter transientsBuffer,
-  ) {
-    // Mirrors the coverage the color pass discards:
-    // texture.a * weighted vertex-color alpha * baseColorFactor alpha.
-    final params = Float32List(4)
-      ..[0] = alphaCutoff
-      ..[1] = baseColorFactor.a
-      ..[2] = vertexColorWeight;
-    pass.bindUniform(
-      shader.getUniformSlot('MaskInfo'),
-      transientsBuffer.emplace(ByteData.sublistView(params)),
-    );
-    pass.bindTexture(
-      shader.getUniformSlot('mask_texture'),
-      Material.whitePlaceholder(resolveTextureSource(baseColorTexture)),
-      sampler:
-          textureSourceSampler(baseColorTexture) ??
-          gpu.SamplerOptions(
-            widthAddressMode: gpu.SamplerAddressMode.repeat,
-            heightAddressMode: gpu.SamplerAddressMode.repeat,
-          ),
+    EngineLightingUniforms.bindViewInfo(
+      pass,
+      fragmentShader,
+      transientsBuffer,
+      lighting,
     );
   }
 }

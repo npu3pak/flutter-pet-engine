@@ -1,6 +1,8 @@
 // Covers the .fscene JSON encoding: canonical write, tolerant (JSONC) read,
 // round-trip fidelity, the version/migration framework, and feature gating.
 
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:scene/scene.dart';
@@ -14,6 +16,7 @@ SceneDocument _sampleDocument() {
     allocator: IdAllocator(session: 7),
   );
   doc.generator = 'test';
+  doc.payloadSource = 'payloads/sample.fsceneb';
   doc.featuresRequired.add('skinning');
   final stageEnv = doc.addResource(
     EnvironmentResource(
@@ -98,6 +101,7 @@ void _expectSameStructure(SceneDocument a, SceneDocument b) {
   expect(b.documentId, a.documentId);
   expect(b.formatVersion, a.formatVersion);
   expect(b.generator, a.generator);
+  expect(b.payloadSource, a.payloadSource);
   expect(b.featuresRequired, a.featuresRequired);
   expect(b.stage.environmentRef, a.stage.environmentRef);
   final envA = a.resources[a.stage.environmentRef!]! as EnvironmentResource;
@@ -120,7 +124,155 @@ void _expectSameStructure(SceneDocument a, SceneDocument b) {
   }
 }
 
+const String _webNumbers =
+    'The web has one number type, so 1.0 and -0.0 encode as the ints 1 and 0.';
+
 void main() {
+  test('prefab member components round-trip', () {
+    final doc = SceneDocument();
+    doc.createNode(root: true).instance = PrefabInstanceSpec(
+      source: const AssetRef('p.fscene'),
+      memberComponents: [
+        MemberComponent(
+          member: const LocalId(7, 2),
+          component: ComponentSpec(
+            'turntable',
+            properties: {'speed': const DoubleValue(0.8)},
+          ),
+        ),
+      ],
+    );
+
+    final back = readFscene(writeFscene(doc));
+    final instance = back.rootNodes.single.instance!;
+    final mc = instance.memberComponents.single;
+    expect(mc.member, const LocalId(7, 2));
+    expect(mc.component.type, 'turntable');
+    expect((mc.component.properties['speed'] as DoubleValue).value, 0.8);
+  });
+
+  test('environment rendering effects round-trip', () {
+    final document = SceneDocument();
+    final environment = document.addResource(
+      EnvironmentResource(
+        document.newId(),
+        environmentRotationY: 1.25,
+        effects: EnvironmentEffectsSpec(
+          colorGradingEnabled: true,
+          saturation: 1.4,
+          lift: Vector3(0.1, 0.2, 0.3),
+          colorGradingLut: const AssetRef('looks/teal.cube'),
+          colorGradingLutBlend: 0.6,
+          bloomEnabled: true,
+          bloomIntensity: 1.7,
+          vignetteEnabled: true,
+          chromaticAberrationEnabled: true,
+          filmGrainEnabled: true,
+          ambientOcclusionEnabled: true,
+          ambientOcclusionSampleCount: 32,
+          ambientOcclusionSpecularMode: 'simple',
+          screenSpaceReflectionsEnabled: true,
+          screenSpaceReflectionsResolutionScale: 0.5,
+          fogEnabled: true,
+          fogMode: 'linear',
+          fogColor: Vector3(0.2, 0.3, 0.4),
+          godRaysEnabled: true,
+          godRaysStepCount: 48,
+          depthOfFieldEnabled: true,
+          depthOfFieldQuality: 'high',
+          autoExposureEnabled: true,
+          autoExposureCompensation: 1.5,
+          temporalAntiAliasingSharpness: 0.4,
+          temporalAntiAliasingJitterSequenceLength: 8,
+          smaaThreshold: 0.05,
+          smaaMaxSearchSteps: 32,
+          smaaCornerRounding: 60.0,
+        ),
+      ),
+    );
+    document.stage.environmentRef = environment.id;
+
+    final decoded = readFscene(writeFscene(document));
+    final result = decoded.resource(environment.id)! as EnvironmentResource;
+    final effects = result.effects;
+    expect(result.environmentRotationY, 1.25);
+    expect(effects.colorGradingEnabled, isTrue);
+    expect(effects.saturation, 1.4);
+    expect(effects.lift, Vector3(0.1, 0.2, 0.3));
+    expect(effects.colorGradingLut, const AssetRef('looks/teal.cube'));
+    expect(effects.colorGradingLutBlend, 0.6);
+    expect(effects.bloomEnabled, isTrue);
+    expect(effects.bloomIntensity, 1.7);
+    expect(effects.vignetteEnabled, isTrue);
+    expect(effects.chromaticAberrationEnabled, isTrue);
+    expect(effects.filmGrainEnabled, isTrue);
+    expect(effects.ambientOcclusionEnabled, isTrue);
+    expect(effects.ambientOcclusionSampleCount, 32);
+    expect(effects.ambientOcclusionSpecularMode, 'simple');
+    expect(effects.screenSpaceReflectionsEnabled, isTrue);
+    expect(effects.screenSpaceReflectionsResolutionScale, 0.5);
+    expect(effects.fogEnabled, isTrue);
+    expect(effects.fogMode, 'linear');
+    expect(effects.fogColor, Vector3(0.2, 0.3, 0.4));
+    expect(effects.godRaysEnabled, isTrue);
+    expect(effects.godRaysStepCount, 48);
+    expect(effects.depthOfFieldEnabled, isTrue);
+    expect(effects.depthOfFieldQuality, 'high');
+    expect(effects.autoExposureEnabled, isTrue);
+    expect(effects.autoExposureCompensation, 1.5);
+    expect(effects.temporalAntiAliasingSharpness, 0.4);
+    expect(effects.temporalAntiAliasingJitterSequenceLength, 8);
+    expect(effects.smaaThreshold, 0.05);
+    expect(effects.smaaMaxSearchSteps, 32);
+    expect(effects.smaaCornerRounding, 60.0);
+  });
+
+  test('environment effect override presence round-trips', () {
+    final inherited = SceneDocument();
+    final inheritedEnvironment = inherited.addResource(
+      EnvironmentResource(inherited.newId(), overridesEffects: false),
+    );
+    final inheritedText = writeFscene(inherited);
+    expect(inheritedText, isNot(contains('"effects"')));
+    expect(
+      (readFscene(inheritedText).resource(inheritedEnvironment.id)
+              as EnvironmentResource)
+          .overridesEffects,
+      isFalse,
+    );
+
+    final authored = SceneDocument();
+    final authoredEnvironment = authored.addResource(
+      EnvironmentResource(authored.newId()),
+    );
+    final authoredText = writeFscene(authored);
+    expect(authoredText, contains('"effects": {}'));
+    expect(
+      (readFscene(authoredText).resource(authoredEnvironment.id)
+              as EnvironmentResource)
+          .overridesEffects,
+      isTrue,
+    );
+  });
+
+  test('constant diffuse environment round-trips', () {
+    final document = SceneDocument();
+    final environment = document.addResource(
+      EnvironmentResource(
+        document.newId(),
+        environment: ConstantEnvironment(Vector3(0.2, 0.3, 0.4)),
+      ),
+    );
+    document.stage.environmentRef = environment.id;
+
+    final decoded = readFscene(writeFscene(document));
+    final decodedResource =
+        decoded.resource(decoded.stage.environmentRef!)! as EnvironmentResource;
+    final constant = decodedResource.environment as ConstantEnvironment;
+
+    expect(constant.color, Vector3(0.2, 0.3, 0.4));
+  });
+
   group('canonicalJson', () {
     test('inlines number arrays and rejects non-finite numbers', () {
       final out = canonicalJson({
@@ -137,11 +289,11 @@ void main() {
         () => canonicalJson(double.infinity),
         throwsA(isA<FsceneEncodeException>()),
       );
-    });
+    }, skip: kIsWeb ? _webNumbers : null);
 
     test('normalizes negative zero', () {
       expect(canonicalJson(-0.0).trim(), '0.0');
-    });
+    }, skip: kIsWeb ? _webNumbers : null);
   });
 
   group('stripJsonc', () {
@@ -214,10 +366,14 @@ void main() {
       expect(() => readFscene(loose), returnsNormally);
     });
 
-    test('ignores unknown fields', () {
+    test('keeps unknown fields through a load and save', () {
       final text = writeFscene(_sampleDocument());
       final withExtra = text.replaceFirst('{', '{\n  "futureField": 123,');
-      expect(() => readFscene(withExtra), returnsNormally);
+      final doc = readFscene(withExtra);
+      expect(doc.unknown['futureField'], 123);
+      final written = writeFscene(doc);
+      expect(written, contains('"futureField": 123'));
+      expect(writeFscene(readFscene(written)), written);
     });
   });
 
@@ -225,19 +381,105 @@ void main() {
     test('refuses a newer-than-supported version', () {
       final text = writeFscene(
         _sampleDocument(),
-      ).replaceFirst('"fscene": 1', '"fscene": 999');
+      ).replaceFirst('"fscene": $currentFsceneVersion', '"fscene": 999');
       expect(() => readFscene(text), throwsA(isA<FsceneVersionException>()));
     });
 
     test('runs the migration chain to the current version', () {
-      // A version-0 document plus a single v0 -> v1 migration step.
-      final v1Text = writeFscene(_sampleDocument());
-      final v0Text = v1Text.replaceFirst('"fscene": 1', '"fscene": 0');
-      // Without a migration, version 0 cannot load.
+      final currentText = writeFscene(_sampleDocument());
+      final v0Text = currentText.replaceFirst(
+        '"fscene": $currentFsceneVersion',
+        '"fscene": 0',
+      );
       expect(() => readFscene(v0Text), throwsA(isA<FsceneVersionException>()));
-      // With one, it migrates and loads.
-      final migrated = readFscene(v0Text, migrations: [(json) => json]);
+      final migrated = readFscene(
+        v0Text,
+        // One identity step per version hop, derived so the chain tracks
+        // currentFsceneVersion instead of hardcoding its length.
+        migrations: [
+          for (var i = 0; i < currentFsceneVersion; i++) (json) => json,
+        ],
+      );
       expect(migrated.formatVersion, currentFsceneVersion);
+    });
+
+    test('migrates a left-handed version 1 document', () {
+      final text = writeFscene(_sampleDocument())
+          .replaceFirst('"fscene": $currentFsceneVersion', '"fscene": 1')
+          .replaceFirst(
+            '"stage": {',
+            '"stage": {"handedness": "left", "unitsPerMeter": 1.0, '
+                '"upAxis": "y",',
+          );
+      final document = readFscene(text);
+      expect(document.formatVersion, currentFsceneVersion);
+    });
+
+    test('refuses a right-handed version 1 document with guidance', () {
+      final text = writeFscene(_sampleDocument())
+          .replaceFirst('"fscene": $currentFsceneVersion', '"fscene": 1')
+          .replaceFirst(
+            '"stage": {',
+            '"stage": {"handedness": "right", "unitsPerMeter": 1.0, '
+                '"upAxis": "y",',
+          );
+      expect(
+        () => readFscene(text),
+        throwsA(
+          isA<FsceneVersionException>().having(
+            (error) => error.message,
+            'message',
+            contains('Re-import the source glTF'),
+          ),
+        ),
+      );
+    });
+
+    test('refuses a version 1 winding-parity exclusion with guidance', () {
+      final json = jsonDecode(writeFscene(_sampleDocument())) as Map;
+      json['fscene'] = 1;
+      final stage = json['stage'] as Map;
+      stage
+        ..['handedness'] = 'left'
+        ..['unitsPerMeter'] = 1.0
+        ..['upAxis'] = 'y';
+      final nodes = json['nodes'] as Map;
+      final node = nodes.values.first as Map;
+      node['excludeWindingParity'] = true;
+
+      expect(
+        () => readFscene(jsonEncode(json)),
+        throwsA(
+          isA<FsceneVersionException>().having(
+            (error) => error.message,
+            'message',
+            contains('Re-import the source glTF'),
+          ),
+        ),
+      );
+    });
+
+    test('migrates an explicit false winding-parity exclusion', () {
+      final json = jsonDecode(writeFscene(_sampleDocument())) as Map;
+      json['fscene'] = 1;
+      final stage = json['stage'] as Map;
+      stage
+        ..['handedness'] = 'left'
+        ..['unitsPerMeter'] = 1.0
+        ..['upAxis'] = 'y';
+      final nodes = json['nodes'] as Map;
+      final node = nodes.values.first as Map;
+      node['excludeWindingParity'] = false;
+
+      final document = readFscene(jsonEncode(json));
+      expect(document.formatVersion, currentFsceneVersion);
+    });
+
+    test('refuses a document without a format version', () {
+      final text = writeFscene(
+        _sampleDocument(),
+      ).replaceFirst('"fscene": $currentFsceneVersion,', '');
+      expect(() => readFscene(text), throwsA(isA<FsceneVersionException>()));
     });
 
     test('refuses an unsupported required feature', () {
@@ -249,10 +491,42 @@ void main() {
         throwsA(isA<FsceneUnsupportedFeatureException>()),
       );
     });
+
+    test('migrates a version 4 document and marks legacy index winding', () {
+      final doc = SceneDocument();
+      final vId = doc.newId();
+      final iId = doc.newId();
+      doc.addPayload(
+        PayloadSpec(
+          vId,
+          encoding: PayloadEncoding.vertexBuffer,
+          layout: 'unskinned',
+        ),
+      );
+      doc.addPayload(
+        PayloadSpec(
+          iId,
+          encoding: PayloadEncoding.indexBuffer,
+          format: 'uint16',
+        ),
+      );
+      final geo = doc.addResource(
+        GeometryResource(doc.newId(), vertices: vId, indices: iId),
+      );
+
+      final json = jsonDecode(writeFscene(doc)) as Map<String, dynamic>;
+      json['fscene'] = 4;
+      final text = jsonEncode(json);
+
+      final read = readFscene(text);
+      expect(read.formatVersion, currentFsceneVersion);
+      final readGeo = read.resource(geo.id) as GeometryResource;
+      expect(readGeo.legacyWinding, isTrue);
+    });
   });
 
   group('procedural geometry', () {
-    test('cuboid/plane/sphere resources round-trip through JSON', () {
+    test('procedural geometry resources round-trip through JSON', () {
       final doc = SceneDocument(
         documentId: DocumentId.generate(Random(1)),
         allocator: IdAllocator(session: 2),
@@ -279,14 +553,47 @@ void main() {
           procedural: SphereGeometrySpec(radius: 0.7, segments: 12, rings: 6),
         ),
       );
+      doc.addResource(
+        GeometryResource(
+          doc.newId(),
+          procedural: TorusGeometrySpec(
+            radius: 2.5,
+            tubeRadius: 0.08,
+            radialSegments: 48,
+            tubularSegments: 10,
+          ),
+        ),
+      );
+      doc.addResource(
+        GeometryResource(
+          doc.newId(),
+          procedural: IcosphereGeometrySpec(radius: 1.75, subdivisions: 3),
+        ),
+      );
 
       final back = readFscene(writeFscene(doc));
-      expect(back.resources, hasLength(3));
+      expect(back.resources, hasLength(5));
       final shape =
           (back.resource(cuboid.id) as GeometryResource).procedural
               as CuboidGeometrySpec;
       expect(shape.extents, Vector3(2, 1, 0.5));
       expect(shape.debugColors, isTrue);
+      final torus = back.resources.values
+          .whereType<GeometryResource>()
+          .map((resource) => resource.procedural)
+          .whereType<TorusGeometrySpec>()
+          .single;
+      expect(torus.radius, 2.5);
+      expect(torus.tubeRadius, 0.08);
+      expect(torus.radialSegments, 48);
+      expect(torus.tubularSegments, 10);
+      final icosphere = back.resources.values
+          .whereType<GeometryResource>()
+          .map((resource) => resource.procedural)
+          .whereType<IcosphereGeometrySpec>()
+          .single;
+      expect(icosphere.radius, 1.75);
+      expect(icosphere.subdivisions, 3);
     });
 
     test('fmat materials and external/encoded textures round-trip', () {
@@ -327,6 +634,27 @@ void main() {
       final material = back.resource(fmat.id) as MaterialResource;
       expect(material.type, 'fmat');
       expect(material.asset?.key, 'materials/toon.fmat');
+    });
+
+    test('texture content roles round-trip, with color left implicit', () {
+      final doc = SceneDocument();
+      final color = doc.addResource(
+        TextureResource(doc.newId(), asset: const AssetRef('albedo.png')),
+      );
+      final normal = doc.addResource(
+        TextureResource(
+          doc.newId(),
+          asset: const AssetRef('normal.png'),
+          content: 'normal',
+        ),
+      );
+
+      final json = writeFscene(doc);
+      expect(json, isNot(contains('"content": "color"')));
+
+      final back = readFscene(json);
+      expect((back.resource(color.id) as TextureResource).content, 'color');
+      expect((back.resource(normal.id) as TextureResource).content, 'normal');
     });
   });
 }

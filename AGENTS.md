@@ -31,7 +31,7 @@ written in Russian; code identifiers are English.
 
 ## Commands
 
-Flutter **master** via FVM (`.fvmrc`); the stable SDK will not resolve.
+Flutter **3.50.3 stable** via FVM (`.fvmrc` pins the exact version).
 Always use `fvm`, run package commands from the package directory.
 
 ```bash
@@ -42,6 +42,8 @@ fvm flutter test            # single file: fvm flutter test test/<name>_test.dar
 
 # example: project sources live in example/assets and are bundled via pubspec
 cd example && fvm flutter run -d macos --enable-flutter-gpu --enable-impeller
+# Windows (runner enables Flutter GPU programmatically; profile for perf)
+cd example && fvm flutter run -d windows --enable-flutter-gpu
 
 # fork — the shared path dependency; helpers and bug fixes are allowed
 cd third_party/flutter_scene/packages/flutter_scene
@@ -90,8 +92,9 @@ The v2 engine is feature-complete (the contract is `docs/api.md`):
 `SceneViewport`/`SceneController`/`SceneNode`, materials, textures and
 shaders, geometry, cameras, input, picking, dynamics and mechanism nodes,
 document `ModelNode`, `QualityController`, the level layer and navigation,
-particles, skybox, and polyhedron geometry (`0.1.0-dev.3`). Analyze is
-clean, 585 engine tests and 182 example tests are green; the example defect
+particles, skybox, and polyhedron geometry (`0.1.0-dev.4`, Flutter 3.50.3,
+flutter_scene 0.24.6). Analyze is clean, 585 engine tests and 182 example tests
+are green; the example defect
 log is `example/visual_tests.json`. The public export is exactly the API of
 `docs/api.md`: the v1 facades are removed (phase 5), internal plumbing stays
 unexported and is tested via `src/` imports.

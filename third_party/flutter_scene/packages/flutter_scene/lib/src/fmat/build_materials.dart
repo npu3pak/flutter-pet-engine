@@ -1,39 +1,68 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
 import 'package:data_assets/data_assets.dart';
-import 'package:flutter_gpu_shaders/build.dart';
 import 'package:hooks/hooks.dart';
 
 import 'package:flutter_scene/src/importer/build_cache.dart';
+import 'package:flutter_scene/src/importer/build_hooks.dart'
+    show discoveryDependencyDirectories;
 
+import '../generated_assets/engine_identity.dart'
+    show debugViewsVariantSuffix, engineIdentity;
+import '../generated_assets/generated_assets.dart';
+import '../generated_assets/generated_tree.dart';
+import '../generated_assets/lighting_features.dart';
+import '../generated_assets/wgsl_sidecar.dart' show wgslSidecarPathFor;
 import 'fmat.dart';
+import 'fmat_emitter.dart'
+    show
+        depthSurfaceEntryName,
+        kDebugViewsDefine,
+        kLightmapDefine,
+        kRadianceCubeDefine,
+        materialHasDepthSurface,
+        lightmapEntryName,
+        materialSamplesEnvironment,
+        radianceCubeEntryName;
+import '../gpu/web/shader_bundle_generated.dart' as fb;
+import 'depth_surface_fallback.dart';
+import 'framework_shaders.dart';
+import 'shader_bundle_lint.dart';
+import 'target_shader_bundle.dart';
 
-/// Controls how [buildMaterials] exposes generated `.fmat` shader assets.
+/// Controls where [buildMaterials] puts generated `.fmat` shader assets.
 enum MaterialAssetMode {
-  /// Preserve the historical behavior: write generated files under
-  /// `build/shaderbundles/` and let users list those files in `flutter.assets`.
+  /// Write the compiled bundle, its parameter sidecar, and its index into the
+  /// app's `flutter_scene_generated/` directory, which `loadFmatMaterial`
+  /// resolves by source path. The default, and identical on every Flutter
+  /// channel.
+  generatedTree,
+
+  /// Require Dart data assets and fail the build when the current toolchain did
+  /// not enable them for hooks.
+  dataAssetsRequired,
+
+  /// Removed. Kept so an upgraded hook fails with instructions instead
+  /// of an undefined name.
+  @Deprecated(
+    'Removed in 0.21.0. Generated assets go into flutter_scene_generated/ and load by source path on every channel. Use generatedTree, then run `dart run flutter_scene:init`.',
+  )
   legacyOnly,
 
-  /// Register generated files as DataAssets when the current toolchain supports
-  /// them, and otherwise fall back to [legacyOnly].
+  /// Removed. Kept so an upgraded hook fails with instructions instead
+  /// of an undefined name.
+  @Deprecated(
+    'Removed in 0.21.0. Generated assets go into flutter_scene_generated/ and load by source path on every channel. Use generatedTree, then run `dart run flutter_scene:init`.',
+  )
   dataAssetsIfAvailable,
-
-  /// Require DataAssets support and fail the build with a targeted migration
-  /// message when the current toolchain did not enable data assets for hooks.
-  dataAssetsRequired,
 }
 
 const String _dataAssetsUnavailableMessage =
-    'flutter_scene DataAssets mode requires Flutter support for Dart data '
-    'assets. This feature is currently experimental and available on supported '
-    'Flutter master builds. Run `flutter config --enable-dart-data-assets` or '
-    'set `FLUTTER_DART_DATA_ASSETS=true`, then rebuild. If your Flutter '
-    'toolchain does not recognize that setting, switch to a Flutter master '
-    'channel build or use MaterialAssetMode.legacyOnly and list the generated '
-    '`build/shaderbundles/*.shaderbundle` and `.fmat.json` files in '
-    '`flutter.assets`.';
+    'flutter_scene: MaterialAssetMode.dataAssetsRequired needs Flutter support '
+    'for Dart data assets, which this toolchain does not have enabled. Use '
+    'MaterialAssetMode.generatedTree (the default), which compiles the same '
+    'materials into $generatedAssetsEntry on every channel.';
 
 /// Returns the DataAsset name for a generated `.fmat` output.
 String fmatDataAssetName(String bundleName, String fileName) =>
@@ -86,20 +115,39 @@ List<String> discoverFmatMaterials(
 /// inside these are not tracked until `impellerc --depfile` is consumed in
 /// `--shader-bundle` mode (bdero/flutter_gpu_shaders#15).
 const _frameworkShaderFiles = <String>[
-  'material_varyings.glsl',
-  'pbr.glsl',
-  'texture.glsl',
-  'normals.glsl',
-  // Opt-in include for material authors (`#include <noise.glsl>`).
-  'noise.glsl',
-  'material_inputs.glsl',
-  'material_engine_lighting.glsl',
-  'material_lighting.glsl',
-  // The vertex-stage includes a material's generated vertex variants pull in.
-  'material_vertex.glsl',
-  'flutter_scene_unskinned_body.glsl',
+  'contact_shadow.glsl',
+  'depth_bias.glsl',
+  'depth_mask.glsl',
+  'diffuse_sh.glsl',
+  'filtered_scene_color.glsl',
+  'flutter_scene_morph.glsl',
   'flutter_scene_skinned_body.glsl',
+  'flutter_scene_unskinned_body.glsl',
   'flutter_scene_unskinned_depth_body.glsl',
+  'fog.glsl',
+  'interleaved_gradient_noise.glsl',
+  'irradiance_field.glsl',
+  'irradiance_receiver.glsl',
+  'lightmap.glsl',
+  'lod_fade.glsl',
+  'material_coverage.glsl',
+  'material_engine_lighting.glsl',
+  'material_inputs.glsl',
+  'material_lighting.glsl',
+  'material_scene_inputs.glsl',
+  'material_shadow_sampling.glsl',
+  'material_varyings.glsl',
+  'material_vertex.glsl',
+  'noise.glsl',
+  'normals.glsl',
+  'octahedral.glsl',
+  'pbr.glsl',
+  'scene_inputs.glsl',
+  'smaa.glsl',
+  'ssao_geometry.glsl',
+  'texture.glsl',
+  'tone_mapping.glsl',
+  'wireframe.glsl',
 ];
 
 /// Compiles `.fmat` custom-material files into a Flutter GPU shader bundle plus
@@ -129,75 +177,216 @@ const _frameworkShaderFiles = <String>[
 /// `assets/`, the same root `buildScenes` discovers `.glb` sources under) are
 /// discovered automatically; set [discoveryRoot] to search a different
 /// directory.
-/// The produced bundle is written to
-/// `build/shaderbundles/[bundleName].shaderbundle` (one fragment entry per
-/// material, named by the material's `name`), and the combined parameter
-/// sidecar to `build/shaderbundles/[bundleName].fmat.json`. In
-/// [MaterialAssetMode.legacyOnly], list both as assets in the app's pubspec.
-/// In DataAssets modes, the generated files are registered as DataAssets when
-/// the toolchain supports them.
+/// The bundle carries one fragment entry per material, named by the material's
+/// `name`, alongside a combined parameter sidecar and an index. They are written
+/// into the app's `flutter_scene_generated/` directory, and `loadFmatMaterial`
+/// resolves them by source path.
 ///
 /// The generated shaders `#include` flutter_scene's framework GLSL; this hook
 /// puts flutter_scene's `shaders/` directory on `impellerc`'s include path (via
 /// `buildShaderBundleJson`'s `includeDirectories`), so no framework files are
 /// copied into the consumer's project.
+///
+/// [debugViews] compiles the surface debug views into the materials. It
+/// defaults to the app's `flutter_scene_debug_views` hook user-define (a hook
+/// cannot read flutter_scene's own `debug_views`), so set both. Without it the
+/// materials draw through the fallback debug shader while a view is active.
+///
+/// The app's `flutter_scene_lighting_features` hook user-define compiles lit
+/// features out of the materials, like flutter_scene's own
+/// `lighting_features` does for the engine's shaders, so set both.
 Future<void> buildMaterials({
   required BuildInput buildInput,
   required BuildOutputBuilder buildOutput,
   List<String>? materials,
   String bundleName = 'materials',
   String discoveryRoot = 'assets/',
-  MaterialAssetMode assetMode = MaterialAssetMode.legacyOnly,
+  MaterialAssetMode assetMode = MaterialAssetMode.generatedTree,
+  bool? debugViews,
+}) => _buildMaterials(
+  buildInput: buildInput,
+  buildOutput: buildOutput,
+  materials: materials,
+  bundleName: bundleName,
+  discoveryRoot: discoveryRoot,
+  assetMode: assetMode,
+  debugViews: debugViews ?? HookOptions.of(buildInput).debugViews,
+  compiledOutLightingFeatures: HookOptions.of(
+    buildInput,
+  ).compiledOutLightingFeatures,
+);
+
+/// Builds flutter_scene's bundled physical material shaders.
+///
+/// [sourceRoot] is flutter_scene's own package root, which the `.fmat` sources
+/// resolve against; it defaults to the building package's root (flutter_scene's
+/// own hook). The app's hook passes flutter_scene's root so the outputs land in
+/// the app's generated tree while the inputs come from the package.
+Future<void> buildBundledPhysicalMaterials({
+  required BuildInput buildInput,
+  required BuildOutputBuilder buildOutput,
+  Uri? sourceRoot,
+  String? owner,
+  MaterialAssetMode assetMode = MaterialAssetMode.generatedTree,
+  bool pruneGeneratedTree = true,
+  String? fileVariant,
+  bool debugViews = false,
+  Set<LightingFeature> compiledOutLightingFeatures = const {},
+}) => _buildMaterials(
+  buildInput: buildInput,
+  buildOutput: buildOutput,
+  materials: const [
+    'assets/materials/physical_opaque.fmat',
+    'assets/materials/physical_transmission.fmat',
+    'assets/materials/shadow_catcher.fmat',
+  ],
+  bundleName: 'physical',
+  discoveryRoot: 'assets/',
+  assetMode: assetMode,
+  generateShadowVariants: true,
+  // Baked lightmaps go on static opaque surfaces. Transmissive materials are
+  // refractive glass, which nothing bakes, and the axis doubles their entries.
+  // TODO(lightmap-transmission): generate the axis for PhysicalTransmission
+  // too if a transmissive lightmapped surface ever comes up.
+  lightmapVariantMaterials: const {'PhysicalOpaque'},
+  sourceRoot: sourceRoot,
+  owner: owner,
+  pruneGeneratedTree: pruneGeneratedTree,
+  fileVariant: fileVariant,
+  debugViews: debugViews,
+  compiledOutLightingFeatures: compiledOutLightingFeatures,
+);
+
+Future<void> _buildMaterials({
+  required BuildInput buildInput,
+  required BuildOutputBuilder buildOutput,
+  List<String>? materials,
+  required String bundleName,
+  required String discoveryRoot,
+  required MaterialAssetMode assetMode,
+  bool generateShadowVariants = false,
+  Set<String> lightmapVariantMaterials = const {},
+  Uri? sourceRoot,
+  String? owner,
+  bool pruneGeneratedTree = true,
+  String? fileVariant,
+  bool debugViews = false,
+  Set<LightingFeature> compiledOutLightingFeatures = const {},
 }) async {
-  final dataAssetsAvailable = buildInput.config.buildDataAssets;
-  if (assetMode == MaterialAssetMode.dataAssetsRequired &&
-      !dataAssetsAvailable) {
+  // ignore: deprecated_member_use_from_same_package
+  if (assetMode == MaterialAssetMode.legacyOnly) {
+    throwRemovedAssetMode(
+      'MaterialAssetMode.legacyOnly',
+      'MaterialAssetMode.generatedTree',
+    );
+  }
+  // ignore: deprecated_member_use_from_same_package
+  if (assetMode == MaterialAssetMode.dataAssetsIfAvailable) {
+    throwRemovedAssetMode(
+      'MaterialAssetMode.dataAssetsIfAvailable',
+      'MaterialAssetMode.generatedTree',
+    );
+  }
+  final emitDataAssets = assetMode == MaterialAssetMode.dataAssetsRequired;
+  if (emitDataAssets && !buildInput.config.buildDataAssets) {
     throw UnsupportedError(_dataAssetsUnavailableMessage);
   }
 
+  final options = HookOptions.of(buildInput);
   final packageRoot = buildInput.packageRoot;
+  // Sources come from the owning package, outputs go to the building package.
+  final materialRoot = sourceRoot ?? packageRoot;
+  final assetOwner = owner ?? buildInput.packageName;
   final materialPaths =
       materials ??
-      discoverFmatMaterials(packageRoot, discoveryRoot: discoveryRoot);
+      discoverFmatMaterials(materialRoot, discoveryRoot: discoveryRoot);
+  if (materials == null) {
+    // Each directory hashes the names of its direct children, so an added
+    // or removed material anywhere below the root reruns the hook.
+    buildOutput.dependencies.addAll(
+      discoveryDependencyDirectories(materialRoot, discoveryRoot),
+    );
+  }
   if (materialPaths.isEmpty) {
     return;
   }
-
-  // Locate flutter_scene's framework shader directory. flutter_scene has no
-  // top-level `flutter_scene.dart` library, so resolve through this package's
-  // `build_hooks.dart` (which always exists) and hop to the sibling `shaders/`.
-  final frameworkLib = await Isolate.resolvePackageUri(
-    Uri.parse('package:flutter_scene/build_hooks.dart'),
-  );
-  if (frameworkLib == null) {
-    throw Exception(
-      'buildMaterials could not resolve the flutter_scene package location.',
-    );
+  if (emitDataAssets && pruneGeneratedTree) {
+    // A tree left by an earlier build would ship the same bundle twice.
+    GeneratedAssetTree.openExisting(packageRoot, buildInput.packageName)
+      ?..dropOwned(GeneratedAssetFamily.material, owner: assetOwner)
+      ..save();
   }
-  final frameworkShaders = frameworkLib.resolve('../shaders/');
+  // The outputs go into the app's persistent flutter_scene_generated/ tree,
+  // whose manifest records them for the runtime registry (and stores the build
+  // stamp).
+  final tree = emitDataAssets
+      ? null
+      : (GeneratedAssetTree.open(
+          packageRoot,
+          buildInput.packageName,
+          options: options,
+        )..requireAssetEntry());
+  // The compiled bundle only runs on the backends it was trimmed to, so every
+  // output keyed to it is separated by target. Several builds share one tree.
+  final target = shaderBundleTargetKey(buildInput);
 
-  // Generated GLSL and the synthesized manifest live under the package's build
-  // directory; they are regenerated each run.
+  final frameworkShaders = await engineShaderIncludeDirectory(buildInput);
+
+  // The generated GLSL is an intermediate, regenerated each run.
   final generatedDir = Directory.fromUri(
-    packageRoot.resolve('build/fmat/$bundleName/'),
+    hookIntermediateDirectory(buildInput, 'fmat/$bundleName'),
   );
-  generatedDir.createSync(recursive: true);
+  final intermediates = hookIntermediateDirectory(buildInput, 'shaderbundles');
 
-  final bundleFile = File(
-    packageRoot
-        .resolve('build/shaderbundles/$bundleName.shaderbundle')
-        .toFilePath(),
+  // The compiled bundle is an intermediate too. The generated tree gets a copy
+  // of it, and the sidecar and index are written straight into whichever tree
+  // ships them.
+  final bundleFile = File.fromUri(
+    shaderBundleIntermediate(buildInput, bundleName),
   );
-  final sidecarFile = File(
-    packageRoot
-        .resolve('build/shaderbundles/$bundleName.fmat.json')
-        .toFilePath(),
+  // Builds with and without the debug views sharing one tree write different
+  // files instead of racing on one.
+  final variant =
+      '${fileVariant ?? await engineIdentity()}'
+      '${debugViews ? debugViewsVariantSuffix : ''}'
+      '${lightingFeaturesVariantSuffix(compiledOutLightingFeatures)}';
+  final shippedBundleFile = tree == null
+      ? bundleFile
+      : File.fromUri(
+          tree.fileUri(
+            GeneratedAssetFamily.material,
+            nameId: bundleName,
+            extension: '.shaderbundle',
+            variant: variant,
+            target: target,
+          ),
+        );
+  final sidecarFile = File.fromUri(
+    tree?.fileUri(
+          GeneratedAssetFamily.material,
+          nameId: bundleName,
+          extension: '.fmat.json',
+          variant: variant,
+          target: target,
+        ) ??
+        intermediates.resolve('$bundleName.fmat.json'),
   );
-  final indexFile = File(
-    packageRoot
-        .resolve('build/shaderbundles/$bundleName.index.json')
-        .toFilePath(),
+  final indexFile = File.fromUri(
+    tree?.fileUri(
+          GeneratedAssetFamily.material,
+          nameId: bundleName,
+          extension: '.index.json',
+          variant: variant,
+          target: target,
+        ) ??
+        intermediates.resolve('$bundleName.index.json'),
   );
+  // The WebGPU backend's WGSL, only under flutter_scene_webgpu. Data-asset
+  // builds do not carry it yet.
+  // TODO(webgpu-data-assets): register the WGSL as a data asset too.
+  final wgslFile = wgslSidecarsForBuild(buildInput) && tree != null
+      ? File(wgslSidecarPathFor(shippedBundleFile.path))
+      : null;
 
   final sidecars = <String, Object?>{};
   final materialSources = <String, String>{};
@@ -208,32 +397,44 @@ Future<void> buildMaterials({
   // error always forces a rebuild (the marker must clear once the source is
   // fixed). Set FLUTTER_SCENE_DISABLE_BUILD_CACHE to always compile.
   final stampBuffer = StringBuffer(
-    'rev=$buildCacheRevision fmat package=${buildInput.packageName} '
-    'bundle=$bundleName',
+    await shaderBundleStamp(
+      buildInput,
+      'fmat package=$assetOwner bundle=$bundleName '
+      'shadows=$generateShadowVariants debug_views=$debugViews '
+      'lighting_off='
+      '${describeCompiledOutLightingFeatures(compiledOutLightingFeatures)} '
+      'lightmaps=${(lightmapVariantMaterials.toList()..sort()).join(',')}',
+    ),
   );
   for (final materialPath in materialPaths) {
-    final hash = contentHash(
-      File(packageRoot.resolve(materialPath).toFilePath()).readAsBytesSync(),
+    final hash = sourceFingerprint(
+      File(materialRoot.resolve(materialPath).toFilePath()),
+      strict: options.strictHashing,
     );
     stampBuffer.write(' $materialPath=$hash');
   }
   for (final name in _frameworkShaderFiles) {
-    final hash = contentHash(
-      File(frameworkShaders.resolve(name).toFilePath()).readAsBytesSync(),
+    final hash = sourceFingerprint(
+      File(frameworkShaders.resolve(name).toFilePath()),
+      strict: options.strictHashing,
     );
     stampBuffer.write(' $name=$hash');
   }
+  // An engine change to how materials compile rebuilds them even when no
+  // material or shader file changed.
+  stampBuffer.write(' compiler=${materialCompilerFingerprint()}');
   final stamp = stampBuffer.toString();
-  final stampFile = File(
-    packageRoot.resolve('build/shaderbundles/$bundleName.inputs').toFilePath(),
-  );
-  final wantIndex =
-      dataAssetsAvailable && assetMode != MaterialAssetMode.legacyOnly;
-  var fresh = isBuildCacheFresh(stampFile, stamp, [
-    bundleFile,
-    sidecarFile,
-    if (wantIndex) indexFile,
-  ]);
+  final stampFile = File.fromUri(intermediates.resolve('$bundleName.inputs'));
+  final outputs = [shippedBundleFile, sidecarFile, indexFile, ?wgslFile];
+  var fresh = tree != null
+      ? tree.isFresh(
+          GeneratedAssetFamily.material,
+          bundleName,
+          stamp,
+          outputs.map((file) => file.uri).toList(),
+          target: target,
+        )
+      : isBuildCacheFresh(stampFile, stamp, outputs);
   if (fresh) {
     try {
       fresh = !sidecarFile.readAsStringSync().contains('#compile_error');
@@ -245,16 +446,19 @@ Future<void> buildMaterials({
     _registerOutputs(
       buildInput: buildInput,
       buildOutput: buildOutput,
-      assetMode: assetMode,
-      dataAssetsAvailable: dataAssetsAvailable,
       bundleName: bundleName,
-      bundleFile: bundleFile,
+      bundleFile: shippedBundleFile,
       sidecarFile: sidecarFile,
       indexFile: indexFile,
+      wgslFile: wgslFile,
+      tree: tree,
+      stamp: stamp,
+      owner: assetOwner,
+      target: target,
       writeIndex: false,
       sidecars: const {},
       materialSources: const {},
-      packageRoot: packageRoot,
+      packageRoot: materialRoot,
       materialPaths: materialPaths,
       frameworkShaders: frameworkShaders,
     );
@@ -268,11 +472,13 @@ Future<void> buildMaterials({
   // with no previous output still fails with the real error.
   try {
     final manifest = <String, Object?>{};
+    // Each material's own depth-pass entries, mapped to the material.
+    final depthSurfaceOwners = <String, String>{};
     for (final materialPath in materialPaths) {
       if (!materialPath.endsWith('.fmat')) {
         throw Exception('Material files must end with ".fmat": $materialPath');
       }
-      final materialUri = packageRoot.resolve(materialPath);
+      final materialUri = materialRoot.resolve(materialPath);
       final source = File(materialUri.toFilePath()).readAsStringSync();
       final compiled = compileFmat(source, fileName: materialPath);
       final entryName = compiled.material.name;
@@ -284,18 +490,35 @@ Future<void> buildMaterials({
         );
       }
 
-      final fragFileName = '$entryName.frag';
-      File(
-        generatedDir.uri.resolve(fragFileName).toFilePath(),
-      ).writeAsStringSync(compiled.glsl);
-
-      manifest[entryName] = <String, Object?>{
-        'type': 'fragment',
-        // impellerc resolves a bundle entry's `file` relative to the package
-        // root (its working directory), so reference the generated shader from
-        // there, not relative to the manifest.
-        'file': 'build/fmat/$bundleName/$fragFileName',
-      };
+      final hasShadowVariant =
+          generateShadowVariants &&
+          compiled.material.shadingModel != FmatShadingModel.unlit;
+      final fragmentVariants = emitFragmentShaderVariants(
+        compiled,
+        generateShadowVariant: hasShadowVariant,
+        generateLightmapVariant:
+            lightmapVariantMaterials.contains(entryName) &&
+            compiled.material.shadingModel != FmatShadingModel.unlit,
+        debugViews: debugViews,
+        compiledOutLightingFeatures: compiledOutLightingFeatures,
+      );
+      if (materialHasDepthSurface(compiled.material)) {
+        for (final kind in DepthSurfaceKind.values) {
+          depthSurfaceOwners[depthSurfaceEntryName(compiled.material, kind)] =
+              entryName;
+        }
+      }
+      for (final variant in fragmentVariants.entries) {
+        final variantEntryName = variant.key;
+        final fragFileName = '$variantEntryName.frag';
+        File(
+          generatedDir.uri.resolve(fragFileName).toFilePath(),
+        ).writeAsStringSync(variant.value);
+        manifest[variantEntryName] = <String, Object?>{
+          'type': 'fragment',
+          'file': fragFileName,
+        };
+      }
 
       // A material with a `vertex { }` block also contributes one vertex shader
       // per mesh-type/pass variant, compiled into the same bundle and selected
@@ -314,7 +537,7 @@ Future<void> buildMaterials({
         ).writeAsStringSync(vertexGlsl);
         manifest[vertexEntry] = <String, Object?>{
           'type': 'vertex',
-          'file': 'build/fmat/$bundleName/$vertFileName',
+          'file': vertFileName,
         };
       });
 
@@ -322,56 +545,84 @@ Future<void> buildMaterials({
       materialSources[entryName] = materialPath;
     }
 
-    // Write the synthesized shader-bundle manifest next to the generated
-    // shaders, so its `file` entries resolve relative to it.
-    final manifestRelativePath =
-        'build/fmat/$bundleName/$bundleName.shaderbundle.json';
-    File(
-      packageRoot.resolve(manifestRelativePath).toFilePath(),
-    ).writeAsStringSync(const JsonEncoder.withIndent('  ').convert(manifest));
-
-    // Snapshot the previous bundle so a failed compile that left a partial
-    // file behind can be rolled back to the last good bundle.
-    final previousBundleBytes = bundleFile.existsSync()
-        ? bundleFile.readAsBytesSync()
-        : null;
-    try {
-      // Compile, with flutter_scene's shaders/ on the include path so the
-      // generated shaders' framework `#include`s resolve directly (no copies).
-      await buildShaderBundleJson(
-        buildInput: buildInput,
-        buildOutput: buildOutput,
-        manifestFileName: manifestRelativePath,
-        includeDirectories: [frameworkShaders],
-        // Match the engine bundle's GLES dialect (GLSL ES 3.00); the
-        // framework radiance sampling these materials can `#include` uses
-        // textureLod, which is not available in 1.00 without an extension.
-        glesLanguageVersion: 300,
-      );
-    } catch (_) {
-      // Roll back only when the failed compile actually disturbed the bundle;
-      // an unnecessary rewrite changes the file's timestamp mid-build, which
-      // the tool flags as a modified file and reruns the build for.
-      if (previousBundleBytes != null &&
-          (!bundleFile.existsSync() ||
-              !_sameBytes(bundleFile.readAsBytesSync(), previousBundleBytes))) {
-        bundleFile.writeAsBytesSync(previousBundleBytes);
+    // Compile, with flutter_scene's shaders/ on the include path so the
+    // generated shaders' framework `#include`s resolve directly (no copies).
+    // A failed compile leaves the last good bundle in place. A material whose
+    // own depth passes are all that fails is rebuilt without them, so a depth
+    // pass can never fail an app's build.
+    while (true) {
+      try {
+        await buildTargetShaderBundle(
+          buildInput: buildInput,
+          buildOutput: buildOutput,
+          bundleName: bundleName,
+          manifest: manifest,
+          entryRoot: generatedDir.uri,
+          includeDirectories: [frameworkShaders],
+          // Match the engine bundle's GLES dialect (GLSL ES 3.00); the
+          // framework radiance sampling these materials can `#include` uses
+          // textureLod, which is not available in 1.00 without an extension.
+          glesLanguageVersion: 300,
+          // The material bundle ships under materials/ next to its sidecar
+          // and index, not as a standalone shader bundle.
+          copyToGeneratedTree: false,
+        );
+        _lintMaterialBundle(
+          bundleFile,
+          manifest,
+          generatedDir,
+          depthSurfaceOwners,
+        );
+        break;
+      } catch (error) {
+        final failing = materialsFailingOnlyInDepthPasses(
+          error,
+          depthSurfaceOwners,
+          manifest.keys.toSet(),
+        );
+        if (failing == null) rethrow;
+        for (final material in failing) {
+          depthSurfaceOwners.removeWhere((entry, owner) {
+            if (owner != material) return false;
+            manifest.remove(entry);
+            return true;
+          });
+          sidecars[material] = withoutDepthSurfaces(
+            (sidecars[material]! as Map).cast<String, Object?>(),
+          );
+          stderr.writeln(
+            'flutter_scene: material "$material" ships without its own depth '
+            'passes, so it casts shadows and writes depth as solid geometry. '
+            'Its depth fragments failed to build:\n$error',
+          );
+        }
       }
-      rethrow;
     }
 
+    // Publish the freshly compiled bundle into the tree that ships it.
+    if (tree != null) {
+      writeGeneratedBytes(shippedBundleFile.uri, bundleFile.readAsBytesSync());
+    }
+    final compiledWgsl = File(wgslSidecarPathFor(bundleFile.path));
+    if (wgslFile != null && compiledWgsl.existsSync()) {
+      writeGeneratedBytes(wgslFile.uri, compiledWgsl.readAsBytesSync());
+    }
     // Write the combined parameter sidecar next to the produced bundle.
-    sidecarFile.writeAsStringSync(
+    writeGeneratedString(
+      sidecarFile.uri,
       const JsonEncoder.withIndent('  ').convert(sidecars),
     );
-    stampFile.writeAsStringSync(stamp);
+    if (tree == null) stampFile.writeAsStringSync(stamp);
+    stdout.writeln(
+      'flutter_scene: compiled ${materialPaths.length} .fmat '
+      '${materialPaths.length == 1 ? 'material' : 'materials'} into '
+      '"$bundleName"',
+    );
   } catch (error) {
-    final shouldRegisterIndex =
-        dataAssetsAvailable && assetMode != MaterialAssetMode.legacyOnly;
     final haveLastGood =
-        bundleFile.existsSync() &&
+        shippedBundleFile.existsSync() &&
         sidecarFile.existsSync() &&
-        (!shouldRegisterIndex || indexFile.existsSync());
+        indexFile.existsSync();
     if (!haveLastGood) {
       rethrow;
     }
@@ -391,7 +642,8 @@ Future<void> buildMaterials({
       // failed reloads do not churn the file's timestamp.
       if (lastGood['#compile_error'] != '$error') {
         lastGood['#compile_error'] = '$error';
-        sidecarFile.writeAsStringSync(
+        writeGeneratedString(
+          sidecarFile.uri,
           const JsonEncoder.withIndent('  ').convert(lastGood),
         );
       }
@@ -401,16 +653,19 @@ Future<void> buildMaterials({
     _registerOutputs(
       buildInput: buildInput,
       buildOutput: buildOutput,
-      assetMode: assetMode,
-      dataAssetsAvailable: dataAssetsAvailable,
       bundleName: bundleName,
-      bundleFile: bundleFile,
+      bundleFile: shippedBundleFile,
       sidecarFile: sidecarFile,
       indexFile: indexFile,
+      wgslFile: wgslFile,
+      tree: tree,
+      stamp: stamp,
+      owner: assetOwner,
+      target: target,
       writeIndex: false,
       sidecars: const {},
       materialSources: const {},
-      packageRoot: packageRoot,
+      packageRoot: materialRoot,
       materialPaths: materialPaths,
       frameworkShaders: frameworkShaders,
     );
@@ -420,27 +675,124 @@ Future<void> buildMaterials({
   _registerOutputs(
     buildInput: buildInput,
     buildOutput: buildOutput,
-    assetMode: assetMode,
-    dataAssetsAvailable: dataAssetsAvailable,
     bundleName: bundleName,
-    bundleFile: bundleFile,
+    bundleFile: shippedBundleFile,
     sidecarFile: sidecarFile,
     indexFile: indexFile,
+    wgslFile: wgslFile,
+    tree: tree,
+    stamp: stamp,
+    owner: assetOwner,
+    target: target,
     writeIndex: true,
     sidecars: sidecars,
     materialSources: materialSources,
-    packageRoot: packageRoot,
+    packageRoot: materialRoot,
     materialPaths: materialPaths,
     frameworkShaders: frameworkShaders,
   );
 }
 
-bool _sameBytes(List<int> a, List<int> b) {
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
+/// Checks the compiled [bundleFile] for shapes that build but misbehave on
+/// some backends. A problem in a material's own depth passes throws, so the
+/// caller drops them like a failed compile; any other is reported.
+void _lintMaterialBundle(
+  File bundleFile,
+  Map<String, Object?> manifest,
+  Directory generatedDir,
+  Map<String, String> depthSurfaceOwners,
+) {
+  final glsl = <String, String>{
+    for (final MapEntry(:key, :value) in manifest.entries)
+      if (value case {'file': final String file})
+        key: File.fromUri(generatedDir.uri.resolve(file)).readAsStringSync(),
+  };
+  final problems = lintShaderBundle(
+    fb.ShaderBundle(bundleFile.readAsBytesSync()),
+    glsl,
+  );
+  if (problems.isEmpty) return;
+  final inDepthPasses = {
+    for (final entry in problems.entries)
+      if (depthSurfaceOwners.containsKey(entry.key)) entry.key: entry.value,
+  };
+  if (inDepthPasses.isNotEmpty) {
+    throw StateError(describeLintProblems(inDepthPasses));
   }
-  return true;
+  stderr.writeln(
+    'flutter_scene: material shaders that may misbehave on some backends:\n'
+    '${describeLintProblems(problems)}',
+  );
+}
+
+/// Emits the fragment entries contributed by [compiled].
+Map<String, String> emitFragmentShaderVariants(
+  FmatCompilation compiled, {
+  required bool generateShadowVariant,
+  bool generateLightmapVariant = false,
+  bool debugViews = false,
+  Set<LightingFeature> compiledOutLightingFeatures = const {},
+}) {
+  final material = compiled.material;
+  final entryName = material.name;
+  // The surface debug views and the compiled-out lighting features apply to
+  // the shaded entries only; the depth surfaces never light anything.
+  final base = [
+    if (debugViews) kDebugViewsDefine,
+    for (final f in LightingFeature.values)
+      if (compiledOutLightingFeatures.contains(f)) f.define,
+  ];
+  // The outermost axis, so a Lightmap entry still gets its Shadow and Cube
+  // twins. Only materials expected to carry a bake generate it; it doubles
+  // the entries of the ones that do.
+  final byLightmap = <String, List<String>>{
+    entryName: base,
+    if (generateLightmapVariant)
+      lightmapEntryName(entryName): [...base, kLightmapDefine],
+  };
+  // The unsuffixed entry is the no-shadow fast path. The Shadow entry keeps
+  // the complete sampler layout used when the scene binds a shadow atlas.
+  final byShadow = <String, List<String>>{};
+  byLightmap.forEach((name, defines) {
+    if (generateShadowVariant) {
+      byShadow[name] = [...defines, 'FLUTTER_SCENE_SKIP_SHADOWS'];
+      byShadow['${name}Shadow'] = defines;
+    } else {
+      byShadow[name] = defines;
+    }
+  });
+  // Cutouts cut the depth passes by their own surface alpha.
+  final depthSurfaces = <String, String>{
+    if (materialHasDepthSurface(material))
+      for (final kind in DepthSurfaceKind.values)
+        depthSurfaceEntryName(material, kind): emitFragmentGlsl(
+          material,
+          depthSurface: kind,
+        ),
+  };
+  if (!materialSamplesEnvironment(material)) {
+    return <String, String>{
+      ...depthSurfaces,
+      for (final entry in byShadow.entries)
+        entry.key: entry.value.isEmpty
+            ? compiled.glsl
+            : emitFragmentGlsl(material, defines: entry.value),
+    };
+  }
+  // Backends build the prefiltered radiance in one of two layouts and each
+  // entry declares only its own sampler, so every entry gets a Cube twin that
+  // the runtime picks from the bound environment.
+  final variants = <String, String>{...depthSurfaces};
+  byShadow.forEach((name, defines) {
+    variants[name] = defines.isEmpty
+        ? compiled.glsl
+        : emitFragmentGlsl(material, defines: defines);
+    variants[radianceCubeEntryName(name)] = emitFragmentGlsl(
+      material,
+      defines: [...defines, kRadianceCubeDefine],
+    );
+  });
+  return variants;
 }
 
 // Registers the bundle/sidecar/index outputs and declares the source
@@ -450,12 +802,15 @@ bool _sameBytes(List<int> a, List<int> b) {
 void _registerOutputs({
   required BuildInput buildInput,
   required BuildOutputBuilder buildOutput,
-  required MaterialAssetMode assetMode,
-  required bool dataAssetsAvailable,
   required String bundleName,
   required File bundleFile,
   required File sidecarFile,
   required File indexFile,
+  required File? wgslFile,
+  required GeneratedAssetTree? tree,
+  required String stamp,
+  required String owner,
+  required String target,
   required bool writeIndex,
   required Map<String, Object?> sidecars,
   required Map<String, String> materialSources,
@@ -463,56 +818,91 @@ void _registerOutputs({
   required List<String> materialPaths,
   required Uri frameworkShaders,
 }) {
-  final shouldRegisterDataAssets =
-      dataAssetsAvailable && assetMode != MaterialAssetMode.legacyOnly;
-  if (shouldRegisterDataAssets) {
-    final shaderBundleFile = bundleFile.uri;
-    final shaderBundleAssetName = fmatDataAssetName(
-      bundleName,
-      '$bundleName.shaderbundle',
+  final shaderBundleAssetName = fmatDataAssetName(
+    bundleName,
+    '$bundleName.shaderbundle',
+  );
+  final sidecarAssetName = fmatDataAssetName(
+    bundleName,
+    '$bundleName.fmat.json',
+  );
+  final indexAssetName = fmatDataAssetName(
+    bundleName,
+    '$bundleName.index.json',
+  );
+  if (writeIndex) {
+    // The bundle and its sidecar always sit in the same directory as the index,
+    // so the registry resolves them from the index's own asset key by file name.
+    // That holds for data assets (one directory per bundle) and for the
+    // generated tree (one flat directory) alike.
+    final index = <String, Object?>{
+      'schema': 2,
+      'package': owner,
+      'bundleName': bundleName,
+      'shaderBundleFileName': bundleFile.uri.pathSegments.last,
+      if (wgslFile != null && wgslFile.existsSync())
+        'wgslFileName': wgslFile.uri.pathSegments.last,
+      'sidecarFileName': sidecarFile.uri.pathSegments.last,
+      'materials': {
+        for (final key in sidecars.keys)
+          key: {'entryName': key, 'source': materialSources[key]},
+      },
+    };
+    writeGeneratedString(
+      indexFile.uri,
+      const JsonEncoder.withIndent('  ').convert(index),
     );
-    final sidecarAssetName = fmatDataAssetName(
-      bundleName,
-      '$bundleName.fmat.json',
-    );
-    final indexAssetName = fmatDataAssetName(
-      bundleName,
-      '$bundleName.index.json',
-    );
-    final shaderBundleAssetKey = fmatFlutterAssetKey(
-      package: buildInput.packageName,
-      name: shaderBundleAssetName,
-    );
-    final sidecarAssetKey = fmatFlutterAssetKey(
-      package: buildInput.packageName,
-      name: sidecarAssetName,
-    );
-    final indexAssetKey = fmatFlutterAssetKey(
-      package: buildInput.packageName,
-      name: indexAssetName,
-    );
-    if (writeIndex) {
-      final index = <String, Object?>{
-        'schema': 1,
-        'package': buildInput.packageName,
-        'bundleName': bundleName,
-        'shaderBundleAssetKey': shaderBundleAssetKey,
-        'sidecarAssetKey': sidecarAssetKey,
-        'materials': {
-          for (final key in sidecars.keys)
-            key: {'entryName': key, 'source': materialSources[key]},
-        },
-      };
-      indexFile.writeAsStringSync(
-        const JsonEncoder.withIndent('  ').convert(index),
+  }
+
+  if (tree != null) {
+    tree
+      ..recordFile(
+        family: GeneratedAssetFamily.material,
+        id: bundleName,
+        uri: indexFile.uri,
+        stamp: stamp,
+        owner: owner,
+        target: target,
+      )
+      ..recordFile(
+        family: GeneratedAssetFamily.material,
+        id: '$bundleName#shaderbundle',
+        uri: bundleFile.uri,
+        stamp: stamp,
+        owner: owner,
+        target: target,
+      )
+      ..recordFile(
+        family: GeneratedAssetFamily.material,
+        id: '$bundleName#sidecar',
+        uri: sidecarFile.uri,
+        stamp: stamp,
+        owner: owner,
+        target: target,
+      );
+    if (wgslFile == null || !wgslFile.existsSync()) {
+      tree.drop(
+        GeneratedAssetFamily.material,
+        '$bundleName#wgsl',
+        target: target,
+      );
+    } else {
+      tree.recordFile(
+        family: GeneratedAssetFamily.material,
+        id: '$bundleName#wgsl',
+        uri: wgslFile.uri,
+        stamp: stamp,
+        owner: owner,
+        target: target,
       );
     }
-
+    tree.save();
+  } else {
     buildOutput.assets.data.addAll([
       DataAsset(
         package: buildInput.packageName,
         name: shaderBundleAssetName,
-        file: shaderBundleFile,
+        file: bundleFile.uri,
       ),
       DataAsset(
         package: buildInput.packageName,
@@ -526,15 +916,19 @@ void _registerOutputs({
       ),
     ]);
     buildOutput.metadata['flutter_scene.fmat.$bundleName.indexAssetKey'] =
-        indexAssetKey;
+        fmatFlutterAssetKey(
+          package: buildInput.packageName,
+          name: indexAssetName,
+        );
   }
 
-  // Declare the real inputs as dependencies. buildShaderBundleJson declares the
-  // (generated) .frag files; the sources that actually drive a rebuild are the
+  // Declare the real inputs as dependencies. The compile skips the generated
+  // .frag files; the sources that actually drive a rebuild are the
   // .fmat files and the framework GLSL they include. Every source is declared
   // even when one failed to compile, so fixing it retriggers the hook.
   buildOutput.dependencies.addAll(materialPaths.map(packageRoot.resolve));
   buildOutput.dependencies.addAll(
     _frameworkShaderFiles.map(frameworkShaders.resolve),
   );
+  buildOutput.dependencies.addAll(materialCompilerSources());
 }

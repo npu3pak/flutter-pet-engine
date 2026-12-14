@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 // ignore: implementation_imports
 import 'package:flutter_scene/src/light.dart';
 // ignore: implementation_imports
-import 'package:flutter_scene/src/render/shadow_atlas_retainer.dart';
 import 'package:flutter_scene/src/render/shadow_cache.dart';
 import 'package:vector_math/vector_math.dart';
 
@@ -89,7 +88,25 @@ void main() {
     expect(p3.refreshes, isEmpty);
   });
 
-  test('a light direction change rebuilds everything', () {
+  test('a small light turn refreshes amortized, nearest cascade first', () {
+    plan(idealCascades());
+    // A 2 degree step, inside the lag tolerance.
+    light.direction = Quaternion.axisAngle(
+      Vector3(0, 0, 1),
+      2.0 * degrees2Radians,
+    ).rotated(light.direction);
+    final p1 = plan(idealCascades());
+    expect(p1.refreshes.length, DirectionalShadowCache.maxAmortizedRefreshes);
+    expect(p1.refreshes.single.cascadeIndex, 0);
+    // The far cascade still samples through its old matrix.
+    final oldFar = Matrix4.copy(p1.cascades[1].lightSpaceMatrix);
+    final p2 = plan(idealCascades());
+    expect(p2.refreshes.single.cascadeIndex, 1);
+    expect(p2.cascades[1].lightSpaceMatrix, isNot(oldFar));
+    expect(plan(idealCascades()).refreshes, isEmpty);
+  });
+
+  test('a large light turn re-renders everything', () {
     plan(idealCascades());
     light.direction = Vector3(-0.5, -1.0, 0.1).normalized();
     final p = plan(idealCascades());
@@ -103,44 +120,10 @@ void main() {
     expect(p.refreshes.length, 2);
   });
 
-  test('теневой атлас пересоздаётся при любом изменении раскладки', () {
-    expect(
-      ShadowAtlasRetainer.atlasNeedsResize(
-        currentWidth: 0,
-        currentHeight: 0,
-        width: 4096,
-        height: 1024,
-      ),
-      isTrue,
-    );
-    // Уменьшение числа каскадов тоже требует пересоздания: иначе UV шейдера
-    // читают пустые тексели старого широкого атласа.
-    expect(
-      ShadowAtlasRetainer.atlasNeedsResize(
-        currentWidth: 4096,
-        currentHeight: 1024,
-        width: 1024,
-        height: 1024,
-      ),
-      isTrue,
-    );
-    expect(
-      ShadowAtlasRetainer.atlasNeedsResize(
-        currentWidth: 1024,
-        currentHeight: 1024,
-        width: 4096,
-        height: 1024,
-      ),
-      isTrue,
-    );
-    expect(
-      ShadowAtlasRetainer.atlasNeedsResize(
-        currentWidth: 2048,
-        currentHeight: 1024,
-        width: 2048,
-        height: 1024,
-      ),
-      isFalse,
-    );
+  test('a shadow-caster channel change rebuilds everything', () {
+    plan(idealCascades());
+    expect(plan(idealCascades()).refreshes, isEmpty);
+    light.shadowCasterChannelMask = 0x0F;
+    expect(plan(idealCascades()).refreshes.length, 2);
   });
 }

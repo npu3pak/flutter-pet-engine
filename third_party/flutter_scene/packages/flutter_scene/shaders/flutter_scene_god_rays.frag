@@ -21,8 +21,9 @@ uniform PostFrameInfo {
 }
 post_frame;
 
-// projection: (tan(fovX/2), tan(fovY/2), near, far). Then the view basis
-// (right, up, forward) and the camera world position.
+// projection: (scale x, scale y, near, far), see view_projection.glsl. Then the
+// view basis (right, up, forward) with the NDC axis offset in right.w/up.w and
+// the orthographic flag in forward.w, and the camera world position.
 uniform PostCameraInfo {
   vec4 projection;
   vec4 camera_right;
@@ -33,12 +34,14 @@ uniform PostCameraInfo {
 cam;
 
 // Per-cascade world->light-clip matrices, view-space split distances, the light
-// travel direction (xyz) with the cascade count in w, and the light color.
+// travel direction (xyz) with the cascade count in w, the light color, and the
+// cascades' atlas placement (xy one tile's UV extent, z cascades per row).
 uniform PostShadowInfo {
   mat4 light_space_matrix[4];
   vec4 cascade_splits;
   vec4 light_direction;
   vec4 light_color;
+  vec4 cascade_atlas;
 }
 shadow;
 
@@ -60,12 +63,14 @@ const int kMaxSteps = 64;
 // against the surface that cast into the same texel.
 const float kShadowBias = 0.0015;
 
+#include <view_projection.glsl>
+
 // Reconstructs the view-space position at [uv] from the linear depth (the eye
 // at the origin looking down +forward; see PostCameraInfo).
 vec3 ViewPositionAt(vec2 uv) {
-  float z = texture(input_depth, uv).r;
-  vec2 ndc = vec2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y);
-  return vec3(ndc.x * z * cam.projection.x, ndc.y * z * cam.projection.y, z);
+  return ViewPositionFromUv(
+      uv, texture(input_depth, uv).r, cam.projection.xy,
+      vec3(cam.camera_right.w, cam.camera_up.w, cam.camera_forward.w));
 }
 
 // One cascade's shadow test for world point P: transform into the cascade's
@@ -79,9 +84,11 @@ vec3 ViewPositionAt(vec2 uv) {
     vec3 proj = lc.xyz / lc.w;                                             \
     if (abs(proj.x) < 1.0 && abs(proj.y) < 1.0) {                          \
       vec2 tile_uv = proj.xy * 0.5 + 0.5;                                  \
-      vec2 atlas_uv = vec2((float(IDX) + tile_uv.x) / float(COUNT),        \
-                           tile_uv.y);                                     \
-      atlas_uv.y = 1.0 - atlas_uv.y; /* atlas stored top-down */           \
+      float cols = shadow.cascade_atlas.z;                                 \
+      vec2 cell = vec2(mod(float(IDX), cols), floor(float(IDX) / cols));   \
+      /* atlas stored top-down */                                          \
+      vec2 atlas_uv =                                                      \
+          (cell + vec2(tile_uv.x, 1.0 - tile_uv.y)) * shadow.cascade_atlas.xy; \
       float caster = texture(input_shadow, atlas_uv).r;                    \
       RESULT = (proj.z - kShadowBias) <= caster ? 1.0 : 0.0;               \
       return RESULT;                                                       \
@@ -121,7 +128,12 @@ void main() {
                    cam.camera_right.xyz * view_pos.x +
                    cam.camera_up.xyz * view_pos.y +
                    cam.camera_forward.xyz * view_pos.z;
-  vec3 to_end = world_end - cam.camera_position.xyz;
+  // Perspective rays leave the eye; orthographic rays enter the volume at the
+  // near plane under this pixel.
+  vec3 ray_origin = cam.camera_forward.w > 0.5
+      ? world_end + cam.camera_forward.xyz * (cam.projection.z - view_pos.z)
+      : cam.camera_position.xyz;
+  vec3 to_end = world_end - ray_origin;
   float ray_len = min(length(to_end), max_distance);
   vec3 ray_dir = to_end / max(length(to_end), 1e-4);
 
@@ -143,8 +155,7 @@ void main() {
   float lit_sum = 0.0;
   for (int i = 0; i < kMaxSteps; i++) {
     if (i >= steps) break;
-    vec3 p =
-        cam.camera_position.xyz + ray_dir * (offset + float(i) * step_len);
+    vec3 p = ray_origin + ray_dir * (offset + float(i) * step_len);
     lit_sum += ShadowVisibility(p, count);
   }
   float avg_lit = lit_sum / float(steps);

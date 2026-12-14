@@ -1380,7 +1380,8 @@ class ModelRenderer {
       }
       final m = p.vertices.length;
       for (var i = 1; i + 1 < m; i++) {
-        b.addTriangle(base, base + i, base + i + 1);
+        // CCW winding after the X mirror.
+        b.addTriangle(base, base + i + 1, base + i);
       }
       base += m;
       _builtParts++;
@@ -1950,11 +1951,11 @@ class ModelRenderer {
         ..texCoord(vm.Vector2(tu0, tv0)).addVertex(ring[n0 + i]);
       final base = s * 4;
       if (flip) {
-        b.addTriangle(base, base + 2, base + 1);
-        b.addTriangle(base, base + 3, base + 2);
-      } else {
         b.addTriangle(base, base + 1, base + 2);
         b.addTriangle(base, base + 2, base + 3);
+      } else {
+        b.addTriangle(base, base + 2, base + 1);
+        b.addTriangle(base, base + 3, base + 2);
       }
     }
     return b.build();
@@ -1974,9 +1975,9 @@ class ModelRenderer {
     }
     for (var s = 0; s < segments; s++) {
       if (flip) {
-        b.addTriangle(0, s + 2, s + 1);
-      } else {
         b.addTriangle(0, s + 1, s + 2);
+      } else {
+        b.addTriangle(0, s + 2, s + 1);
       }
     }
     return b.build();
@@ -2017,11 +2018,11 @@ class ModelRenderer {
       b.texCoord(vm.Vector2(u, v)).addVertex(corners[i]);
     }
     if (flip) {
-      b.addTriangle(0, 2, 1);
-      b.addTriangle(0, 3, 2);
-    } else {
       b.addTriangle(0, 1, 2);
       b.addTriangle(0, 2, 3);
+    } else {
+      b.addTriangle(0, 2, 1);
+      b.addTriangle(0, 3, 2);
     }
     return b.build();
   }

@@ -1,6 +1,27 @@
 // Abstract syntax tree for the `.fmat` custom-material format and the error
 // type the parser, validator, and emitter throw.
 
+/// A depth-pass fragment a cutout material supplies itself, so the depth
+/// prepass and shadow maps cut it by its own surface alpha.
+enum DepthSurfaceKind {
+  /// The camera depth prepass (planar view depth).
+  linearDepth('DepthSurface', 'linear_depth'),
+
+  /// The camera depth prepass that also writes the view normal and roughness.
+  linearDepthNormal('DepthNormalSurface', 'linear_depth_normal'),
+
+  /// A shadow map.
+  shadow('ShadowSurface', 'shadow');
+
+  const DepthSurfaceKind(this.suffix, this.sidecarKey);
+
+  /// Appended to the material name for the bundle entry.
+  final String suffix;
+
+  /// The key in the sidecar's `depth_surface` map.
+  final String sidecarKey;
+}
+
 /// Which rendering contract a `.fmat` targets.
 enum FmatDomain {
   /// A surface material: the author writes `void Surface(inout MaterialInputs)`
@@ -20,9 +41,19 @@ enum FmatShadingModel {
   /// surface description; the framework produces the lit color.
   lit,
 
+  /// Advanced layered physical lighting. Uses the lit engine bindings and
+  /// enables the physical fields on `MaterialInputs`.
+  physical,
+
+  /// A shadow-receiving overlay. Uses the lit engine bindings (shadow atlas,
+  /// occlusion chain, punctual lights) so `Surface()` can sample them, but
+  /// the framework outputs `base_color` directly (premultiplied) instead of
+  /// running the lighting. Backs the engine's bundled shadow catcher.
+  shadowCatcher,
+
   /// No lighting. The material's `Surface()` writes the final color into
   /// `base_color`; the framework outputs it premultiplied. Use for stylized
-  /// or self-lit effects (matches Godot's `unshaded`).
+  /// or self-lit effects.
   unlit,
 }
 
@@ -34,10 +65,37 @@ enum FmatBlending {
   /// Drawn in the depth-sorted translucent pass with premultiplied
   /// source-over blending.
   alpha,
+
+  /// Drawn in the depth-sorted translucent pass with additive blending
+  /// (the output alpha is forced to zero, so the destination is never
+  /// darkened). Allowed on `lit` and `unlit` alike.
+  additive,
 }
 
 /// Which triangle faces are culled.
 enum FmatCulling { back, front, none }
+
+/// The depth test a translucent material's geometry uses.
+enum FmatDepthTest {
+  /// Occludes against the opaque scene.
+  lessEqual('less_equal'),
+
+  /// Draws regardless of the depth buffer, for a projection volume whose own
+  /// faces sit behind the surface it shades (see `DecalNode`).
+  always('always');
+
+  const FmatDepthTest(this.token);
+
+  /// The spelling used in a `.fmat` and in the generated sidecar.
+  final String token;
+
+  static FmatDepthTest? fromToken(String token) {
+    for (final value in values) {
+      if (value.token == token) return value;
+    }
+    return null;
+  }
+}
 
 /// The type of a material parameter. Scalar and vector types are packed into
 /// the generated `MaterialParams` uniform block; sampler types are declared as
@@ -50,7 +108,10 @@ enum FmatType {
   vec4('vec4', 16),
   mat4('mat4', 64),
   sampler2d('sampler2D', 0),
-  samplerCube('samplerCube', 0);
+  samplerCube('samplerCube', 0),
+
+  /// Layers of one size, sampled with `texture(name, vec3(uv, layer))`.
+  sampler2DArray('sampler2DArray', 0);
 
   const FmatType(this.glslType, this.componentBytes);
 
@@ -62,7 +123,8 @@ enum FmatType {
   /// informational only.
   final int componentBytes;
 
-  bool get isSampler => this == sampler2d || this == samplerCube;
+  bool get isSampler =>
+      this == sampler2d || this == samplerCube || this == sampler2DArray;
 
   /// The number of scalar components, or 0 for samplers (mat4 counts as 16).
   int get componentCount => switch (this) {
@@ -71,7 +133,7 @@ enum FmatType {
     vec3 => 3,
     vec4 => 4,
     mat4 => 16,
-    sampler2d || samplerCube => 0,
+    sampler2d || samplerCube || sampler2DArray => 0,
   };
 
   static FmatType? fromToken(String token) {
@@ -165,6 +227,56 @@ class FmatAttribute {
   int get components => type.componentCount;
 }
 
+/// Bytes the engine's fixed instance record occupies (the model transform's
+/// four columns plus the instance color multiplier). Declared per-instance
+/// attributes append after it, so this is the first custom attribute's offset.
+const int kInstanceRecordBaseBytes = 80;
+
+/// A custom per-instance attribute the instance-rate vertex buffer supplies,
+/// declared in the material's `instance_attributes` list.
+///
+/// The emitter declares it as a vertex `in instance_<name>` in the trailing
+/// instance-rate slot, and forwards `v_instance_<name>` to the fragment stage
+/// when `Surface()` calls its accessor. Only float and vector types are
+/// supported; a `vec3` is padded to 16 bytes in the packed record.
+class FmatInstanceAttribute {
+  const FmatInstanceAttribute({
+    required this.type,
+    required this.name,
+    required this.byteOffset,
+  });
+
+  final FmatType type;
+  final String name;
+
+  /// Byte offset within the instance record, counted from the record start
+  /// (so never below [kInstanceRecordBaseBytes]).
+  final int byteOffset;
+
+  /// The instance-rate vertex input the emitter declares and the geometry
+  /// layout binds by name.
+  String get inputName => 'instance_$name';
+
+  /// The interpolant carrying this attribute to the fragment stage.
+  String get varyingName => 'v_instance_$name';
+
+  /// The accessor `Surface()` reads this attribute through.
+  String get accessorName => 'GetInstance${_pascalCase(name)}';
+
+  /// Floats this attribute consumes in the packed record, including the pad a
+  /// `vec3` carries so the next attribute starts 16 bytes on.
+  int get packedFloats => type == FmatType.vec3 ? 4 : type.componentCount;
+
+  /// Floats a caller supplies for this attribute (the pad is not one of them).
+  int get components => type.componentCount;
+}
+
+String _pascalCase(String name) => name
+    .split('_')
+    .where((part) => part.isNotEmpty)
+    .map((part) => part[0].toUpperCase() + part.substring(1))
+    .join();
+
 /// A fully parsed and validated `.fmat` material.
 class FmatMaterial {
   FmatMaterial({
@@ -174,6 +286,10 @@ class FmatMaterial {
     required this.shadingModel,
     required this.blending,
     required this.culling,
+    this.depthWrite = false,
+    this.effectsDepth = false,
+    this.depthTest = FmatDepthTest.lessEqual,
+    this.depthLayer = 0,
     required this.parameters,
     required this.fragmentSource,
     required this.fragmentSourceLine,
@@ -181,10 +297,34 @@ class FmatMaterial {
     this.vertexSourceLine = 0,
     this.varyings = const [],
     this.attributes = const [],
+    this.instanceAttributes = const [],
     this.engineInputs = const [],
+    this.sceneColorReach,
+    this.environmentLighting = true,
+    this.directionalLight = true,
+    this.alphaToCoverage = false,
   });
 
   final String name;
+
+  /// Whether a lit material receives the engine's image-based lighting
+  /// (`environment_lighting:`, default true). False compiles out the
+  /// environment, BRDF LUT, SH, and SSAO samplers; the material then supplies
+  /// its indirect light itself through `Composite()`.
+  final bool environmentLighting;
+
+  /// Whether a lit material receives the scene's directional light
+  /// (`directional_light:`, default true). False compiles out the light, its
+  /// cascaded shadows, and its contact shadow, so the material shades as if
+  /// the scene had none. Worth it for a material that never sees one, since
+  /// the light's term inlines a second copy of `Light()` that some drivers
+  /// take many times longer to compile.
+  final bool directionalLight;
+
+  /// Whether an opaque material turns its surface alpha into MSAA coverage
+  /// (`alpha_to_coverage:`, default false), for crisp, sort-free cutouts
+  /// such as foliage cards.
+  final bool alphaToCoverage;
 
   /// The rendering contract this `.fmat` targets (surface material or sky).
   final FmatDomain domain;
@@ -196,6 +336,23 @@ class FmatMaterial {
   final FmatShadingModel shadingModel;
   final FmatBlending blending;
   final FmatCulling culling;
+  final bool depthWrite;
+
+  /// Whether a translucent material counts as the visible surface for
+  /// depth-reading effects (`effects_depth:`, default false): depth of field
+  /// and custom passes that read depth see it, cut where `Surface()` alpha
+  /// is below one half, while the color pass still writes no depth. For
+  /// soft cutouts such as fins, which must blur and fog with what they are
+  /// attached to without hiding what is behind them.
+  final bool effectsDepth;
+
+  /// The depth test used in the translucent pass (`depth_test:`).
+  final FmatDepthTest depthTest;
+
+  /// The initial `Material.depthLayer` of materials built from this file
+  /// (`depth_layer:`, default 0): which surface wins where it and another lie
+  /// in one plane.
+  final int depthLayer;
   final List<FmatParameter> parameters;
 
   /// The verbatim contents of the code block (`fragment { }` for a surface
@@ -227,13 +384,32 @@ class FmatMaterial {
   /// order. Empty unless the material declares an `attributes` list.
   final List<FmatAttribute> attributes;
 
+  /// Custom per-instance attributes the instance-rate buffer supplies, in
+  /// declared order. Empty unless the material declares an
+  /// `instance_attributes` list.
+  final List<FmatInstanceAttribute> instanceAttributes;
+
+  /// Bytes one packed instance record occupies, the fixed transform and color
+  /// block plus every declared attribute.
+  int get instanceRecordBytes => instanceAttributes.isEmpty
+      ? kInstanceRecordBaseBytes
+      : instanceAttributes.last.byteOffset +
+            instanceAttributes.last.packedFloats * 4;
+
   /// Per-frame engine inputs the shader samples (`engine_inputs:` in the
-  /// material block): `scene_color` (the opaque-phase color snapshot, for
-  /// refraction) and `scene_depth` (the opaque linear depth, for depth-fade
-  /// and shoreline effects). The emitter declares the matching samplers and
-  /// accessors only when listed, and the engine produces the textures only
-  /// when a visible material asks. Lit surface materials only.
+  /// material block): `scene_color` (the composed color behind the draw),
+  /// `filtered_scene_color` (its roughness-filtered atlas), and `scene_depth`
+  /// (the opaque linear depth). Filtered color requires `scene_color`. The
+  /// emitter declares matching samplers and accessors only when listed, and
+  /// the engine produces textures only when a visible material asks. Surface
+  /// materials only.
   final List<String> engineInputs;
+
+  /// How far beyond its own surface the shader samples the scene color, in
+  /// local units (`scene_color_reach:`). Null means it may sample anywhere on
+  /// screen, so it can never share a capture with another reader. A declared
+  /// reach lets readers whose inflated screen rects are disjoint share one.
+  final double? sceneColorReach;
 
   /// Parameters packed into the `MaterialParams` uniform block, in declared
   /// order.

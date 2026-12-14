@@ -1,15 +1,35 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show internal, kDebugMode;
 import 'package:flutter/services.dart';
+import 'package:flutter_scene/src/fmat/fmat_emitter.dart'
+    show
+        kFrameworkVaryingSchemaVersion,
+        radianceCubeEntryName,
+        sidecarSamplesEnvironment;
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/hot_reload/hot_reload_coordinator.dart';
+import 'package:flutter_scene/src/generated_assets/generated_asset_fetch.dart';
+import 'package:flutter_scene/src/generated_assets/generated_asset_lookup.dart';
+import 'package:flutter_scene/src/generated_assets/generated_assets.dart';
 import 'package:flutter_scene/src/material/preprocessed_material.dart';
 import 'package:flutter_scene/src/material/preprocessed_sky.dart';
+import 'package:flutter_scene/src/material/shader_interface.dart'
+    show markEngineShaderLibrary;
 
 const String _indexAssetSuffix = '.index.json';
 const String _indexAssetPrefix = '/flutter_scene/fmat/';
 
-/// A generated index describing one DataAssets-backed `.fmat` bundle.
+/// Constructs a typed material from one generated `.fmat` entry.
+/// {@category Materials}
+typedef FmatMaterialFactory =
+    PreprocessedMaterial Function({
+      required gpu.Shader fragmentShader,
+      required Map<String, Object?> metadata,
+      Map<String, gpu.Shader>? vertexShaders,
+    });
+
+/// A generated index describing one compiled `.fmat` bundle.
 final class FmatMaterialBundleIndex {
   FmatMaterialBundleIndex({
     required this.package,
@@ -25,17 +45,25 @@ final class FmatMaterialBundleIndex {
   final String sidecarAssetKey;
   final Map<String, FmatMaterialIndexEntry> materials;
 
-  factory FmatMaterialBundleIndex.fromJson(Map<String, Object?> json) {
+  /// Parses the index at [assetKey]. The bundle and its sidecar always sit in
+  /// the same bundle directory as the index, so their keys come from the
+  /// index's own key plus the file names it records.
+  factory FmatMaterialBundleIndex.fromJson(
+    Map<String, Object?> json, {
+    required String assetKey,
+  }) {
     final schema = json['schema'];
-    if (schema != 1) {
+    if (schema != 2) {
       throw FormatException('Unsupported flutter_scene fmat schema: $schema');
     }
     final materialsJson = (json['materials'] as Map).cast<String, Object?>();
+    final directory = assetKey.substring(0, assetKey.lastIndexOf('/') + 1);
     return FmatMaterialBundleIndex(
       package: json['package'] as String,
       bundleName: json['bundleName'] as String,
-      shaderBundleAssetKey: json['shaderBundleAssetKey'] as String,
-      sidecarAssetKey: json['sidecarAssetKey'] as String,
+      shaderBundleAssetKey:
+          '$directory${json['shaderBundleFileName'] as String}',
+      sidecarAssetKey: '$directory${json['sidecarFileName'] as String}',
       materials: {
         for (final MapEntry(:key, :value) in materialsJson.entries)
           key: FmatMaterialIndexEntry.fromJson(
@@ -60,7 +88,8 @@ final class FmatMaterialIndexEntry {
       );
 }
 
-/// Resolves and loads `.fmat` materials registered through DataAssets.
+/// Resolves and loads the `.fmat` materials the `buildMaterials` build hook
+/// compiled.
 ///
 /// Materials are keyed by their `.fmat` source path relative to the owning
 /// package's root, so two materials that share a name in different directories
@@ -74,7 +103,8 @@ final class FmatMaterialRegistry {
   final Map<String, gpu.ShaderLibrary> _shaderLibraries = {};
   final Map<String, Map<String, Object?>> _sidecars = {};
 
-  /// Loads all generated flutter_scene `.fmat` DataAssets indexes.
+  /// Loads every generated flutter_scene `.fmat` bundle index the app ships,
+  /// whether it arrived as a data asset or through the generated tree.
   static Future<FmatMaterialRegistry> load({
     AssetBundle? bundle,
     Iterable<String>? assetKeys,
@@ -82,17 +112,41 @@ final class FmatMaterialRegistry {
     final assetBundle = bundle ?? rootBundle;
     final keys = assetKeys ?? await _loadAssetManifestKeys(assetBundle);
     final indexKeys = keys.where(isFmatIndexAssetKey).toList()..sort();
+    if (assetKeys == null) {
+      // A bundle index recorded in the generated tree, keyed by the bundle name
+      // rather than by a data-asset path.
+      final generated = await loadGeneratedAssetIndex(bundle);
+      for (final match in generated.entriesOf(GeneratedAssetFamily.material)) {
+        if (match.entry.id.contains('#')) continue;
+        indexKeys.add(match.key);
+      }
+    }
     final indexes = <FmatMaterialBundleIndex>[];
     for (final key in indexKeys) {
-      final json = jsonDecode(await assetBundle.loadString(key));
-      indexes.add(
-        FmatMaterialBundleIndex.fromJson((json as Map).cast<String, Object?>()),
+      // Evict so a hot reload re-reads a regenerated index.
+      if (kDebugMode) assetBundle.evict(key);
+      final json = jsonDecode(
+        await loadGeneratedAssetString(key, bundle: assetBundle),
       );
+      final index = FmatMaterialBundleIndex.fromJson(
+        (json as Map).cast<String, Object?>(),
+        assetKey: key,
+      );
+      // The app's own tree comes first, so its copy of a bundle a dependency
+      // also ships (flutter_scene's physical materials) wins.
+      if (indexes.any(
+        (other) =>
+            other.package == index.package &&
+            other.bundleName == index.bundleName,
+      )) {
+        continue;
+      }
+      indexes.add(index);
     }
     return FmatMaterialRegistry._(assetBundle, indexes);
   }
 
-  /// Returns true when [assetKey] is a generated `.fmat` DataAssets index.
+  /// Returns true when [assetKey] is a generated `.fmat` data-asset index.
   static bool isFmatIndexAssetKey(String assetKey) =>
       assetKey.startsWith('packages/') &&
       assetKey.contains(_indexAssetPrefix) &&
@@ -127,9 +181,8 @@ final class FmatMaterialRegistry {
     }
     if (matches.isEmpty) {
       throw StateError(
-        'No DataAssets-backed .fmat material for source "$sourcePath" was '
-        'found. Run `dart run flutter_scene:init`, enable Dart data assets on '
-        'a supported Flutter master build, and rebuild the app.',
+        'No generated .fmat material for source "$sourcePath" was found. '
+        '${generatedAssetFixHint('.fmat materials')}',
       );
     }
     if (matches.length > 1) {
@@ -137,8 +190,8 @@ final class FmatMaterialRegistry {
           .map((match) => '${match.index.package}/${match.index.bundleName}')
           .join(', ');
       throw StateError(
-        'Multiple DataAssets-backed .fmat materials for source "$sourcePath" '
-        'were found: $choices. Pass package and/or bundleName to disambiguate.',
+        'Multiple generated .fmat materials for source "$sourcePath" were '
+        'found: $choices. Pass package and/or bundleName to disambiguate.',
       );
     }
     return matches.single;
@@ -149,6 +202,7 @@ final class FmatMaterialRegistry {
     String sourcePath, {
     String? package,
     String? bundleName,
+    FmatMaterialFactory? factory,
   }) async {
     final resolution = resolve(
       sourcePath,
@@ -169,6 +223,15 @@ final class FmatMaterialRegistry {
         await _loadSidecar(index.sidecarAssetKey);
     final metadata = (metadataByMaterial[resolution.entry.entryName] as Map)
         .cast<String, Object?>();
+    final varyingSchema = metadata['framework_varying_schema'];
+    if (varyingSchema != null &&
+        varyingSchema != kFrameworkVaryingSchemaVersion) {
+      throw StateError(
+        'Material "$sourcePath" was compiled with an incompatible framework '
+        'varying schema ($varyingSchema, expected $kFrameworkVaryingSchemaVersion). '
+        'Rebuild the material with "flutter clean" or re-run buildMaterials.',
+      );
+    }
     if (metadata['domain'] == 'sky') {
       throw StateError(
         '"$sourcePath" is a sky .fmat; load it with loadFmatSky instead.',
@@ -181,10 +244,27 @@ final class FmatMaterialRegistry {
       shaderLibrary,
       index.shaderBundleAssetKey,
     );
-    final material = PreprocessedMaterial(
-      fragmentShader: shader,
-      metadata: metadata,
-      vertexShaders: vertexShaders,
+    final material =
+        factory?.call(
+          fragmentShader: shader,
+          metadata: metadata,
+          vertexShaders: vertexShaders,
+        ) ??
+        PreprocessedMaterial(
+          fragmentShader: shader,
+          metadata: metadata,
+          vertexShaders: vertexShaders,
+        );
+    _applyRadianceCubeShader(
+      material,
+      metadata,
+      resolution.entry.entryName,
+      shaderLibrary,
+      index.shaderBundleAssetKey,
+    );
+    material.setDepthSurfaceShadersFromMetadata(
+      metadata,
+      (entry) => shaderLibrary[entry],
     );
     _fmatSourcePaths[material] = sourcePath;
     // Track for in-place hot reload: a `.fmat` edit refreshes this material
@@ -246,6 +326,15 @@ final class FmatMaterialRegistry {
         await _loadSidecar(index.sidecarAssetKey);
     final metadata = (metadataByMaterial[resolution.entry.entryName] as Map)
         .cast<String, Object?>();
+    final varyingSchema = metadata['framework_varying_schema'];
+    if (varyingSchema != null &&
+        varyingSchema != kFrameworkVaryingSchemaVersion) {
+      throw StateError(
+        'Sky material "$sourcePath" was compiled with an incompatible framework '
+        'varying schema ($varyingSchema, expected $kFrameworkVaryingSchemaVersion). '
+        'Rebuild the material with "flutter clean" or re-run buildMaterials.',
+      );
+    }
     if (metadata['domain'] != 'sky') {
       throw StateError(
         '"$sourcePath" is not a sky .fmat (it has no `sky { }` block); load '
@@ -253,6 +342,17 @@ final class FmatMaterialRegistry {
       );
     }
     final sky = PreprocessedSky(fragmentShader: shader, metadata: metadata);
+    if (sidecarSamplesEnvironment(metadata)) {
+      final cubeEntry = radianceCubeEntryName(resolution.entry.entryName);
+      final cubeShader = shaderLibrary[cubeEntry];
+      if (cubeShader == null) {
+        throw StateError(
+          'Radiance cube shader entry "$cubeEntry" was missing from '
+          '${index.shaderBundleAssetKey}. Rebuild the material bundle.',
+        );
+      }
+      sky.radianceCubeFragmentShader = cubeShader;
+    }
     _fmatSourcePaths[sky] = sourcePath;
     HotReloadCoordinator.instance.registerFmat(
       sky,
@@ -268,22 +368,31 @@ final class FmatMaterialRegistry {
     return manifest.listAssets();
   }
 
-  static Future<gpu.ShaderLibrary> _loadShaderLibrary(String assetKey) async {
-    final library = await gpu.loadShaderLibraryAsync(assetKey);
+  Future<gpu.ShaderLibrary> _loadShaderLibrary(String assetKey) async {
+    // TODO(fmat-hot-reload): retain the owning AssetBundle for byte-backed
+    // libraries and reinitialize their live shaders after a bundle edit.
+    final library = identical(_bundle, rootBundle)
+        ? await gpu.loadShaderLibraryAsync(assetKey)
+        : await gpu.loadShaderLibraryFromBytesAsync(
+            await _bundle.load(assetKey),
+          );
     if (library == null) {
       throw StateError('Could not load shader bundle asset "$assetKey".');
     }
+    markEngineShaderLibrary(library);
     return library;
   }
 
   Future<Map<String, Object?>> _loadSidecar(String assetKey) async {
-    final json = jsonDecode(await _bundle.loadString(assetKey));
+    final json = jsonDecode(
+      await loadGeneratedAssetString(assetKey, bundle: _bundle),
+    );
     return (json as Map).cast<String, Object?>();
   }
 }
 
-/// Loads a DataAssets-backed `.fmat` material by its source path relative to
-/// the owning package's root (for example `materials/toon.fmat`).
+/// Loads a generated `.fmat` material by its source path relative to the owning
+/// package's root (for example `materials/toon.fmat`).
 ///
 /// Pass [package] and/or [bundleName] to disambiguate when the same source path
 /// is provided by more than one bundle.
@@ -298,23 +407,33 @@ final Expando<String> _fmatSourcePaths = Expando('fmat source path');
 String? fmatSourcePathOf(Object materialOrSky) =>
     _fmatSourcePaths[materialOrSky];
 
+/// Stamps [materialOrSky] with the `.fmat` source path it was built from, so
+/// a runtime-compiled instance (`FmatBytesLibrary`) serializes the same way a
+/// registry load does.
+@internal
+void setFmatSourcePath(Object materialOrSky, String sourcePath) {
+  _fmatSourcePaths[materialOrSky] = sourcePath;
+}
+
 /// {@category Materials}
 Future<PreprocessedMaterial> loadFmatMaterial(
   String sourcePath, {
   String? package,
   String? bundleName,
   AssetBundle? bundle,
+  FmatMaterialFactory? factory,
 }) async {
-  final registry = await FmatMaterialRegistry.load(bundle: bundle);
+  final registry = await _registryFor(bundle ?? rootBundle);
   return registry.loadMaterial(
     sourcePath,
     package: package,
     bundleName: bundleName,
+    factory: factory,
   );
 }
 
-/// Loads a DataAssets-backed `.fmat` sky by its source path relative to the
-/// owning package's root (for example `assets/gradient_sky.fmat`).
+/// Loads a generated `.fmat` sky by its source path relative to the owning
+/// package's root (for example `assets/gradient_sky.fmat`).
 ///
 /// The `.fmat` must declare a `sky { vec3 Sky(vec3 direction) }` block. Assign
 /// the result to `Scene.skybox` via a `Skybox`. Pass [package] and/or
@@ -327,9 +446,15 @@ Future<PreprocessedSky> loadFmatSky(
   String? bundleName,
   AssetBundle? bundle,
 }) async {
-  final registry = await FmatMaterialRegistry.load(bundle: bundle);
+  final registry = await _registryFor(bundle ?? rootBundle);
   return registry.loadSky(sourcePath, package: package, bundleName: bundleName);
 }
+
+final Expando<Future<FmatMaterialRegistry>> _registryCache =
+    Expando<Future<FmatMaterialRegistry>>('fmat material registries');
+
+Future<FmatMaterialRegistry> _registryFor(AssetBundle bundle) =>
+    _registryCache[bundle] ??= FmatMaterialRegistry.load(bundle: bundle);
 
 /// Normalizes a `.fmat` source path for keying (drops a trailing `.fmat`).
 String _materialId(String sourcePath) => sourcePath.endsWith('.fmat')
@@ -342,4 +467,26 @@ final class FmatMaterialResolution {
 
   final FmatMaterialBundleIndex index;
   final FmatMaterialIndexEntry entry;
+}
+
+/// Resolves the cubemap-radiance twin of [entryName] and attaches it, so a
+/// draw against a cube environment picks a shader declaring the matching
+/// sampler type. Materials that do not sample the environment have none.
+void _applyRadianceCubeShader(
+  PreprocessedMaterial material,
+  Map<String, Object?> metadata,
+  String entryName,
+  gpu.ShaderLibrary shaderLibrary,
+  String shaderBundleAssetKey,
+) {
+  if (!sidecarSamplesEnvironment(metadata)) return;
+  final cubeEntry = radianceCubeEntryName(entryName);
+  final shader = shaderLibrary[cubeEntry];
+  if (shader == null) {
+    throw StateError(
+      'Radiance cube shader entry "$cubeEntry" was missing from '
+      '$shaderBundleAssetKey. Rebuild the material bundle.',
+    );
+  }
+  material.setRadianceCubeFragmentShaders(shader);
 }

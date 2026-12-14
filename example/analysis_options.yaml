@@ -15,6 +15,12 @@ analyzer:
     - android/**
     - ios/**
     - macos/**
+    - windows/**
+    - flutter_scene_generated/**
+  errors:
+    # Flutter 3.50 deprecates package:flutter/material.dart in favor of
+    # package:material_ui/material_ui.dart; keep the existing imports.
+    deprecated_member_use: ignore
 
 linter:
   # The lint rules applied to this project can be customized in the

@@ -40,10 +40,10 @@ Future<void> loadSubtree(
   }
   if (node.children.isNotEmpty) return; // already loaded
 
-  // Expand the instance in isolation, in engine space (no handedness mirror)
-  // and at identity: the placeholder already carries the placement, and the
+  // Expand the instance in isolation at identity. The placeholder already
+  // carries the placement, and the
   // realized content inherits the placeholder's frame from its ancestors.
-  final host = SceneDocument(stage: StageMetadata(handedness: Handedness.left));
+  final host = SceneDocument();
   host.addNode(NodeSpec(id: host.newId(), instance: _eager(spec)), root: true);
   final composed = await composeSceneAsync(host, load: load);
   final realized = await realizeSceneAsync(
@@ -70,11 +70,5 @@ void unloadSubtree(Node node) {
 }
 
 // The same instance, but eager, so composeScene expands it.
-PrefabInstanceSpec _eager(PrefabInstanceSpec spec) => PrefabInstanceSpec(
-  source: spec.source,
-  overrides: spec.overrides,
-  attachments: spec.attachments,
-  removedNodes: spec.removedNodes,
-  addedComponents: spec.addedComponents,
-  removedComponentTypes: spec.removedComponentTypes,
-);
+PrefabInstanceSpec _eager(PrefabInstanceSpec spec) =>
+    spec.copyWith(load: LoadPolicy.eager);

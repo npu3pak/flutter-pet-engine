@@ -461,6 +461,8 @@ class _ValueParser {
         return _parseArray();
       case _Tok.ident:
         _advance();
+        if (t.value == 'true') return true;
+        if (t.value == 'false') return false;
         if (_cur.type == _Tok.lparen) {
           return _parseCall(t.value as String, t.line);
         }
@@ -517,6 +519,7 @@ const _reservedNames = <String>{
   'v_normal',
   'v_viewvector',
   'v_texture_coords',
+  'v_texture_coords_1',
   'v_color',
   'v_ray',
   'Sky',
@@ -559,11 +562,20 @@ FmatMaterial _build(
     'shading_model',
     'blending',
     'culling',
+    'depth_write',
+    'effects_depth',
+    'depth_test',
+    'depth_layer',
     'parameters',
     'varyings',
     'attributes',
+    'instance_attributes',
     'requires',
     'engine_inputs',
+    'scene_color_reach',
+    'environment_lighting',
+    'directional_light',
+    'alpha_to_coverage',
   };
   for (final key in tree.keys) {
     if (!knownKeys.contains(key)) {
@@ -600,6 +612,116 @@ FmatMaterial _build(
     defaultValue: FmatCulling.back,
     fileName: fileName,
   );
+  final depthWriteValue = tree['depth_write'];
+  if (depthWriteValue != null && depthWriteValue is! bool) {
+    throw FmatException('`depth_write` must be a boolean.', fileName: fileName);
+  }
+  final depthWrite = depthWriteValue as bool? ?? false;
+  final effectsDepthValue = tree['effects_depth'];
+  if (effectsDepthValue != null && effectsDepthValue is! bool) {
+    throw FmatException(
+      '`effects_depth` must be a boolean.',
+      fileName: fileName,
+    );
+  }
+  final effectsDepth = effectsDepthValue as bool? ?? false;
+  if (effectsDepth && blending == FmatBlending.opaque) {
+    throw FmatException(
+      '`effects_depth` is for translucent materials; opaque ones already '
+      'write depth.',
+      fileName: fileName,
+    );
+  }
+
+  final environmentLightingValue = tree['environment_lighting'];
+  if (environmentLightingValue != null && environmentLightingValue is! bool) {
+    throw FmatException(
+      '`environment_lighting` must be a boolean.',
+      fileName: fileName,
+    );
+  }
+  final environmentLighting = environmentLightingValue as bool? ?? true;
+  if (!environmentLighting && shadingModel != FmatShadingModel.lit) {
+    throw FmatException(
+      '`environment_lighting: false` is only supported with '
+      '`shading_model: lit`.',
+      fileName: fileName,
+    );
+  }
+
+  final alphaToCoverageValue = tree['alpha_to_coverage'];
+  if (alphaToCoverageValue != null && alphaToCoverageValue is! bool) {
+    throw FmatException(
+      '`alpha_to_coverage` must be a boolean.',
+      fileName: fileName,
+    );
+  }
+  final alphaToCoverage = alphaToCoverageValue as bool? ?? false;
+  if (alphaToCoverage &&
+      (blending != FmatBlending.opaque ||
+          shadingModel == FmatShadingModel.shadowCatcher)) {
+    throw FmatException(
+      '`alpha_to_coverage` needs `blending: opaque`; blended materials '
+      'already use their alpha.',
+      fileName: fileName,
+    );
+  }
+
+  final directionalLightValue = tree['directional_light'];
+  if (directionalLightValue != null && directionalLightValue is! bool) {
+    throw FmatException(
+      '`directional_light` must be a boolean.',
+      fileName: fileName,
+    );
+  }
+  final directionalLight = directionalLightValue as bool? ?? true;
+  if (!directionalLight && shadingModel != FmatShadingModel.lit) {
+    throw FmatException(
+      '`directional_light: false` is only supported with '
+      '`shading_model: lit`.',
+      fileName: fileName,
+    );
+  }
+
+  // `depth_test` picks the translucent pass's depth comparison. `always` is for
+  // a projection volume whose own faces sit behind the surface it shades.
+  final depthTestValue = tree['depth_test'];
+  var depthTest = FmatDepthTest.lessEqual;
+  if (depthTestValue != null) {
+    final ident = depthTestValue is _Ident ? depthTestValue : null;
+    final parsed = ident == null ? null : FmatDepthTest.fromToken(ident.name);
+    if (parsed == null) {
+      throw FmatException(
+        '`depth_test` must be `less_equal` or `always`.',
+        fileName: fileName,
+        line: ident?.line,
+      );
+    }
+    depthTest = parsed;
+  }
+  if (depthTest != FmatDepthTest.lessEqual && blending == FmatBlending.opaque) {
+    throw FmatException(
+      '`depth_test` applies to the translucent pass, so it needs '
+      '`blending: alpha` or `blending: additive`.',
+      fileName: fileName,
+    );
+  }
+
+  // `depth_layer` orders this surface against coplanar ones (see
+  // `Material.depthLayer`).
+  final depthLayerValue = tree['depth_layer'];
+  var depthLayer = 0;
+  if (depthLayerValue != null) {
+    if (depthLayerValue is! num ||
+        depthLayerValue != depthLayerValue.roundToDouble() ||
+        depthLayerValue.abs() > 8) {
+      throw FmatException(
+        '`depth_layer` must be a whole number from -8 to 8.',
+        fileName: fileName,
+      );
+    }
+    depthLayer = depthLayerValue.toInt();
+  }
 
   final parameters = _buildParameters(tree['parameters'], fileName);
   final varyings = _buildVaryings(tree['varyings'], parameters, fileName);
@@ -607,6 +729,13 @@ FmatMaterial _build(
     tree['attributes'],
     parameters,
     varyings,
+    fileName,
+  );
+  final instanceAttributes = _buildInstanceAttributes(
+    tree['instance_attributes'],
+    parameters,
+    varyings,
+    attributes,
     fileName,
   );
 
@@ -640,10 +769,10 @@ FmatMaterial _build(
   }
 
   // `engine_inputs` lists per-frame engine textures the shader samples:
-  // `scene_color` (the opaque-phase color snapshot) and `scene_depth` (the
-  // opaque linear depth). Lit surface materials only: the samplers and their
-  // gates ride the engine-lighting frame data, which unlit shaders and skies
-  // do not carry.
+  // `scene_color` (the accumulated background), `filtered_scene_color` (its
+  // roughness-filtered atlas), `scene_depth` (the opaque linear depth), and
+  // `planar_reflection` (a PlanarReflectorComponent's mirrored capture).
+  // Surface materials only; a sky draws before any of them exist.
   final engineInputs = <String>[];
   final engineInputsRaw = tree['engine_inputs'];
   if (engineInputsRaw != null) {
@@ -655,16 +784,26 @@ FmatMaterial _build(
     }
     for (final entry in engineInputsRaw) {
       if (entry is _Ident &&
-          (entry.name == 'scene_color' || entry.name == 'scene_depth')) {
+          (entry.name == 'scene_color' ||
+              entry.name == 'filtered_scene_color' ||
+              entry.name == 'scene_depth' ||
+              entry.name == 'planar_reflection')) {
         if (!engineInputs.contains(entry.name)) engineInputs.add(entry.name);
       } else {
         throw FmatException(
           'Unknown `engine_inputs` entry; supported: `scene_color`, '
-          '`scene_depth`.',
+          '`filtered_scene_color`, `scene_depth`, `planar_reflection`.',
           fileName: fileName,
           line: entry is _Ident ? entry.line : null,
         );
       }
+    }
+    if (engineInputs.contains('filtered_scene_color') &&
+        !engineInputs.contains('scene_color')) {
+      throw FmatException(
+        '`filtered_scene_color` requires `scene_color`.',
+        fileName: fileName,
+      );
     }
     if (engineInputs.isNotEmpty && domain != FmatDomain.surface) {
       throw FmatException(
@@ -672,13 +811,39 @@ FmatMaterial _build(
         fileName: fileName,
       );
     }
-    if (engineInputs.isNotEmpty && shadingModel != FmatShadingModel.lit) {
+    // The planar capture binds through the lit engine bind set; the screen
+    // inputs above ride the FragInfo block, which unlit shaders also carry.
+    if (engineInputs.contains('planar_reflection') &&
+        shadingModel == FmatShadingModel.unlit) {
       throw FmatException(
-        '`engine_inputs` requires `shading_model: lit` (the samplers ride '
-        'the engine lighting frame data).',
+        '`planar_reflection` requires a lit shading model.',
         fileName: fileName,
       );
     }
+  }
+
+  // `scene_color_reach` is how far past its own surface the shader samples the
+  // scene color, in local units. Omitting it means unbounded, so the draw can
+  // never share a scene-color capture with another reader.
+  final reachValue = tree['scene_color_reach'];
+  if (reachValue != null && reachValue is! num) {
+    throw FmatException(
+      '`scene_color_reach` must be a number.',
+      fileName: fileName,
+    );
+  }
+  final sceneColorReach = (reachValue as num?)?.toDouble();
+  if (sceneColorReach != null && sceneColorReach < 0) {
+    throw FmatException(
+      '`scene_color_reach` must not be negative.',
+      fileName: fileName,
+    );
+  }
+  if (sceneColorReach != null && engineInputs.isEmpty) {
+    throw FmatException(
+      '`scene_color_reach` requires `engine_inputs`.',
+      fileName: fileName,
+    );
   }
 
   // Loose check: the code block must define the expected entry function. We do
@@ -733,6 +898,23 @@ FmatMaterial _build(
     );
   }
 
+  if (instanceAttributes.isNotEmpty && domain != FmatDomain.surface) {
+    throw FmatException(
+      '`instance_attributes` is only supported in surface materials.',
+      fileName: fileName,
+    );
+  }
+
+  // A per-instance attribute reaches the shader only through the generated
+  // vertex variants, which exist only for a material with a vertex stage.
+  if (instanceAttributes.isNotEmpty && vertex == null) {
+    throw FmatException(
+      'A material with `instance_attributes` must declare a `vertex { }` '
+      'block; the attributes are bound to its generated vertex variants.',
+      fileName: fileName,
+    );
+  }
+
   return FmatMaterial(
     name: name,
     domain: domain,
@@ -740,6 +922,10 @@ FmatMaterial _build(
     shadingModel: shadingModel,
     blending: blending,
     culling: culling,
+    depthWrite: depthWrite,
+    effectsDepth: effectsDepth,
+    depthTest: depthTest,
+    depthLayer: depthLayer,
     parameters: parameters,
     fragmentSource: body.content,
     fragmentSourceLine: body.startLine,
@@ -747,8 +933,140 @@ FmatMaterial _build(
     vertexSourceLine: vertex?.startLine ?? 0,
     varyings: varyings,
     attributes: attributes,
+    instanceAttributes: instanceAttributes,
     engineInputs: engineInputs,
+    sceneColorReach: sceneColorReach,
+    environmentLighting: environmentLighting,
+    directionalLight: directionalLight,
+    alphaToCoverage: alphaToCoverage,
   );
+}
+
+/// Vertex inputs the engine's instance-rate slot already carries, so a
+/// declared attribute may not derive one of these names.
+const _reservedInstanceInputs = <String>{
+  'instance_color',
+  'instance_model_transform_0',
+  'instance_model_transform_1',
+  'instance_model_transform_2',
+  'instance_model_transform_3',
+};
+
+List<FmatInstanceAttribute> _buildInstanceAttributes(
+  Object? raw,
+  List<FmatParameter> parameters,
+  List<FmatVarying> varyings,
+  List<FmatAttribute> attributes,
+  String? fileName,
+) {
+  if (raw == null) return const [];
+  if (raw is! List) {
+    throw FmatException(
+      '`instance_attributes` must be a list.',
+      fileName: fileName,
+    );
+  }
+  final taken = {
+    for (final p in parameters) p.name,
+    for (final v in varyings) v.name,
+    for (final a in attributes) a.name,
+  };
+  final result = <FmatInstanceAttribute>[];
+  final seen = <String>{};
+  final accessors = <String>{};
+  var offset = kInstanceRecordBaseBytes;
+  for (final entry in raw) {
+    if (entry is! Map<String, Object?>) {
+      throw FmatException(
+        'Each instance attribute must be an object.',
+        fileName: fileName,
+      );
+    }
+    for (final key in entry.keys) {
+      if (key != 'type' && key != 'name') {
+        throw FmatException(
+          'Unknown instance attribute key `$key`.',
+          fileName: fileName,
+        );
+      }
+    }
+
+    final typeTok = entry['type'];
+    if (typeTok is! _Ident) {
+      throw FmatException(
+        'Instance attribute `type` is required.',
+        fileName: fileName,
+      );
+    }
+    // Matrix instance attributes would each need several vertex input slots
+    // and a packing rule of their own; reject them the way `mat3` parameters
+    // are rejected rather than emitting something the layout cannot describe.
+    if (typeTok.name == 'mat3' || typeTok.name == 'mat4') {
+      throw FmatException(
+        '`${typeTok.name}` instance attributes are not supported because a '
+        'matrix spans several instance-rate inputs; pass its columns as '
+        'separate `vec4` attributes.',
+        fileName: fileName,
+        line: typeTok.line,
+      );
+    }
+    final type = FmatType.fromToken(typeTok.name);
+    if (type == null || !_varyingTypes.contains(type)) {
+      throw FmatException(
+        'Instance attribute `${typeTok.name}` must be one of float, vec2, '
+        'vec3, vec4.',
+        fileName: fileName,
+        line: typeTok.line,
+      );
+    }
+
+    final nameVal = entry['name'];
+    final name = switch (nameVal) {
+      String s => s,
+      _Ident id => id.name,
+      _ => throw FmatException(
+        'Instance attribute `name` is required.',
+        fileName: fileName,
+      ),
+    };
+    _validateParamName(name, fileName);
+    if (!seen.add(name)) {
+      throw FmatException(
+        'Duplicate instance attribute name `$name`.',
+        fileName: fileName,
+      );
+    }
+    if (taken.contains(name)) {
+      throw FmatException(
+        'Instance attribute `$name` collides with a parameter, varying, or '
+        'vertex attribute of the same name.',
+        fileName: fileName,
+      );
+    }
+
+    final attribute = FmatInstanceAttribute(
+      type: type,
+      name: name,
+      byteOffset: offset,
+    );
+    if (_reservedInstanceInputs.contains(attribute.inputName)) {
+      throw FmatException(
+        'Instance attribute `$name` derives the reserved vertex input '
+        '`${attribute.inputName}`.',
+        fileName: fileName,
+      );
+    }
+    if (!accessors.add(attribute.accessorName)) {
+      throw FmatException(
+        'Instance attribute `$name` derives the accessor '
+        '`${attribute.accessorName}()`, which another attribute already uses.',
+        fileName: fileName,
+      );
+    }
+    result.add(attribute);
+    offset += attribute.packedFloats * 4;
+  }
+  return result;
 }
 
 List<FmatAttribute> _buildAttributes(

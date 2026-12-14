@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/services.dart' show AssetBundle, rootBundle;
 
 import 'package:scene/scene.dart';
+import 'package:flutter_scene/src/fscene/fsceneb_async.dart';
 import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
 import 'package:flutter_scene/src/fscene/realize/realize.dart';
 import 'package:flutter_scene/src/node.dart';
@@ -10,8 +11,8 @@ import 'package:flutter_scene/src/node.dart';
 /// Parses and realizes a `.fscene` document from [source] text into a live
 /// node graph (synchronously).
 ///
-/// The returned root carries the document's handedness (see [realizeScene]);
-/// add it to a scene. Realizing meshes builds GPU geometry and materials, so
+/// The returned root and document data use native scene coordinates. Add the
+/// root to a scene. Realizing meshes builds GPU geometry and materials, so
 /// call this after the engine's static resources are ready. A document that
 /// references external image assets or `fmat` materials needs [loadFsceneAsset]
 /// (or [realizeSceneAsync]); the synchronous path uses placeholders for those.
@@ -49,11 +50,18 @@ Node loadFscenebBytes(Uint8List bytes, {FsceneComponentRegistry? registry}) =>
 /// Parses a `.fsceneb` container from [bytes] and realizes it, first loading
 /// any external assets, encoded image payloads, and `fmat` materials it
 /// references (from [bundle], default `rootBundle`).
+///
+/// The container is parsed on a background isolate ([readFscenebAsync]), so a
+/// large scene does not stall the caller's frames while it inflates.
 Future<Node> loadFscenebBytesAsync(
   Uint8List bytes, {
   FsceneComponentRegistry? registry,
   AssetBundle? bundle,
-}) => realizeSceneAsync(readFsceneb(bytes), registry: registry, bundle: bundle);
+}) async => realizeSceneAsync(
+  await readFscenebAsync(bytes),
+  registry: registry,
+  bundle: bundle,
+);
 
 /// Loads a `.fsceneb` binary asset by [assetPath] and realizes it into a live
 /// node graph, loading any external assets / `fmat` materials it references.

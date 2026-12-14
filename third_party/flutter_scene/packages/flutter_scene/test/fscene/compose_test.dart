@@ -69,6 +69,67 @@ void main() {
     expect(composed.resource(materialId), isA<MaterialResource>());
   });
 
+  test('composes a single-root prefab transform after instance placement', () {
+    final prefab = _prefab();
+    prefab.rootNodes.single.transform = TrsTransform(
+      translation: Vector3(1, 2, 3),
+      rotation: Quaternion.axisAngle(Vector3(1, 0, 0), 0.5),
+      scale: Vector3.all(0.016),
+    );
+    final host = SceneDocument();
+    final instance = host.createNode(
+      name: 'placed',
+      root: true,
+      transform: TrsTransform(translation: Vector3(5, 0, 0)),
+    )..instance = PrefabInstanceSpec(source: const AssetRef('p'));
+    final expected =
+        instance.transform.toMatrix4() *
+        prefab.rootNodes.single.transform.toMatrix4();
+
+    final composed = composeScene(host, resolve: _resolveTo(prefab));
+
+    expect(
+      composed.rootNodes.single.transform.toMatrix4().storage,
+      expected.storage,
+    );
+  });
+
+  test(
+    'root TRS override preserves transformed instance rotation and scale',
+    () {
+      final prefab = _prefab();
+      final prefabRoot = prefab.rootNodes.single;
+      final host = SceneDocument();
+      final instance =
+          host.createNode(
+              name: 'placed',
+              root: true,
+              transform: TrsTransform(
+                translation: Vector3(5, 6, 7),
+                rotation: Quaternion.axisAngle(Vector3(0, 1, 0), 1.0),
+                scale: Vector3.all(2),
+              ),
+            )
+            ..instance = PrefabInstanceSpec(
+              source: const AssetRef('p'),
+              overrides: [
+                PropertyOverride(
+                  target: prefabRoot.id,
+                  path: 'transform.trs.t',
+                  value: Vec3Value(Vector3.all(9)),
+                ),
+              ],
+            );
+
+      final composed = composeScene(host, resolve: _resolveTo(prefab));
+      final transform = composed.rootNodes.single.transform as TrsTransform;
+
+      expect(transform.translation, Vector3.all(9));
+      expect(transform.rotation, (instance.transform as TrsTransform).rotation);
+      expect(transform.scale, Vector3.all(2));
+    },
+  );
+
   test('two instances of one prefab get distinct node ids', () {
     final host = SceneDocument();
     host.createNode(name: 'a', root: true).instance = PrefabInstanceSpec(
@@ -129,6 +190,61 @@ void main() {
     expect((wheel.transform as TrsTransform).translation, Vector3(5, 0, 0));
   });
 
+  test('applies an override inside a component list and map', () {
+    final prefab = SceneDocument();
+    final original = prefab.addResource(
+      MaterialResource(prefab.newId(), type: 'physicallyBased'),
+    );
+    final geometry = prefab.addResource(
+      GeometryResource(
+        prefab.newId(),
+        procedural: CuboidGeometrySpec(extents: Vector3.all(1)),
+      ),
+    );
+    final meshNode = prefab.createNode(
+      name: 'mesh',
+      root: true,
+      components: [
+        ComponentSpec(
+          'mesh',
+          properties: {
+            'primitives': ListValue([
+              MapValue({
+                'geometry': ResourceRefValue(geometry.id),
+                'material': ResourceRefValue(original.id),
+              }),
+            ]),
+          },
+        ),
+      ],
+    );
+    final host = SceneDocument();
+    final replacement = host.addResource(
+      MaterialResource(host.newId(), type: 'unlit'),
+    );
+    host.createNode(root: true).instance = PrefabInstanceSpec(
+      source: const AssetRef('mesh.fscene'),
+      overrides: [
+        PropertyOverride(
+          target: meshNode.id,
+          path: 'components.mesh.primitives.0.material',
+          value: ResourceRefValue(replacement.id),
+        ),
+      ],
+    );
+
+    final composed = composeScene(host, resolve: _resolveTo(prefab));
+    final mesh = composed.rootNodes.single.components.single;
+    final primitives = mesh.properties['primitives'] as ListValue;
+    final primitive = primitives.values.single as MapValue;
+    expect(
+      (primitive.values['material'] as ResourceRefValue).id,
+      replacement.id,
+    );
+    final geometryId = (primitive.values['geometry'] as ResourceRefValue).id;
+    expect(composed.resource(geometryId), isA<GeometryResource>());
+  });
+
   test('removes a prefab node', () {
     final prefab = _prefab();
     final wheelId = prefab.rootNodes.single.children.single;
@@ -160,6 +276,107 @@ void main() {
     expect(node.components.map((c) => c.type), contains('camera'));
     expect(node.components.map((c) => c.type), isNot(contains('mesh')));
     expect(node.children.map((c) => composed.node(c)!.name), contains('extra'));
+  });
+
+  test('adds member components before overrides so overrides address them', () {
+    final host = SceneDocument();
+    final prefab = _prefab();
+    final bodyId = prefab.rootNodes.single.id;
+    final wheelId = prefab.rootNodes.single.children.single;
+    final instance = host.createNode(root: true)
+      ..instance = PrefabInstanceSpec(
+        source: const AssetRef('p'),
+        memberComponents: [
+          MemberComponent(
+            member: wheelId,
+            component: ComponentSpec(
+              'turntable',
+              properties: {'speed': const DoubleValue(0.5)},
+            ),
+          ),
+          // A same-type add replaces the prefab's own component.
+          MemberComponent(member: bodyId, component: ComponentSpec('mesh')),
+        ],
+        overrides: [
+          PropertyOverride(
+            target: wheelId,
+            path: 'components.turntable.speed',
+            value: const DoubleValue(2.0),
+          ),
+        ],
+      );
+
+    final composed = composeScene(host, resolve: _resolveTo(prefab));
+    final wheel = composed.nodes.values.firstWhere((n) => n.name == 'wheel');
+    final turntable = wheel.components.singleWhere(
+      (c) => c.type == 'turntable',
+    );
+    expect(turntable.properties['speed'], const DoubleValue(2.0));
+    final root = composed.node(instance.id)!;
+    final mesh = root.components.singleWhere((c) => c.type == 'mesh');
+    expect(mesh.properties, isEmpty);
+  });
+
+  test('member and added components enter the composed doc as copies', () {
+    final host = SceneDocument();
+    final prefab = _prefab();
+    final wheelId = prefab.rootNodes.single.children.single;
+    final memberSpec = ComponentSpec(
+      'turntable',
+      properties: {'speed': const DoubleValue(0.5)},
+    );
+    final addedSpec = ComponentSpec(
+      'audioSource',
+      properties: {'volume': const DoubleValue(1.0)},
+    );
+    host.createNode(root: true).instance = PrefabInstanceSpec(
+      source: const AssetRef('p'),
+      memberComponents: [
+        MemberComponent(member: wheelId, component: memberSpec),
+      ],
+      addedComponents: [addedSpec],
+      overrides: [
+        PropertyOverride(
+          target: wheelId,
+          path: 'components.turntable.speed',
+          value: const DoubleValue(2.0),
+        ),
+      ],
+    );
+
+    composeScene(host, resolve: _resolveTo(prefab));
+    // The override applied to the composed copy, never back into the host
+    // document's own delta spec; an aliased spec would double-apply the
+    // value and break undo.
+    expect(memberSpec.properties['speed'], const DoubleValue(0.5));
+    expect(addedSpec.properties['volume'], const DoubleValue(1.0));
+  });
+
+  test('overrideAspect classifies the grammar applyPrefabOverride owns', () {
+    expect(prefabOverrideAspect('name'), PrefabOverrideAspect.name);
+    expect(prefabOverrideAspect('visible'), PrefabOverrideAspect.visible);
+    expect(prefabOverrideAspect('layers'), PrefabOverrideAspect.layers);
+    expect(
+      prefabOverrideAspect('transform.matrix'),
+      PrefabOverrideAspect.transform,
+    );
+    expect(
+      prefabOverrideAspect('transform.trs.translation'),
+      PrefabOverrideAspect.transform,
+    );
+    expect(
+      prefabOverrideAspect('components.turntable.speed'),
+      PrefabOverrideAspect.components,
+    );
+    expect(
+      prefabOverrideAspect('components.collider.shape.radius'),
+      PrefabOverrideAspect.components,
+    );
+    expect(
+      prefabOverrideAspect('components.x'),
+      PrefabOverrideAspect.unsupported,
+    );
+    expect(prefabOverrideAspect('nonsense'), PrefabOverrideAspect.unsupported);
   });
 
   test('records member origins for composed prefab nodes', () {
@@ -400,30 +617,5 @@ void main() {
     expect(placeholder.instance, isNotNull);
     expect(placeholder.instance!.load, LoadPolicy.lazy);
     expect(placeholder.instance!.source.key, 'streamed');
-  });
-
-  test('inserts a mirror adapter for an opposite-handedness prefab', () {
-    final prefab = _prefab();
-    prefab.stage.handedness = Handedness.right;
-
-    final host = SceneDocument(); // left-handed by default
-    host.createNode(name: 'inst', root: true).instance = PrefabInstanceSpec(
-      source: const AssetRef('p'),
-    );
-
-    final composed = composeScene(host, resolve: _resolveTo(prefab));
-    final instance = composed.rootNodes.single;
-    expect(instance.name, 'inst');
-    // The prefab root is not merged; an adapter sits between them.
-    final adapter = composed.node(instance.children.single)!;
-    expect(adapter.excludeFromWindingParity, isTrue);
-    final matrix = adapter.transform.toMatrix4();
-    expect(matrix.entry(2, 2), -1.0);
-    final body = composed.node(adapter.children.single)!;
-    expect(body.name, 'body');
-
-    // The adapter flag survives the JSON round trip.
-    final restored = readFscene(writeFscene(composed));
-    expect(restored.node(adapter.id)!.excludeFromWindingParity, isTrue);
   });
 }

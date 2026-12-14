@@ -1,17 +1,9 @@
 import 'dart:typed_data';
 
-import 'package:flutter_scene/scene.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-bool _gpuAvailable() {
-  try {
-    Scene();
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
+import '../support/gpu_available.dart';
 
 ByteData _bytes(int length, [int fill = 0xAB]) {
   final data = ByteData(length);
@@ -40,6 +32,79 @@ void main() {
       expect(tracker.completedThrough, b);
       tracker.complete(c);
       expect(tracker.completedThrough, c);
+    });
+
+    test('frames in flight counts ended frames the GPU has not finished', () {
+      final tracker = GpuSubmissionTracker();
+      expect(tracker.framesInFlight, 0);
+      tracker.endFrame();
+      expect(tracker.framesInFlight, 0, reason: 'nothing submitted yet');
+      final a = tracker.record();
+      final b = tracker.record();
+      tracker.endFrame();
+      final c = tracker.record();
+      tracker.endFrame();
+      expect(tracker.framesInFlight, 2);
+      // A paced frame submits nothing and adds no frame.
+      tracker.endFrame();
+      expect(tracker.framesInFlight, 2);
+      tracker.complete(a);
+      expect(tracker.framesInFlight, 2, reason: 'frame one still has b');
+      tracker.complete(b);
+      expect(tracker.framesInFlight, 1);
+      tracker.complete(c);
+      expect(tracker.framesInFlight, 0);
+    });
+
+    test('renders in one display frame pace together', () {
+      final tracker = GpuSubmissionTracker();
+      // Two scenes paint in display frame 1.
+      tracker.beginFrame(1);
+      final a = tracker.record();
+      tracker.endFrame();
+      expect(tracker.priorFramesInFlight, 0, reason: "the first's own frame");
+      final b = tracker.record();
+      tracker.endFrame();
+      expect(tracker.framesInFlight, 1, reason: 'one frame, not two');
+      // Both see frame 1 as a frame behind in display frame 2.
+      tracker.beginFrame(2);
+      expect(tracker.priorFramesInFlight, 1);
+      tracker.complete(a);
+      tracker.complete(b);
+      expect(tracker.priorFramesInFlight, 0);
+      // Unkeyed renders each count as their own frame.
+      tracker.beginFrame(null);
+      tracker.record();
+      tracker.endFrame();
+      tracker.record();
+      tracker.endFrame();
+      expect(tracker.priorFramesInFlight, 2);
+    });
+
+    test('completion listeners run after a submission completes', () {
+      final tracker = GpuSubmissionTracker();
+      var fired = 0;
+      late void Function() once;
+      // A listener that removes itself once the tracker drains, the shape
+      // the scene uses to release a paced frame.
+      once = () {
+        fired++;
+        if (tracker.framesInFlight == 0) {
+          tracker.removeCompletionListener(once);
+        }
+      };
+      tracker.addCompletionListener(once);
+      final a = tracker.record();
+      final b = tracker.record();
+      tracker.endFrame();
+      tracker.complete(a);
+      expect(fired, 1);
+      tracker.complete(b);
+      expect(fired, 2);
+      final c = tracker.record();
+      tracker.endFrame();
+      tracker.complete(c);
+      expect(fired, 2, reason: 'removed itself once drained');
     });
 
     test('before-submit listeners run with the id being recorded', () {
@@ -89,7 +154,7 @@ void main() {
     });
   });
 
-  if (!_gpuAvailable()) {
+  if (!gpuAvailable()) {
     test(
       'transient arena suite (skipped: no GPU device)',
       () {},
@@ -148,6 +213,48 @@ void main() {
       expect(identical(small.buffer, big.buffer), isFalse);
     });
 
+    test('oversize requests reuse a capacity class after completion', () {
+      final tracker = GpuSubmissionTracker();
+      final arena = TransientArena(
+        tracker,
+        alignment: 256,
+        blockLengthInBytes: 1024,
+      );
+
+      final first = arena.emplace(_bytes(3000));
+      final firstId = tracker.record();
+      arena.beginFrame();
+      tracker.complete(firstId);
+
+      // Both requests belong to the 4096-byte class.
+      final second = arena.emplace(_bytes(3500));
+      expect(identical(second.buffer, first.buffer), isTrue);
+      expect(second.lengthInBytes, 3500);
+    });
+
+    test('oversize capacity classes shrink after an idle window', () {
+      final tracker = GpuSubmissionTracker();
+      final arena = TransientArena(
+        tracker,
+        alignment: 256,
+        blockLengthInBytes: 1024,
+      );
+
+      final ids = <int>[];
+      for (var frame = 0; frame < 4; frame++) {
+        arena.emplace(_bytes(3000));
+        ids.add(tracker.record());
+        arena.beginFrame();
+      }
+      for (final id in ids) {
+        tracker.complete(id);
+      }
+      for (var i = 0; i <= kTransientIdleFrames; i++) {
+        arena.beginFrame();
+      }
+      expect(arena.blockCount, lessThanOrEqualTo(1));
+    });
+
     test('reuses blocks only after their submissions complete', () {
       final tracker = GpuSubmissionTracker();
       final arena = TransientArena(
@@ -166,11 +273,12 @@ void main() {
       tracker.record();
       arena.beginFrame();
 
-      // Everything completed: the first block is reusable now.
+      // Everything completed: a pooled block is reused, most recent first.
       tracker.complete(1);
       tracker.complete(2);
       final third = arena.emplace(_bytes(100));
-      expect(identical(third.buffer, first.buffer), isTrue);
+      expect(identical(third.buffer, second.buffer), isTrue);
+      expect(arena.blockCount, 2);
     });
 
     test('a submission seals the open block mid-frame', () {
@@ -208,10 +316,67 @@ void main() {
       for (final id in ids) {
         tracker.complete(id);
       }
-      // Two idle frames: the pool trims to last frame's usage plus a spare.
+      // Freshly used blocks stay pooled; once idle long enough they go.
       arena.beginFrame();
+      expect(arena.blockCount, 4);
+      for (var i = 0; i <= kTransientIdleFrames; i++) {
+        arena.beginFrame();
+      }
+      expect(arena.blockCount, lessThanOrEqualTo(1));
+    });
+
+    test('a surplus block ages out while the working set is reused', () {
+      final tracker = GpuSubmissionTracker();
+      final arena = TransientArena(
+        tracker,
+        alignment: 256,
+        blockLengthInBytes: 1024,
+      );
+      // A spike needs two blocks at once, then one block per frame.
+      arena.emplace(_bytes(100));
+      final a = tracker.record();
+      arena.emplace(_bytes(100));
+      tracker
+        ..complete(a)
+        ..complete(tracker.record());
       arena.beginFrame();
-      expect(arena.blockCount, lessThanOrEqualTo(2));
+      expect(arena.blockCount, 2);
+      final seen = <Object>{};
+      for (var i = 0; i <= kTransientIdleFrames + 1; i++) {
+        seen.add(arena.emplace(_bytes(100)).buffer);
+        tracker.complete(tracker.record());
+        arena.beginFrame();
+      }
+      expect(seen.length, 1);
+      expect(arena.blockCount, 1);
+    });
+
+    test('paced frames and lighter frames keep the pool', () {
+      final tracker = GpuSubmissionTracker();
+      final arena = TransientArena(
+        tracker,
+        alignment: 256,
+        blockLengthInBytes: 1024,
+      );
+      // Each frame fills three blocks (one per submission), with a paced
+      // frame (no emplacements at all) and a lighter frame in between.
+      final seen = <Object>{};
+      void frame(int submissions) {
+        arena.beginFrame();
+        for (var i = 0; i < submissions; i++) {
+          seen.add(arena.emplace(_bytes(100)).buffer);
+          tracker.complete(tracker.record());
+        }
+      }
+
+      for (var i = 0; i < 20; i++) {
+        frame(3);
+        frame(0);
+        frame(1);
+      }
+      // Blocks complete as soon as they are submitted here, so steady state
+      // needs only what one frame fills; nothing is reallocated.
+      expect(seen.length, lessThanOrEqualTo(4));
     });
 
     test(
@@ -253,7 +418,112 @@ void main() {
       );
     });
 
-    test('immediate pool: shrinks idle size classes', () {
+    test('immediate pool: reuses newest eligible buffers by size class', () {
+      final tracker = GpuSubmissionTracker();
+      final pool = ImmediatePoolTransients(tracker);
+      final aSmall = pool.emplace(_bytes(100));
+      final aLarge = pool.emplace(_bytes(700));
+      final a = tracker.record();
+      final bSmallOlder = pool.emplace(_bytes(100));
+      final bSmallNewer = pool.emplace(_bytes(100));
+      final bLarge = pool.emplace(_bytes(700));
+      final b = tracker.record();
+      final cSmall = pool.emplace(_bytes(100));
+      final c = tracker.record();
+
+      tracker.complete(b);
+      final dSmall = pool.emplace(_bytes(100));
+      final d = tracker.record();
+      expect(pool.bufferCount, 7);
+      expect(tracker.completedThrough, 0);
+      expect(
+        [
+          aSmall,
+          bSmallOlder,
+          bSmallNewer,
+          cSmall,
+        ].any((view) => identical(view.buffer, dSmall.buffer)),
+        isFalse,
+      );
+
+      tracker.complete(a);
+      expect(tracker.completedThrough, b);
+      for (final expected in [bSmallNewer, bSmallOlder, aSmall]) {
+        expect(
+          identical(pool.emplace(_bytes(80)).buffer, expected.buffer),
+          isTrue,
+        );
+      }
+      for (final expected in [bLarge, aLarge]) {
+        expect(
+          identical(pool.emplace(_bytes(600)).buffer, expected.buffer),
+          isTrue,
+        );
+      }
+      tracker.complete(c);
+      expect(
+        identical(pool.emplace(_bytes(100)).buffer, cSmall.buffer),
+        isTrue,
+      );
+      tracker.complete(d);
+      expect(
+        identical(pool.emplace(_bytes(100)).buffer, dSmall.buffer),
+        isTrue,
+      );
+      expect(pool.bufferCount, 7);
+    });
+
+    test('immediate pool: seals unsubmitted data at a completed watermark', () {
+      final tracker = GpuSubmissionTracker();
+      final pool = ImmediatePoolTransients(tracker);
+      final first = pool.emplace(_bytes(100));
+      final id = tracker.record();
+      final second = pool.emplace(_bytes(100));
+      tracker.complete(id);
+
+      pool.beginFrame();
+      expect(
+        identical(pool.emplace(_bytes(100)).buffer, second.buffer),
+        isTrue,
+      );
+      expect(identical(pool.emplace(_bytes(100)).buffer, first.buffer), isTrue);
+      pool.beginFrame();
+      expect(tracker.completedThrough, id);
+      expect(identical(pool.emplace(_bytes(100)).buffer, first.buffer), isTrue);
+      expect(
+        identical(pool.emplace(_bytes(100)).buffer, second.buffer),
+        isTrue,
+      );
+      expect(pool.bufferCount, 2);
+    });
+
+    test('immediate pool: retires idle completed buffers across classes', () {
+      final tracker = GpuSubmissionTracker();
+      final pool = ImmediatePoolTransients(tracker);
+      final small = pool.emplace(_bytes(100));
+      pool.emplace(_bytes(700));
+      final id = tracker.record();
+      for (var i = 0; i <= kTransientIdleFrames; i++) {
+        pool.beginFrame();
+      }
+      expect(pool.bufferCount, 2);
+
+      tracker.complete(id);
+      expect(identical(pool.emplace(_bytes(100)).buffer, small.buffer), isTrue);
+      final reused = tracker.record();
+      pool.beginFrame();
+      expect(pool.bufferCount, 1);
+      for (var i = 0; i <= kTransientIdleFrames; i++) {
+        pool.beginFrame();
+      }
+      expect(pool.bufferCount, 1);
+
+      tracker.complete(reused);
+      pool.beginFrame();
+      expect(pool.bufferCount, 0);
+    });
+
+    test('immediate pool: releases buffers left idle', () {
       final tracker = GpuSubmissionTracker();
       final pool = ImmediatePoolTransients(tracker);
 
@@ -268,9 +538,41 @@ void main() {
         tracker.complete(id);
       }
       pool.beginFrame();
-      pool.beginFrame();
-      // Last frame used none, so at most one spare per class survives.
+      expect(pool.bufferCount, greaterThan(1));
+      // Buffers idle for kTransientIdleFrames are released.
+      for (var i = 0; i <= kTransientIdleFrames; i++) {
+        pool.beginFrame();
+      }
       expect(pool.bufferCount, lessThanOrEqualTo(1));
+    });
+
+    test('emplaceTyped places a typed list like its byte view', () {
+      final data = Float32List.fromList([for (var i = 0; i < 25; i++) i + 0.5]);
+      final tracker = GpuSubmissionTracker();
+      final arena = TransientArena(tracker, alignment: 16);
+      final pool = ImmediatePoolTransients(tracker);
+
+      final typed = arena.emplaceTyped(data);
+      final bytes = arena.emplace(ByteData.sublistView(data));
+      expect(typed.lengthInBytes, data.lengthInBytes);
+      expect(bytes.lengthInBytes, data.lengthInBytes);
+      expect(bytes.offsetInBytes % 16, 0);
+      expect(pool.emplaceTyped(data).lengthInBytes, data.lengthInBytes);
+    });
+
+    test('immediate vertex pool recycles typed buffers', () {
+      final tracker = GpuSubmissionTracker();
+      final pool = ImmediatePoolTransients(tracker, vertexData: true);
+      final data = Float32List(100);
+
+      final first = pool.emplaceTyped(data);
+      final id = tracker.record();
+      pool.beginFrame();
+      tracker.complete(id);
+      final second = pool.emplaceTyped(data);
+
+      expect(identical(second.buffer, first.buffer), isTrue);
+      expect(pool.bufferCount, 1);
     });
 
     test('single flush per block: staged bytes upload on seal', () {

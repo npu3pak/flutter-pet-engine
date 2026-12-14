@@ -50,6 +50,7 @@ class ToolDefinition {
     required this.name,
     required this.description,
     required this.inputSchema,
+    this.returnsImage = false,
   });
 
   /// The tool name.
@@ -60,6 +61,10 @@ class ToolDefinition {
 
   /// The JSON Schema (draft-07) for the tool's arguments.
   final Map<String, Object?> inputSchema;
+
+  /// Whether calls route through [EditorToolSurface.dispatchImage] and
+  /// return image content instead of JSON.
+  final bool returnsImage;
 }
 
 /// Thrown when a tool call has bad arguments or targets something missing.
@@ -77,6 +82,83 @@ class ToolError implements Exception {
 /// Runs one command through the host and returns the applied transaction.
 typedef CommandRunner =
     Future<Transaction> Function(String command, Map<String, Object?> params);
+
+/// Runs many commands through the host as one undoable step, named [name]
+/// when the caller supplied one, filling [bindings] with what each call's
+/// alias named.
+typedef BatchRunner =
+    Future<Transaction> Function(
+      List<CommandCall> calls,
+      String? name,
+      Map<String, LocalId> bindings,
+    );
+
+/// Captures the next frame's render graph as a JSON-shaped summary
+/// (passes, timings, data flow, resources). [thumbnails] false is a
+/// metadata-only capture.
+typedef RenderGraphCapture =
+    Future<Map<String, Object?>> Function({
+      required bool thumbnails,
+      int? maxDimension,
+    });
+
+/// Renders one captured resource through the host's display remap into a
+/// PNG. [options] carries `maxDimension`, `rangeMin`, `rangeMax`,
+/// `channel`, and `highlightNonFinite` when given.
+typedef RenderGraphImage =
+    Future<ScreenshotResult> Function(String key, Map<String, Object?> options);
+
+/// Reads one pixel's exact float values from a captured resource.
+typedef RenderGraphPixel =
+    Future<Map<String, Object?>> Function(String key, int x, int y);
+
+/// Captures a frame and scans every float target for NaN/Inf.
+typedef RenderGraphScan = Future<Map<String, Object?>> Function();
+
+/// Probes the viewport camera for surfaces that trade pixels as the camera
+/// moves (z-fighting). [options] carries `width`, `height`, and `limit` when
+/// given.
+typedef DepthConflictScan =
+    Future<Map<String, Object?>> Function(Map<String, Object?> options);
+
+/// The live scene's rendering statistics, the last frame plus [frames] of
+/// history.
+typedef RenderStatsReader = Map<String, Object?> Function(int frames);
+
+/// Lists the draw calls of the host's most recent capture. [options] carries
+/// `pass`, `phase`, `node`, `material`, `includeUniforms`, `offset`, and
+/// `limit` when given.
+typedef RenderDrawList =
+    Future<Map<String, Object?>> Function(Map<String, Object?> options);
+
+/// One draw of the most recent capture, addressed by pass (name or index)
+/// and draw order, with decoded uniform values.
+typedef RenderDrawReader =
+    Future<Map<String, Object?>> Function(Object pass, int order);
+
+/// Lists every loaded shader bundle with its entries.
+typedef ShaderLister = Future<Map<String, Object?>> Function();
+
+/// Reflection for one shader entry by name.
+typedef ShaderInfoReader =
+    Future<Map<String, Object?>> Function(
+      String name, {
+      String? backend,
+      bool includeSource,
+    });
+
+/// Writes the most recent capture to [path] as JSON, returning a summary.
+typedef RenderCaptureSaver =
+    Future<Map<String, Object?>> Function(
+      String path, {
+      required bool includeImages,
+    });
+
+/// Lists the viewport debug outputs (`[{id, label, active}]`).
+typedef DebugModesList = List<Map<String, Object?>> Function();
+
+/// Selects the viewport debug output by id.
+typedef DebugModeSet = Future<void> Function(String id);
 
 /// The pose of the host's primary viewport camera (an orbit camera), so
 /// agents can compose their own screenshots. Angles are radians.
@@ -146,6 +228,51 @@ typedef DocumentOpener = Future<void> Function(String path);
 /// [FormatException] when no path is known yet.
 typedef DocumentSaver = Future<String> Function({String? path});
 
+/// Opens (or creates for a directory) an `.fproject`; returns the same shape
+/// as [ProjectInfo].
+typedef ProjectOpener = Future<Map<String, Object?>> Function(String path);
+
+/// Closes the open project.
+typedef ProjectCloser = Future<void> Function();
+
+/// The open project's info (name, path, root, configurations, selected
+/// configuration id), or null with no project open.
+typedef ProjectInfo = Map<String, Object?>? Function();
+
+/// Selects the project's build configuration by id.
+typedef BuildConfigurationSelector = Future<void> Function(String id);
+
+/// Starts the selected configuration's build/run command; returns whether it
+/// started.
+typedef ProjectCommandStarter = Future<bool> Function();
+
+/// Stops the running app/build.
+typedef ProjectCommandStopper = Future<void> Function();
+
+/// Restarts the running app session; returns whether the daemon reported
+/// success.
+typedef SessionRestarter = Future<bool> Function();
+
+/// The app session's state (state, appId, mode, deviceId, vmServiceUri,
+/// supportsHotReload, supportsHotRestart).
+typedef AppStateReader = Map<String, Object?> Function();
+
+/// Lists the registered component types (type, doc, provenance).
+typedef ComponentTypeLister = List<Map<String, Object?>> Function();
+
+/// The full schema JSON for one component type, or null when unknown.
+typedef ComponentTypeDescriber = Map<String, Object?>? Function(String type);
+
+/// The console tail plus building/running flags.
+typedef ConsoleReader = Map<String, Object?> Function(int tail);
+
+/// Lists devices from the selected installation ({devices: [{id, name,
+/// targetPlatform, emulator}]}).
+typedef DeviceLister = Future<Map<String, Object?>> Function({bool refresh});
+
+/// Selects the target device by id for the open project.
+typedef DeviceSelector = Future<void> Function(String id);
+
 /// Builds the tiered tool surface for [session] and dispatches tool calls.
 class EditorToolSurface {
   /// Creates a surface over [session].
@@ -162,7 +289,9 @@ class EditorToolSurface {
   EditorToolSurface(
     EditorSession? Function() sessionProvider, {
     this.screenshot,
+    this.windowScreenshot,
     this.commandRunner,
+    this.batchRunner,
     this.undoRunner,
     this.redoRunner,
     this.readCamera,
@@ -174,11 +303,47 @@ class EditorToolSurface {
     this.newDocument,
     this.openDocument,
     this.saveDocument,
+    this.openProject,
+    this.closeProject,
+    this.projectInfo,
+    this.selectBuildConfiguration,
+    this.buildProject,
+    this.runProject,
+    this.stopProject,
+    this.hotRestart,
+    this.hotReload,
+    this.reloadScene,
+    this.appState,
+    this.listComponentTypes,
+    this.describeComponentType,
+    this.readConsole,
+    this.listDevices,
+    this.selectDevice,
+    this.renderGraphCapture,
+    this.renderGraphImage,
+    this.renderGraphPixel,
+    this.renderGraphScan,
+    this.depthConflictScan,
+    this.readRenderStats,
+    this.listDraws,
+    this.readDraw,
+    this.listShaders,
+    this.readShaderInfo,
+    this.saveRenderCapture,
+    this.listDebugModes,
+    this.setDebugMode,
   }) : _sessionProvider = sessionProvider;
 
   /// Convenience over a fixed [session] (headless use, tests).
-  EditorToolSurface.of(EditorSession session, {ViewportScreenshot? screenshot})
-    : this(() => session, screenshot: screenshot);
+  EditorToolSurface.of(
+    EditorSession session, {
+    ViewportScreenshot? screenshot,
+    ViewportScreenshot? windowScreenshot,
+  }) : this(
+         () => session,
+         screenshot: screenshot,
+         windowScreenshot: windowScreenshot,
+       );
 
   final EditorSession? Function() _sessionProvider;
 
@@ -197,8 +362,36 @@ class EditorToolSurface {
   /// Captures the live viewport, or null in a headless session.
   final ViewportScreenshot? screenshot;
 
+  /// Captures the whole editor window (viewport plus panels), or null in a
+  /// headless session.
+  final ViewportScreenshot? windowScreenshot;
+
   /// Host-routed mutation, so applied commands reach the host's display.
   final CommandRunner? commandRunner;
+
+  /// Host-routed batch, for the same reason. Null runs on the session.
+  final BatchRunner? batchRunner;
+
+  /// Pushes events to the connected client, set by a transport that can send
+  /// server notifications. Null leaves every subscription poll-only.
+  void Function(String subscription, List<EditorEvent> events)? eventPush;
+
+  /// The subscriptions this connection made.
+  ///
+  /// The bus is shared across every connection and outlives any one of them,
+  /// so a surface that did not make a subscription must not be able to poll
+  /// or cancel it, and one that goes away must not leave its buffers and push
+  /// closures behind. Both follow from owning them here.
+  final Map<String, EventSubscription> _subscriptions = {};
+
+  /// Cancels every subscription this connection made. The transport calls it
+  /// when the client disconnects.
+  void dispose() {
+    for (final subscription in _subscriptions.values) {
+      subscription.cancel();
+    }
+    _subscriptions.clear();
+  }
 
   /// Host-routed undo; returns whether a transaction was undone.
   final Future<bool> Function()? undoRunner;
@@ -239,6 +432,64 @@ class EditorToolSurface {
   /// lifecycle control.
   final DocumentSaver? saveDocument;
 
+  /// Project lifecycle and build/run control; null members hide the
+  /// corresponding tools (a headless session).
+  final ProjectOpener? openProject;
+  final ProjectCloser? closeProject;
+  final ProjectInfo? projectInfo;
+  final BuildConfigurationSelector? selectBuildConfiguration;
+  final ProjectCommandStarter? buildProject;
+  final ProjectCommandStarter? runProject;
+  final ProjectCommandStopper? stopProject;
+  final SessionRestarter? hotRestart;
+  final SessionRestarter? hotReload;
+  final SessionRestarter? reloadScene;
+  final AppStateReader? appState;
+  final ComponentTypeLister? listComponentTypes;
+  final ComponentTypeDescriber? describeComponentType;
+  final ConsoleReader? readConsole;
+  final DeviceLister? listDevices;
+  final DeviceSelector? selectDevice;
+
+  /// Render graph inspection; null in sessions without a live renderer.
+  final RenderGraphCapture? renderGraphCapture;
+
+  /// Remapped image of one captured resource; see [dispatchImage].
+  final RenderGraphImage? renderGraphImage;
+
+  /// Exact float pixel values from a captured resource.
+  final RenderGraphPixel? renderGraphPixel;
+
+  /// The whole-frame non-finite scan.
+  final RenderGraphScan? renderGraphScan;
+
+  /// The depth conflict (z-fighting) probe of the viewport camera.
+  final DepthConflictScan? depthConflictScan;
+
+  /// Steady-state per-frame rendering statistics.
+  final RenderStatsReader? readRenderStats;
+
+  /// Draw calls of the most recent capture.
+  final RenderDrawList? listDraws;
+
+  /// One draw of the most recent capture.
+  final RenderDrawReader? readDraw;
+
+  /// The loaded shader bundles.
+  final ShaderLister? listShaders;
+
+  /// Reflection for one shader entry.
+  final ShaderInfoReader? readShaderInfo;
+
+  /// Writes the most recent capture to disk.
+  final RenderCaptureSaver? saveRenderCapture;
+
+  /// The viewport debug-output registry.
+  final DebugModesList? listDebugModes;
+
+  /// Selects a viewport debug output.
+  final DebugModeSet? setDebugMode;
+
   SceneQuery get _query => session.query;
 
   /// The curated tools an agent is offered up front. The full command set is
@@ -253,6 +504,17 @@ class EditorToolSurface {
         description:
             'Capture the current editor viewport as a PNG image, so you can '
             'see the rendered scene exactly as the user does.',
+        returnsImage: true,
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (windowScreenshot != null)
+      const ToolDefinition(
+        name: 'screenshot_window',
+        description:
+            'Capture the whole editor window as a PNG image, including the '
+            'panels around the viewport (outliner, inspector, asset browser), '
+            'so you can see the editor UI exactly as the user does.',
+        returnsImage: true,
         inputSchema: {'type': 'object', 'properties': {}},
       ),
     if (readCamera != null) ..._cameraTools,
@@ -296,6 +558,182 @@ class EditorToolSurface {
             'path': {
               'type': 'string',
               'description': 'Absolute path for the .fscene file.',
+            },
+          },
+          'additionalProperties': false,
+        },
+      ),
+    if (openProject != null)
+      const ToolDefinition(
+        name: 'open_project',
+        description:
+            'Open a .fproject (or a Flutter project directory, creating a '
+            'default .fproject beside its pubspec.yaml). Independent of the '
+            'open scene. Returns the project info with its build '
+            'configurations.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'path': {
+              'type': 'string',
+              'description':
+                  'Absolute path to a .fproject file or a Flutter project '
+                  'directory.',
+            },
+          },
+          'required': ['path'],
+          'additionalProperties': false,
+        },
+      ),
+    if (closeProject != null)
+      const ToolDefinition(
+        name: 'close_project',
+        description: 'Close the open project (the scene stays open).',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (projectInfo != null)
+      const ToolDefinition(
+        name: 'get_project',
+        description:
+            'The open project (name, root, build configurations, selected '
+            'configuration), or projectOpen false.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (selectBuildConfiguration != null)
+      const ToolDefinition(
+        name: 'select_build_configuration',
+        description: 'Select the project build configuration by id.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'id': {'type': 'string', 'description': 'The configuration id.'},
+          },
+          'required': ['id'],
+          'additionalProperties': false,
+        },
+      ),
+    if (buildProject != null)
+      const ToolDefinition(
+        name: 'build_project',
+        description:
+            'Start the selected configuration\'s build command (streams into '
+            'the console; poll get_console).',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (runProject != null)
+      const ToolDefinition(
+        name: 'run_project',
+        description:
+            'Launch the Play session, an editor-managed flutter run for the '
+            'selected configuration and device. Structured progress streams '
+            'into the console; poll get_app_state for the lifecycle '
+            '(launching/running), then hot_restart/hot_reload/stop_project '
+            'drive it.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (stopProject != null)
+      const ToolDefinition(
+        name: 'stop_project',
+        description: 'Stop the app session started by run_project.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (hotRestart != null)
+      const ToolDefinition(
+        name: 'hot_restart',
+        description:
+            'Hot restart the running app session (debug and profile modes).',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (hotReload != null)
+      const ToolDefinition(
+        name: 'hot_reload',
+        description: 'Hot reload the running app session (debug mode).',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (reloadScene != null)
+      const ToolDefinition(
+        name: 'reload_scene',
+        description:
+            'Ask the running debug session to reload changed scene assets in '
+            'place over the VM service (sub-second; needs source-direct '
+            'loading, which Play sessions launch with). Returns ok false when '
+            'the session cannot, in which case hot_restart is the fallback.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (listComponentTypes != null)
+      const ToolDefinition(
+        name: 'list_component_types',
+        description:
+            'The component types nodes can carry (builtin, package, and '
+            'schema-discovered project types), with docs and provenance. '
+            'Use describe_component_type for a type\'s full property schema.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (describeComponentType != null)
+      const ToolDefinition(
+        name: 'describe_component_type',
+        description:
+            'The full property schema of one component type: property names, '
+            'kinds, defaults, constraints, and docs, as consumed by the '
+            'inspector. Feeds correct addComponent/setComponentProperties '
+            'calls.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'type': {'type': 'string', 'description': 'The component type.'},
+          },
+          'required': ['type'],
+          'additionalProperties': false,
+        },
+      ),
+    if (appState != null)
+      const ToolDefinition(
+        name: 'get_app_state',
+        description:
+            'The app session lifecycle state (idle/launching/running/'
+            'restarting/stopping) plus appId, mode, device, and VM service '
+            'URI when running.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (listDevices != null)
+      const ToolDefinition(
+        name: 'list_devices',
+        description:
+            'Devices reported by the selected Flutter installation (the '
+            'toolbar device dropdown source). Pass refresh true to relist.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'refresh': {'type': 'boolean', 'description': 'Relist devices.'},
+          },
+          'additionalProperties': false,
+        },
+      ),
+    if (selectDevice != null)
+      const ToolDefinition(
+        name: 'select_device',
+        description:
+            'Select the target device by id for the open project (feeds the '
+            'DEVICE and BUILD_TARGET command variables).',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'id': {'type': 'string', 'description': 'The device id.'},
+          },
+          'required': ['id'],
+          'additionalProperties': false,
+        },
+      ),
+    if (readConsole != null)
+      const ToolDefinition(
+        name: 'get_console',
+        description: 'The build/run console tail plus building/running flags.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'tail': {
+              'type': 'integer',
+              'description': 'Lines from the end (default 100).',
             },
           },
           'additionalProperties': false,
@@ -353,6 +791,274 @@ class EditorToolSurface {
           'additionalProperties': false,
         },
       ),
+    if (renderGraphCapture != null) ...[
+      const ToolDefinition(
+        name: 'list_render_passes',
+        description:
+            'Capture the next frame\'s render graph metadata: the executed '
+            'passes in order with CPU timings and the blackboard keys each '
+            'read and wrote, plus every render target\'s format and size. '
+            'No images; use capture_render_graph or get_pass_output for '
+            'those.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+      const ToolDefinition(
+        name: 'capture_render_graph',
+        description:
+            'Capture the next frame\'s render graph with thumbnails, '
+            'refreshing the capture get_pass_output and read_pass_pixel '
+            'read from. Returns the same graph JSON as list_render_passes.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'maxDimension': {
+              'type': 'integer',
+              'description': 'Longest thumbnail edge in pixels (default 256).',
+            },
+          },
+          'additionalProperties': false,
+        },
+      ),
+      const ToolDefinition(
+        name: 'get_pass_output',
+        description:
+            'Render one captured resource (a blackboard key from '
+            'list_render_passes, e.g. "scene_color", "linear_depth") as a '
+            'PNG through the display remap, so you can see any intermediate '
+            'buffer. Non-finite highlighting paints NaN magenta, Inf '
+            'yellow, negative blue.',
+        returnsImage: true,
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'key': {'type': 'string'},
+            'maxDimension': {
+              'type': 'integer',
+              'description': 'Longest output edge (default full size).',
+            },
+            'rangeMin': {'type': 'number'},
+            'rangeMax': {'type': 'number'},
+            'channel': {
+              'type': 'string',
+              'description': 'r, g, b, or a for single-channel grayscale.',
+            },
+            'highlightNonFinite': {'type': 'boolean'},
+          },
+          'required': ['key'],
+          'additionalProperties': false,
+        },
+      ),
+      const ToolDefinition(
+        name: 'read_pass_pixel',
+        description:
+            'Read one pixel\'s exact float RGBA values from a captured '
+            'resource, including NaN/Inf flags. Coordinates are texels from '
+            'the top-left of the full-resolution target.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'key': {'type': 'string'},
+            'x': {'type': 'integer'},
+            'y': {'type': 'integer'},
+          },
+          'required': ['key', 'x', 'y'],
+          'additionalProperties': false,
+        },
+      ),
+      const ToolDefinition(
+        name: 'scan_for_nans',
+        description:
+            'Capture a frame and scan every float render target for '
+            'NaN/Inf, in pass execution order. The first offending pass is '
+            'where non-finite values originate; everything downstream is '
+            'contamination.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    ],
+    if (depthConflictScan != null)
+      const ToolDefinition(
+        name: 'scan_for_depth_conflicts',
+        description:
+            'Probe the viewport camera for surfaces that trade pixels as the '
+            'camera moves (z-fighting) and list each pair of nodes with the '
+            'pixels they trade and the distance, plus faces that overlap in '
+            'one plane. Drive conflicts to empty: separate or abut the '
+            'surfaces, or give an overlay a higher Material.depthLayer.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'width': {
+              'type': 'integer',
+              'description': 'Probe width in pixels (default 960).',
+            },
+            'height': {
+              'type': 'integer',
+              'description': 'Probe height in pixels (default 540).',
+            },
+            'limit': {
+              'type': 'integer',
+              'description': 'Most pairs to list (default 20).',
+            },
+          },
+          'additionalProperties': false,
+        },
+      ),
+    if (readRenderStats != null)
+      const ToolDefinition(
+        name: 'get_render_stats',
+        description:
+            'Return the last rendered frame\'s counters (draws, instances, '
+            'vertices, culling, batching, pipeline traffic) broken down by '
+            'view and pass, with CPU times. Always on, no capture needed.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'frames': {
+              'type': 'integer',
+              'description':
+                  'Also return this many recent frames of history '
+                  '(default 0).',
+            },
+          },
+          'additionalProperties': false,
+        },
+      ),
+    if (listDraws != null)
+      const ToolDefinition(
+        name: 'list_draws',
+        description:
+            'List the draw calls of the most recent capture (capturing one '
+            'first when there is none), with node paths, materials, shader '
+            'names, and batching, plus a per-pass tally of why items were '
+            'skipped.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'pass': {
+              'type': ['string', 'integer'],
+              'description': 'Only draws in this pass name or index.',
+            },
+            'phase': {
+              'type': 'string',
+              'description': 'Only draws in this draw phase.',
+            },
+            'node': {
+              'type': 'string',
+              'description': 'Substring match on the node path.',
+            },
+            'material': {
+              'type': 'string',
+              'description': 'Substring match on the material type or source.',
+            },
+            'includeUniforms': {
+              'type': 'boolean',
+              'description': 'Include decoded uniform values (default false).',
+            },
+            'offset': {'type': 'integer'},
+            'limit': {
+              'type': 'integer',
+              'description': 'Draws to return (default 200).',
+            },
+          },
+          'additionalProperties': false,
+        },
+      ),
+    if (readDraw != null)
+      const ToolDefinition(
+        name: 'get_draw',
+        description:
+            'Return one draw of the most recent capture with its decoded '
+            'uniform blocks and shader names. Address it by the pass name or '
+            'index and the draw order from list_draws.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'pass': {
+              'type': ['string', 'integer'],
+            },
+            'order': {'type': 'integer'},
+          },
+          'required': ['pass', 'order'],
+          'additionalProperties': false,
+        },
+      ),
+    if (listShaders != null)
+      const ToolDefinition(
+        name: 'list_shaders',
+        description:
+            'List every loaded shader bundle and its entries, with each '
+            'entry\'s stage, compiled backends, uniform block names, and '
+            'texture names.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+    if (readShaderInfo != null)
+      const ToolDefinition(
+        name: 'get_shader_info',
+        description:
+            'Return one shader entry\'s reflection by name (inputs, uniform '
+            'blocks with field offsets, textures), optionally with the '
+            'compiled source. SPIR-V comes back base64.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'name': {'type': 'string'},
+            'backend': {
+              'type': 'string',
+              'description':
+                  'metalIos, metalDesktop, openglEs, openglDesktop, or '
+                  'vulkan (default the running platform\'s).',
+            },
+            'includeSource': {'type': 'boolean'},
+          },
+          'required': ['name'],
+          'additionalProperties': false,
+        },
+      ),
+    if (saveRenderCapture != null)
+      const ToolDefinition(
+        name: 'save_render_graph_capture',
+        description:
+            'Write the most recent capture (capturing one first when there '
+            'is none) to a JSON file, including every draw, uniform block, '
+            'and resource image, for offline inspection.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'path': {'type': 'string'},
+            'includeImages': {
+              'type': 'boolean',
+              'description': 'Embed resource PNGs (default true).',
+            },
+          },
+          'required': ['path'],
+          'additionalProperties': false,
+        },
+      ),
+    if (listDebugModes != null) ...[
+      const ToolDefinition(
+        name: 'list_viewport_debug_modes',
+        description:
+            'List the viewport debug outputs (final output, HDR color, '
+            'linear depth, normals, AO, shadow atlas, ...) and which is '
+            'active.',
+        inputSchema: {'type': 'object', 'properties': {}},
+      ),
+      const ToolDefinition(
+        name: 'set_viewport_debug_mode',
+        description:
+            'Render one debug output full-viewport instead of the final '
+            'image (pair with screenshot_viewport to eyeball any buffer). '
+            'Set "final" to restore normal rendering.',
+        inputSchema: {
+          'type': 'object',
+          'properties': {
+            'mode': {'type': 'string'},
+          },
+          'required': ['mode'],
+          'additionalProperties': false,
+        },
+      ),
+    ],
   ];
 
   static const List<ToolDefinition> _cameraTools = [
@@ -502,6 +1208,129 @@ class EditorToolSurface {
       },
     ),
     ToolDefinition(
+      name: 'run_commands',
+      description:
+          'Run many commands in order as ONE undoable step. Name a call with '
+          '"as" and later calls reference what it created as "\$name" '
+          'wherever an id goes, so a payload and the geometry over it are one '
+          'batch. Nothing is kept unless every call succeeds. Takes document '
+          'and selection commands only. Use this instead of repeated '
+          'run_command whenever you are making more than a couple of edits.',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'commands': {
+            'type': 'array',
+            'description': 'The calls, in order.',
+            'items': {
+              'type': 'object',
+              'properties': {
+                'command': {'type': 'string'},
+                'params': {'type': 'object'},
+                'as': {
+                  'type': 'string',
+                  'description':
+                      'Name what this call creates, so a later call can '
+                      'reference it as "\$name" wherever an id goes.',
+                },
+              },
+              'required': ['command'],
+            },
+          },
+          'name': {
+            'type': 'string',
+            'description': 'The label the undo history shows for the step.',
+          },
+        },
+        'required': ['commands'],
+        'additionalProperties': false,
+      },
+    ),
+    ToolDefinition(
+      name: 'search_queries',
+      description:
+          'Search the read surface by name, category, or words in the '
+          'description. Returns each match with its argument schema, ready to '
+          'pass to run_query.',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'query': {
+            'type': 'string',
+            'description': 'Substring to match, or empty for every query.',
+          },
+        },
+      },
+    ),
+    ToolDefinition(
+      name: 'run_query',
+      description:
+          'Read the document through a named query. Queries answer in bulk '
+          '(a whole subtree, a whole resource, a whole payload), so prefer '
+          'one query over many small reads. Binary comes back base64-encoded '
+          'under "blobs".',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'query': {'type': 'string'},
+          'params': {'type': 'object'},
+        },
+        'required': ['query'],
+        'additionalProperties': false,
+      },
+    ),
+    ToolDefinition(
+      name: 'subscribe_events',
+      description:
+          'Subscribe to editor events. Returns a subscription id to pass to '
+          'poll_events. Events are coalesced, so a batch of a thousand edits '
+          'is one notification.',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'types': {
+            'type': 'array',
+            'description': 'Event names; omit for every event.',
+            'items': {'type': 'string'},
+          },
+        },
+        'additionalProperties': false,
+      },
+    ),
+    ToolDefinition(
+      name: 'poll_events',
+      description:
+          'Drain the events buffered for a subscription, oldest first. '
+          'Reports how many were dropped when a client fell far behind.',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'subscription': {'type': 'string'},
+        },
+        'required': ['subscription'],
+        'additionalProperties': false,
+      },
+    ),
+    ToolDefinition(
+      name: 'unsubscribe_events',
+      description: 'Cancel a subscription and release what it buffered.',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'subscription': {'type': 'string'},
+        },
+        'required': ['subscription'],
+        'additionalProperties': false,
+      },
+    ),
+    ToolDefinition(
+      name: 'get_protocol_info',
+      description:
+          'The protocol version this editor speaks, what it can do, and the '
+          'event names it emits. Ask before assuming a capability is here.',
+      inputSchema: {'type': 'object', 'properties': {}},
+    ),
+    ToolDefinition(
       name: 'list_resources',
       description:
           'List every resource in the document (geometries, materials, '
@@ -527,20 +1356,29 @@ class EditorToolSurface {
     String tool,
     Map<String, Object?> args,
   ) async {
+    // TODO(query-parity): get_node still assembles its own answer, because it
+    // mixes in world bounds only the host can compute. Give queries a host
+    // seam and it collapses onto getResource and nodeSubtree like the rest.
     switch (tool) {
       case 'describe_scene':
         return {
-          'roots': [for (final n in _query.roots) _nodeTree(n)],
+          'roots': [
+            for (final node in session.ask('nodeSubtree').body['nodes'] as List)
+              _compactTree(node as Map<String, Object?>),
+          ],
         };
       case 'get_node':
         return _nodeDetail(_resolve(_requireRef(args)));
       case 'get_selection':
         return _selectionResult();
       case 'select_node':
-        session.selection.selectOnly(_resolve(_requireRef(args)).id);
+        // Through the command, so this tool and a script take one path.
+        await _invoke('selectNodes', {
+          'nodeIds': [_resolve(_requireRef(args)).id.toToken()],
+        });
         return _selectionResult();
       case 'clear_selection':
-        session.selection.clear();
+        await _invoke('clearSelection', const {});
         return _selectionResult();
       case 'new_document':
         final creator = newDocument;
@@ -575,6 +1413,147 @@ class EditorToolSurface {
         } on FormatException catch (e) {
           throw ToolError(e.message);
         }
+      case 'open_project':
+        final opener = openProject;
+        if (opener == null) {
+          throw const ToolError('No project control in this session');
+        }
+        final projectPath = args['path'];
+        if (projectPath is! String || projectPath.isEmpty) {
+          throw const ToolError('open_project needs a string "path"');
+        }
+        try {
+          return await opener(projectPath);
+        } on FormatException catch (e) {
+          throw ToolError(e.message);
+        }
+      case 'close_project':
+        final closer = closeProject;
+        if (closer == null) {
+          throw const ToolError('No project control in this session');
+        }
+        await closer();
+        return {'ok': true};
+      case 'get_project':
+        final info = projectInfo;
+        if (info == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return info() ?? {'projectOpen': false};
+      case 'select_build_configuration':
+        final selector = selectBuildConfiguration;
+        if (selector == null) {
+          throw const ToolError('No project control in this session');
+        }
+        final id = args['id'];
+        if (id is! String || id.isEmpty) {
+          throw const ToolError(
+            'select_build_configuration needs a string "id"',
+          );
+        }
+        try {
+          await selector(id);
+        } on FormatException catch (e) {
+          throw ToolError(e.message);
+        }
+        return {'ok': true};
+      case 'build_project':
+        final builder = buildProject;
+        if (builder == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return {'ok': true, 'started': await builder()};
+      case 'run_project':
+        final startRunner = runProject;
+        if (startRunner == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return {'ok': true, 'started': await startRunner()};
+      case 'stop_project':
+        final stopper = stopProject;
+        if (stopper == null) {
+          throw const ToolError('No project control in this session');
+        }
+        await stopper();
+        return {'ok': true};
+      case 'hot_restart':
+        final restarter = hotRestart;
+        if (restarter == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return {'ok': await restarter()};
+      case 'hot_reload':
+        final reloader = hotReload;
+        if (reloader == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return {'ok': await reloader()};
+      case 'reload_scene':
+        final sceneReloader = reloadScene;
+        if (sceneReloader == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return {'ok': await sceneReloader()};
+      case 'list_component_types':
+        final lister = listComponentTypes;
+        if (lister == null) {
+          throw const ToolError('No component registry in this session');
+        }
+        return {'types': lister()};
+      case 'describe_component_type':
+        final describer = describeComponentType;
+        if (describer == null) {
+          throw const ToolError('No component registry in this session');
+        }
+        final typeName = args['type'];
+        if (typeName is! String || typeName.isEmpty) {
+          throw const ToolError(
+            'describe_component_type needs a string "type"',
+          );
+        }
+        final schema = describer(typeName);
+        if (schema == null) {
+          throw ToolError('Unknown component type: $typeName');
+        }
+        return schema;
+      case 'get_app_state':
+        final stateReader = appState;
+        if (stateReader == null) {
+          throw const ToolError('No project control in this session');
+        }
+        return stateReader();
+      case 'list_devices':
+        final lister = listDevices;
+        if (lister == null) {
+          throw const ToolError('No project control in this session');
+        }
+        try {
+          return await lister(refresh: args['refresh'] == true);
+        } on FormatException catch (e) {
+          throw ToolError(e.message);
+        }
+      case 'select_device':
+        final deviceSelector = selectDevice;
+        if (deviceSelector == null) {
+          throw const ToolError('No project control in this session');
+        }
+        final deviceId = args['id'];
+        if (deviceId is! String || deviceId.isEmpty) {
+          throw const ToolError('select_device needs a string "id"');
+        }
+        try {
+          await deviceSelector(deviceId);
+        } on FormatException catch (e) {
+          throw ToolError(e.message);
+        }
+        return {'ok': true};
+      case 'get_console':
+        final reader = readConsole;
+        if (reader == null) {
+          throw const ToolError('No project control in this session');
+        }
+        final tail = args['tail'];
+        return reader(tail is num ? tail.toInt() : 100);
       case 'import_environment':
         final envImporter = importEnvironment;
         if (envImporter == null) {
@@ -622,6 +1601,30 @@ class EditorToolSurface {
         return {'commands': _searchCommands(args['query'] as String? ?? '')};
       case 'run_command':
         return _runCommand(args);
+      case 'run_commands':
+        return _runCommands(args);
+      case 'search_queries':
+        return {'queries': _searchQueries(args['query'] as String? ?? '')};
+      case 'run_query':
+        return _runQuery(args);
+      case 'subscribe_events':
+        return _subscribeEvents(args);
+      case 'poll_events':
+        return _pollEvents(args);
+      case 'unsubscribe_events':
+        return _unsubscribeEvents(args);
+      case 'get_protocol_info':
+        // Answered without a document, since a client asks what this build
+        // speaks before it decides what to open.
+        final open = _sessionProvider();
+        return {
+          'version': EditorProtocol.version,
+          'capabilities': EditorProtocol.capabilities,
+          'events': EditorEventType.all,
+          'documentOpen': open != null,
+          if (open != null) 'commandCount': open.registry.all.length,
+          if (open != null) 'queryCount': open.queries.all.length,
+        };
       case 'undo':
         final undone = await (undoRunner?.call() ?? Future.value(_undoHere()));
         return {'undone': undone, 'canUndo': session.history.canUndo};
@@ -629,12 +1632,7 @@ class EditorToolSurface {
         final redone = await (redoRunner?.call() ?? Future.value(_redoHere()));
         return {'redone': redone, 'canRedo': session.history.canRedo};
       case 'list_resources':
-        return {
-          'resources': [
-            for (final entry in session.document.resources.entries)
-              {'id': entry.key.toToken(), 'kind': _resourceKind(entry.value)},
-          ],
-        };
+        return session.ask('listResources').body;
       case 'get_viewport_camera':
         return _cameraResult();
       case 'set_viewport_camera':
@@ -666,9 +1664,149 @@ class EditorToolSurface {
           );
         }
         return _cameraResult();
-      case 'screenshot_viewport':
-        throw const ToolError(
-          'screenshot_viewport is asynchronous; call capture() instead of '
+      case 'list_render_passes':
+        final capture = renderGraphCapture;
+        if (capture == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        return capture(thumbnails: false);
+      case 'capture_render_graph':
+        final capture = renderGraphCapture;
+        if (capture == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        return capture(
+          thumbnails: true,
+          maxDimension: _optionalInt(args, 'maxDimension'),
+        );
+      case 'read_pass_pixel':
+        final reader = renderGraphPixel;
+        if (reader == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        final key = args['key'];
+        final x = args['x'];
+        final y = args['y'];
+        if (key is! String || x is! num || y is! num) {
+          throw const ToolError('read_pass_pixel needs key, x, and y');
+        }
+        return reader(key, x.toInt(), y.toInt());
+      case 'scan_for_nans':
+        final scanner = renderGraphScan;
+        if (scanner == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        return scanner();
+      case 'scan_for_depth_conflicts':
+        final scanner = depthConflictScan;
+        if (scanner == null) {
+          throw const ToolError('No live renderer in this session');
+        }
+        final options = <String, Object?>{};
+        for (final name in ['width', 'height', 'limit']) {
+          final value = _optionalInt(args, name);
+          if (value == null) continue;
+          if (value <= 0) throw ToolError('$name must be positive');
+          options[name] = value;
+        }
+        return scanner(options);
+      case 'get_render_stats':
+        final reader = readRenderStats;
+        if (reader == null) {
+          throw const ToolError('No render statistics in this session');
+        }
+        return reader(_optionalInt(args, 'frames') ?? 0);
+      case 'list_draws':
+        final lister = listDraws;
+        if (lister == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        _requirePassRef(args, required: false);
+        for (final name in ['phase', 'node', 'material']) {
+          if (args[name] is! String?) {
+            throw ToolError('$name must be a string');
+          }
+        }
+        if (args['includeUniforms'] is! bool?) {
+          throw const ToolError('includeUniforms must be a boolean');
+        }
+        _optionalInt(args, 'offset');
+        _optionalInt(args, 'limit');
+        return lister(args);
+      case 'get_draw':
+        final reader = readDraw;
+        if (reader == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        final pass = _requirePassRef(args, required: true)!;
+        final order = args['order'];
+        if (order is! num) {
+          throw const ToolError('get_draw needs an order');
+        }
+        return reader(pass, order.toInt());
+      case 'list_shaders':
+        final lister = listShaders;
+        if (lister == null) {
+          throw const ToolError('No shader reflection in this session');
+        }
+        return lister();
+      case 'get_shader_info':
+        final reader = readShaderInfo;
+        if (reader == null) {
+          throw const ToolError('No shader reflection in this session');
+        }
+        final name = args['name'];
+        if (name is! String) {
+          throw const ToolError('get_shader_info needs a shader name');
+        }
+        final backend = args['backend'];
+        if (backend is! String?) {
+          throw const ToolError('backend must be a string');
+        }
+        final includeSource = args['includeSource'];
+        if (includeSource is! bool?) {
+          throw const ToolError('includeSource must be a boolean');
+        }
+        return reader(
+          name,
+          backend: backend,
+          includeSource: includeSource ?? false,
+        );
+      case 'save_render_graph_capture':
+        final saver = saveRenderCapture;
+        if (saver == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        final path = args['path'];
+        if (path is! String || path.isEmpty) {
+          throw const ToolError('save_render_graph_capture needs a path');
+        }
+        final includeImages = args['includeImages'];
+        if (includeImages is! bool?) {
+          throw const ToolError('includeImages must be a boolean');
+        }
+        return saver(path, includeImages: includeImages ?? true);
+      case 'list_viewport_debug_modes':
+        final lister = listDebugModes;
+        if (lister == null) {
+          throw const ToolError('No viewport debug modes in this session');
+        }
+        return {'modes': lister()};
+      case 'set_viewport_debug_mode':
+        final setter = setDebugMode;
+        final lister = listDebugModes;
+        if (setter == null || lister == null) {
+          throw const ToolError('No viewport debug modes in this session');
+        }
+        final mode = args['mode'];
+        if (mode is! String) {
+          throw const ToolError('set_viewport_debug_mode needs a mode id');
+        }
+        await setter(mode);
+        return {'ok': true, 'modes': lister()};
+      case 'screenshot_viewport' || 'screenshot_window' || 'get_pass_output':
+        throw ToolError(
+          '$tool returns image content; call dispatchImage() instead of '
           'dispatch()',
         );
       default:
@@ -676,16 +1814,97 @@ class EditorToolSurface {
     }
   }
 
+  /// Dispatches an image-returning tool (see [ToolDefinition.returnsImage]),
+  /// returning `{mimeType, width, height, base64}`.
+  Future<Map<String, Object?>> dispatchImage(
+    String tool,
+    Map<String, Object?> args,
+  ) async {
+    switch (tool) {
+      case 'screenshot_viewport':
+        return capture();
+      case 'screenshot_window':
+        return captureWindow();
+      case 'get_pass_output':
+        final fetch = renderGraphImage;
+        if (fetch == null) {
+          throw const ToolError('No render graph capture in this session');
+        }
+        final key = args['key'];
+        if (key is! String) {
+          throw const ToolError('get_pass_output needs a resource key');
+        }
+        // Tools register with schema validation off (the surface owns its
+        // errors), so mistyped options must become ToolErrors here rather
+        // than escaping as TypeErrors from the host callback.
+        _optionalInt(args, 'maxDimension');
+        _optionalNum(args, 'rangeMin');
+        _optionalNum(args, 'rangeMax');
+        if (args['channel'] is! String?) {
+          throw const ToolError('channel must be a string (r, g, b, or a)');
+        }
+        if (args['highlightNonFinite'] is! bool?) {
+          throw const ToolError('highlightNonFinite must be a boolean');
+        }
+        final shot = await fetch(key, args);
+        return {
+          'mimeType': 'image/png',
+          'width': shot.width,
+          'height': shot.height,
+          'base64': base64Encode(shot.pngBytes),
+        };
+      default:
+        throw ToolError('$tool does not return image content');
+    }
+  }
+
+  // A pass is addressed by name or index, so both types pass through.
+  static Object? _requirePassRef(
+    Map<String, Object?> args, {
+    required bool required,
+  }) {
+    final pass = args['pass'];
+    if (pass == null) {
+      if (!required) return null;
+      throw const ToolError('A pass name or index is required');
+    }
+    if (pass is String) return pass;
+    if (pass is num) return pass.toInt();
+    throw const ToolError('pass must be a pass name or index');
+  }
+
+  static int? _optionalInt(Map<String, Object?> args, String name) {
+    final value = args[name];
+    if (value == null) return null;
+    if (value is! num) throw ToolError('$name must be a number');
+    return value.toInt();
+  }
+
+  static num? _optionalNum(Map<String, Object?> args, String name) {
+    final value = args[name];
+    if (value == null) return null;
+    if (value is! num) throw ToolError('$name must be a number');
+    return value;
+  }
+
   /// Captures the viewport as a base64 PNG, for the `screenshot_viewport`
   /// tool. Throws a [ToolError] in a headless session (no [screenshot]
   /// provider). Asynchronous because image encoding is, so it sits beside
   /// the synchronous [dispatch] rather than inside it.
-  Future<Map<String, Object?>> capture() async {
-    final provider = screenshot;
+  Future<Map<String, Object?>> capture() =>
+      _captureWith(screenshot, 'viewport');
+
+  /// Captures the whole editor window as a base64 PNG, for the
+  /// `screenshot_window` tool. See [capture].
+  Future<Map<String, Object?>> captureWindow() =>
+      _captureWith(windowScreenshot, 'window');
+
+  Future<Map<String, Object?>> _captureWith(
+    ViewportScreenshot? provider,
+    String what,
+  ) async {
     if (provider == null) {
-      throw const ToolError(
-        'No viewport is available to screenshot in this session',
-      );
+      throw ToolError('No $what is available to screenshot in this session');
     }
     final shot = await provider();
     return {
@@ -717,17 +1936,184 @@ class EditorToolSurface {
     ];
   }
 
+  List<Map<String, Object?>> _searchQueries(String query) {
+    final q = query.toLowerCase();
+    bool matches(QueryEntry e) =>
+        q.isEmpty ||
+        e.name.toLowerCase().contains(q) ||
+        e.category.toLowerCase().contains(q) ||
+        e.doc.toLowerCase().contains(q);
+    return [
+      for (final entry in session.queries.all)
+        if (matches(entry))
+          {
+            'name': entry.name,
+            'category': entry.category,
+            'description': entry.doc,
+            'inputSchema': querySchema(entry)['inputSchema'],
+          },
+    ];
+  }
+
+  Map<String, Object?> _runQuery(Map<String, Object?> args) {
+    final name = args['query'];
+    if (name is! String || name.isEmpty) {
+      throw const ToolError('run_query needs a string "query"');
+    }
+    final params =
+        (args['params'] as Map?)?.cast<String, Object?>() ?? const {};
+    final QueryResult result;
+    try {
+      result = session.ask(name, params);
+    } on QueryException catch (e) {
+      throw ToolError(e.message);
+    } on ArgumentError catch (e) {
+      throw ToolError('${e.message}');
+    }
+    // JSON-RPC cannot frame binary, so blobs ride in the body as base64, the
+    // fallback the protocol declares. A transport that can frame them sends
+    // the same blobs beside the body instead, with the body unchanged.
+    return {
+      ...result.body,
+      if (result.blobs.isNotEmpty)
+        'blobs': {
+          for (final blob in result.blobs)
+            blob.id: {
+              'mimeType': blob.mimeType,
+              'byteCount': blob.bytes.lengthInBytes,
+              'base64': base64Encode(blob.bytes),
+            },
+        },
+    };
+  }
+
+  Future<Map<String, Object?>> _runCommands(Map<String, Object?> args) async {
+    final entries = args['commands'];
+    if (entries is! List) {
+      throw const ToolError('run_commands needs a "commands" array');
+    }
+    if (entries.isEmpty) {
+      throw const ToolError('run_commands needs at least one command');
+    }
+    final calls = <CommandCall>[];
+    for (final entry in entries) {
+      if (entry is! Map) {
+        throw const ToolError('Every entry in "commands" must be an object');
+      }
+      try {
+        calls.add(CommandCall.fromJson(entry.cast<String, Object?>()));
+      } on CommandException catch (e) {
+        throw ToolError(e.message);
+      }
+    }
+    final name = args['name'];
+    final label = name is String && name.isNotEmpty ? name : null;
+    final bindings = <String, LocalId>{};
+    final runner = batchRunner;
+    // Caught around both paths, since a host-routed batch throws the same
+    // failure and a client should read it, not a stack trace.
+    final Transaction transaction;
+    try {
+      transaction = runner != null
+          ? await runner(calls, label, bindings)
+          : session.runAll(
+              calls,
+              name: label ?? 'Batch edit',
+              bindings: bindings,
+            );
+    } on BatchException catch (e) {
+      throw ToolError(e.message);
+    } on CommandException catch (e) {
+      throw ToolError(e.message);
+    }
+    return {
+      'ok': true,
+      'applied': transaction.name,
+      'commandCount': calls.length,
+      'recordCount': transaction.records.length,
+      'noOp': transaction.isEmpty,
+      'canUndo': session.history.canUndo,
+      'created': _createdIn(transaction),
+      if (bindings.isNotEmpty)
+        'bindings': {
+          for (final entry in bindings.entries)
+            entry.key: entry.value.toToken(),
+        },
+    };
+  }
+
+  Map<String, Object?> _subscribeEvents(Map<String, Object?> args) {
+    final types = args['types'];
+    final wanted = <String>[];
+    if (types == null) {
+      wanted.addAll(EditorEventType.all);
+    } else if (types is List) {
+      for (final type in types) {
+        if (type is! String) {
+          throw const ToolError('"types" must be an array of event names');
+        }
+        wanted.add(type);
+      }
+    } else {
+      throw const ToolError('"types" must be an array of event names');
+    }
+    try {
+      // The closure names the subscription it belongs to, which only exists
+      // once subscribe returns; nothing can fire before then.
+      late final EventSubscription subscription;
+      subscription = session.events.subscribe(
+        wanted,
+        onEvents: (events) => eventPush?.call(subscription.id, events),
+      );
+      _subscriptions[subscription.id] = subscription;
+      return {
+        'subscription': subscription.id,
+        'types': subscription.types.toList(),
+        'pushed': eventPush != null,
+      };
+    } on ArgumentError catch (e) {
+      throw ToolError('${e.message}');
+    }
+  }
+
+  EventSubscription _requireSubscription(Map<String, Object?> args) {
+    final id = args['subscription'];
+    if (id is! String || id.isEmpty) {
+      throw const ToolError('Expected a "subscription" id');
+    }
+    // Looked up among this connection's own, so one client cannot reach
+    // another's by guessing an id.
+    final subscription = _subscriptions[id];
+    if (subscription == null) {
+      throw ToolError(
+        'No subscription "$id" on this connection; it may have been '
+        'cancelled, or it belongs to another client',
+      );
+    }
+    return subscription;
+  }
+
+  Map<String, Object?> _pollEvents(Map<String, Object?> args) {
+    final subscription = _requireSubscription(args);
+    // Deliver whatever this turn produced before draining, so a client that
+    // edits and immediately polls does not have to poll twice.
+    session.events.flush();
+    final drained = subscription.drain();
+    return {
+      'events': [for (final event in drained.events) event.toJson()],
+      'dropped': drained.dropped,
+    };
+  }
+
+  Map<String, Object?> _unsubscribeEvents(Map<String, Object?> args) {
+    final subscription = _requireSubscription(args)..cancel();
+    _subscriptions.remove(subscription.id);
+    return {'ok': true};
+  }
+
   bool _undoHere() => session.undo();
 
   bool _redoHere() => session.redo();
-
-  String _resourceKind(ResourceSpec spec) => switch (spec) {
-    GeometryResource() => 'geometry',
-    TextureResource() => 'texture',
-    RenderTextureResource() => 'renderTexture',
-    MaterialResource() => 'material',
-    EnvironmentResource() => 'environment',
-  };
 
   ViewportCameraPose _requireCamera() {
     final pose = readCamera?.call();
@@ -748,6 +2134,18 @@ class EditorToolSurface {
     };
   }
 
+  /// Runs [command] the way `run_command` does, so tools that wrap a command
+  /// cannot drift from it.
+  Future<void> _invoke(String command, Map<String, Object?> params) async {
+    try {
+      commandRunner != null
+          ? await commandRunner!(command, params)
+          : session.run(command, params);
+    } on CommandException catch (e) {
+      throw ToolError(e.message);
+    }
+  }
+
   Future<Map<String, Object?>> _runCommand(Map<String, Object?> args) async {
     final command = args['command'];
     if (command is! String) {
@@ -762,6 +2160,17 @@ class EditorToolSurface {
       );
     }
     try {
+      final entry = session.registry.lookup(command);
+      if (entry != null && entry.kind == CommandKind.application) {
+        // Asynchronous, and outside the document, so it reports what it did
+        // rather than a transaction.
+        await session.invoke(command, params);
+        return {
+          'ok': true,
+          'applied': command,
+          'canUndo': session.history.canUndo,
+        };
+      }
       final transaction = commandRunner != null
           ? await commandRunner!(command, params)
           : session.run(command, params);
@@ -816,6 +2225,12 @@ class EditorToolSurface {
           AnimationChange(value: final n),
         ) =>
           ('animation', o == null, n != null),
+        (
+          ChangeSlot.poolPayload,
+          PayloadChange(value: final o),
+          PayloadChange(value: final n),
+        ) =>
+          ('payload', o == null, n != null),
         _ => ('', false, false),
       };
       if (wasAbsent && isPresent) {
@@ -835,13 +2250,20 @@ class EditorToolSurface {
     'selected': [for (final id in session.selection.ids) id.toToken()],
   };
 
-  Map<String, Object?> _nodeTree(NodeSpec node) => {
-    'id': node.id.toToken(),
-    'path': _query.namePathOf(node.id),
-    'name': node.name,
-    'components': [for (final c in node.components) c.type],
+  /// The compact tree an agent reads first, projected from the `nodeSubtree`
+  /// query so both describe the same data. Component types only, since the
+  /// whole point of this view is to be small enough to take in at once.
+  Map<String, Object?> _compactTree(Map<String, Object?> node) => {
+    'id': node['id'],
+    'path': node['path'],
+    'name': node['name'],
+    'components': [
+      for (final component in node['components'] as List)
+        (component as Map)['type'],
+    ],
     'children': [
-      for (final child in _query.childrenOf(node.id)) _nodeTree(child),
+      for (final child in (node['children'] as List? ?? const []))
+        _compactTree(child as Map<String, Object?>),
     ],
   };
 
@@ -865,8 +2287,11 @@ class EditorToolSurface {
           'type': c.type,
           'properties': {
             for (final entry in c.properties.entries)
-              entry.key: _propertyJson(entry.value),
+              entry.key: propertyValueToJson(entry.value),
           },
+          // Declared kinds for the carried properties, when the type's
+          // schema is known (see describe_component_type for the full one).
+          if (_componentKinds(c) case final kinds?) 'kinds': kinds,
         },
     ],
     'children': [
@@ -876,6 +2301,22 @@ class EditorToolSurface {
   };
 
   // --- helpers ------------------------------------------------------------
+
+  Map<String, Object?>? _componentKinds(ComponentSpec component) {
+    final schema = describeComponentType?.call(component.type);
+    if (schema == null) return null;
+    final kinds = <String, Object?>{};
+    if (schema['properties'] is List) {
+      for (final def in schema['properties'] as List) {
+        if (def is! Map) continue;
+        final name = def['name'];
+        if (name is String && component.properties.containsKey(name)) {
+          kinds[name] = def['kind'];
+        }
+      }
+    }
+    return kinds.isEmpty ? null : kinds;
+  }
 
   String _requireRef(Map<String, Object?> args) {
     final ref = args['ref'];
@@ -912,38 +2353,6 @@ class EditorToolSurface {
       'scale': _vec3(t.scale),
     },
     MatrixTransform m => {'matrix': m.matrix.storage.toList()},
-  };
-
-  Object? _propertyJson(PropertyValue value) => switch (value) {
-    BoolValue v => v.value,
-    IntValue v => v.value,
-    DoubleValue v => v.value,
-    StringValue v => v.value,
-    Vec2Value v => {'x': v.value.x, 'y': v.value.y},
-    Vec3Value v => {'x': v.value.x, 'y': v.value.y, 'z': v.value.z},
-    Vec4Value v => {
-      'x': v.value.x,
-      'y': v.value.y,
-      'z': v.value.z,
-      'w': v.value.w,
-    },
-    QuaternionValue v => {
-      '\$quat': {
-        'x': v.value.x,
-        'y': v.value.y,
-        'z': v.value.z,
-        'w': v.value.w,
-      },
-    },
-    Matrix4Value v => v.value.storage.toList(),
-    ColorValue v => {'r': v.r, 'g': v.g, 'b': v.b, 'a': v.a},
-    ResourceRefValue v => {'\$resource': v.id.toToken()},
-    NodeRefValue v => {'\$node': v.id.toToken()},
-    ListValue v => [for (final e in v.values) _propertyJson(e)],
-    MapValue v => {
-      for (final entry in v.values.entries)
-        entry.key: _propertyJson(entry.value),
-    },
   };
 
   Map<String, Object?> _vec3(Vector3 v) => {'x': v.x, 'y': v.y, 'z': v.z};

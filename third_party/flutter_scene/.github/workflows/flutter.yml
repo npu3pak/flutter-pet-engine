@@ -5,6 +5,19 @@ on:
     branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
+  # Manual runs can pick a Flutter channel. Dispatching on the stable branch
+  # defaults to the stable channel, so it runs the whole suite against the
+  # latest Flutter stable without needing any input.
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Flutter channel (empty picks stable on the stable branch, master elsewhere)"
+        required: false
+        default: ""
+
+env:
+  FLUTTER_DART_DATA_ASSETS: "true"
+  FLUTTER_CHANNEL: ${{ inputs.channel || (github.ref_name == 'stable' && 'stable' || 'master') }}
 
 jobs:
   lint:
@@ -15,17 +28,52 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: master
+          channel: ${{ env.FLUTTER_CHANNEL }}
       - run: dart --version
       - run: flutter --version
       - name: Resolve workspace dependencies
         run: flutter pub get
       - name: Enable asset building
-        run: flutter config --enable-native-assets
+        run: flutter config --enable-native-assets --enable-dart-data-assets
+      # The editor UI is written in the 3.47 stable windowing names. Master
+      # renamed that API and re-exports ScrollCacheExtent, so a master run
+      # patches the three affected files first and reverses it afterwards.
+      # Both channels analyze the whole workspace either way.
+      - name: Rename windowing API for master
+        if: env.FLUTTER_CHANNEL == 'master'
+        run: git apply apps/flutter_scene_editor_app/tool/patches/window_names_master.patch
+
       - name: Lint analysis
-        run: dart analyze packages examples
+        run: dart analyze packages examples apps
+
+      - name: Restore windowing API names
+        if: always() && env.FLUTTER_CHANNEL == 'master'
+        run: git apply -R apps/flutter_scene_editor_app/tool/patches/window_names_master.patch
+
       - name: Dart format
         run: dart format --output none --set-exit-if-changed $(find . -name '**.dart' -not -path '*/build/*')
+
+  # The editor app is otherwise only built at release time, which is how it
+  # drifted out of compiling on the channel AGENTS.md tells everyone to run.
+  editor_app:
+    name: Build editor app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+      - name: Resolve workspace dependencies
+        run: flutter pub get
+      - name: Enable asset building
+        run: flutter config --enable-native-assets --enable-dart-data-assets
+      - name: Rename windowing API for master
+        if: env.FLUTTER_CHANNEL == 'master'
+        run: git apply apps/flutter_scene_editor_app/tool/patches/window_names_master.patch
+      - name: Build
+        working-directory: apps/flutter_scene_editor_app
+        run: flutter build macos --debug
 
   test:
     name: Test ${{ matrix.package }}
@@ -36,16 +84,74 @@ jobs:
         package:
           - packages/scene
           - packages/flutter_scene
+          - packages/flutter_scene_net
+          - packages/flutter_scene_input
+          - packages/flutter_scene_rapier
+          - packages/flutter_scene_box3d
     steps:
       - uses: actions/checkout@v7
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: master
+          channel: ${{ env.FLUTTER_CHANNEL }}
       - name: Resolve workspace dependencies
         run: flutter pub get
       - name: Enable asset building
-        run: flutter config --enable-native-assets
+        run: flutter config --enable-native-assets --enable-dart-data-assets
       - name: Run tests
         working-directory: ${{ matrix.package }}
         run: flutter test --enable-impeller
+
+  # flutter_scene's Dart code ships to the web too, where an int is a double
+  # (exact only to 53 bits) and bitwise results are unsigned. Test files that
+  # need the VM (dart:io, FFI, build hooks) say so with @TestOn('vm'), and are
+  # left out of the run, since the web runner compiles every file it is given
+  # into one program.
+  web_test:
+    name: Test flutter_scene on web (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [dart2js, dart2wasm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+      - name: Resolve workspace dependencies
+        run: flutter pub get
+      - name: Run tests in Chrome
+        working-directory: packages/flutter_scene
+        run: |
+          files=$(grep -rL --include='*_test.dart' "@TestOn('vm')" test | sort)
+          flutter test --platform chrome ${{ matrix.compiler == 'dart2wasm' && '--wasm' || '' }} $files
+
+  # The WebGPU backend's browser tests, on a GPU-less runner through
+  # SwiftShader. Without the Vulkan flags Chrome renders WebGPU but every read
+  # of its canvas returns zeros.
+  webgpu_test:
+    name: Test the WebGPU backend (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [dart2js, dart2wasm]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+      - name: Resolve workspace dependencies
+        run: flutter pub get
+      - name: Run WebGPU tests in Chrome
+        working-directory: packages/flutter_scene
+        env:
+          CHROME_EXECUTABLE: ${{ github.workspace }}/tools/webgpu_smoke/chrome_with_flags.sh
+          CHROME_EXTRA_FLAGS: --enable-unsafe-webgpu --enable-features=Vulkan --use-vulkan=swiftshader
+        run: >-
+          flutter test --platform chrome
+          ${{ matrix.compiler == 'dart2wasm' && '--wasm' || '' }}
+          --dart-define=flutter_scene.webgpu=true test/gpu/webgpu/

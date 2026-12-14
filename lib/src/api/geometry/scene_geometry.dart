@@ -225,7 +225,8 @@ class SceneGeometry {
         colors.addAll([1.0, 1.0, 1.0, 1.0]);
       }
       for (var i = 1; i + 1 < poly.vertices.length; i++) {
-        indices.addAll([base, base + i, base + i + 1]);
+        // CCW winding after the X mirror: reversed relative to the model loop.
+        indices.addAll([base, base + i + 1, base + i]);
       }
       base += poly.vertices.length;
     }

@@ -14,14 +14,15 @@
 ///   });
 /// }
 /// ```
+///
+/// Compiled materials and their sidecars land in the app's
+/// `flutter_scene_generated/` tree and load by source path.
 library;
 
 import 'package:flutter_scene/build_hooks.dart' as fork;
 import 'package:hooks/hooks.dart';
 
-/// Compiles the package's `.fmat` materials into the Flutter GPU shader
-/// bundle, using `dataAssetsIfAvailable` so tool passes without DataAssets
-/// support fall back to legacy output instead of failing the build.
+/// Compiles the package's `.fmat` materials into the generated asset tree.
 Future<void> petBuildMaterials({
   required BuildInput buildInput,
   required BuildOutputBuilder buildOutput,
@@ -29,6 +30,5 @@ Future<void> petBuildMaterials({
   return fork.buildMaterials(
     buildInput: buildInput,
     buildOutput: buildOutput,
-    assetMode: fork.MaterialAssetMode.dataAssetsIfAvailable,
   );
 }

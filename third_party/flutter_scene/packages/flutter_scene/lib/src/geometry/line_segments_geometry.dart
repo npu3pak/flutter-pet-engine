@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:vector_math/vector_math.dart' as vm;
 
+import 'package:flutter_scene/src/render/depth_raster.dart';
 import 'package:flutter_scene/src/geometry/geometry.dart';
 import 'package:flutter_scene/src/geometry/mesh_data.dart';
 import 'package:flutter_scene/src/geometry/vertex_layout.dart';
@@ -10,12 +11,11 @@ import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/render/frame_transients.dart';
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 import 'package:flutter_scene/src/shaders.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 /// A batch of thick, disconnected line segments, each expanded into a
-/// camera-facing quad in the vertex shader and drawn in a single instanced
-/// call. The ribbon has either a fixed world-space [width] or a constant
-/// screen-pixel [pixelWidth] (so wireframes and gizmos keep the same visual
-/// thickness at any distance).
+/// camera-facing quad of a fixed world-space width in the vertex shader and
+/// drawn in a single instanced call.
 ///
 /// Native line primitives render one pixel wide on every backend;
 /// `LineSegmentsGeometry` is the styled alternative for bulk segment sets, a
@@ -90,6 +90,7 @@ class LineSegmentsGeometry extends Geometry {
   gpu.BufferView? _instances;
 
   double _width;
+  double? _pixelWidth;
 
   /// The ribbon's world-space width. Takes effect on the next frame.
   double get width => _width;
@@ -97,8 +98,6 @@ class LineSegmentsGeometry extends Geometry {
     _width = value;
     _recomputeBounds();
   }
-
-  double? _pixelWidth;
 
   /// The ribbon's screen-pixel width, or null for world-space [width] mode.
   /// Takes effect on the next frame.
@@ -155,7 +154,7 @@ class LineSegmentsGeometry extends Geometry {
   }
 
   @override
-  VertexLayoutDescriptor? get instancedVertexLayout => _kLineSegmentsLayout;
+  VertexLayoutDescriptor? get defaultVertexLayout => _kLineSegmentsLayout;
 
   // The segments supply their own slot-1 instance buffer and read the model
   // transform from the FrameInfo uniform, so the color encoder must not bind
@@ -171,7 +170,7 @@ class LineSegmentsGeometry extends Geometry {
   // The expansion runs in the engine's own vertex shader; a custom
   // material's generated vertex variants do not apply to this geometry.
   @override
-  String get materialVertexVariant => 'line_segments';
+  String? get materialVertexVariant => null;
 
   @override
   void bind(
@@ -182,6 +181,7 @@ class LineSegmentsGeometry extends Geometry {
     vm.Vector3 cameraPosition, {
     // See [materialVertexVariant]; the override is accepted and ignored.
     gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
   }) {
     // Slot 0: the shared unit quad (and its indices).
     bindGeometryBuffers(pass);
@@ -192,7 +192,7 @@ class LineSegmentsGeometry extends Geometry {
       pass.bindVertexBuffer(instances, slot: 1);
     }
 
-    final frameInfo = Float32List(40);
+    final frameInfo = _frameInfoScratch..fillRange(0, 44, 0.0);
     frameInfo.setRange(0, 16, cameraTransform.storage);
     frameInfo.setRange(16, 32, modelTransform.storage);
     frameInfo[32] = cameraPosition.x;
@@ -203,9 +203,11 @@ class LineSegmentsGeometry extends Geometry {
     frameInfo[37] = _pixelWidth ?? 0.0;
     frameInfo[38] = pixelScale;
     // [39] unused
+    frameInfo[40] = currentDrawDepthOffset[0];
+    frameInfo[41] = currentDrawDepthOffset[1];
     pass.bindUniform(
-      vertexShader.getUniformSlot('FrameInfo'),
-      transientsBuffer.emplace(ByteData.sublistView(frameInfo)),
+      vertexShader.cachedUniformSlot('FrameInfo'),
+      transientsBuffer.emplace(scratchBytesOf(frameInfo)),
     );
   }
 
@@ -229,7 +231,7 @@ class LineSegmentsGeometry extends Geometry {
       1.0, 1.0, //
       1.0, -1.0,
     ]);
-    final indices = Uint16List.fromList(<int>[0, 1, 2, 0, 2, 3]);
+    final indices = Uint16List.fromList(<int>[0, 3, 1, 3, 2, 1]);
     final vertexBytes = ByteData.sublistView(verts);
     final indexBytes = ByteData.sublistView(indices);
     final buffer = gpu.gpuContext.createDeviceBuffer(
@@ -286,3 +288,6 @@ final VertexLayoutDescriptor _kLineSegmentsLayout = VertexLayoutDescriptor(
     ),
   ],
 );
+
+// Shared by every draw; emplace copies it out.
+final Float32List _frameInfoScratch = Float32List(44);

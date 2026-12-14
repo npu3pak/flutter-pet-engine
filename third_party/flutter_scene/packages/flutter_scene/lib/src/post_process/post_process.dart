@@ -1,5 +1,6 @@
 import 'package:vector_math/vector_math.dart';
 
+import 'package:flutter_scene/src/post_process/color_lut.dart';
 import 'package:flutter_scene/src/post_process/post_effect.dart';
 
 /// Built-in post-processing settings for a [Scene].
@@ -69,6 +70,14 @@ class ColorGradingSettings {
 
   /// Per-channel highlight scale (gain). `(1, 1, 1)` is neutral.
   Vector3 gain = Vector3.all(1.0);
+
+  /// A 3D lookup-table film look applied after tone mapping, or null for
+  /// none. Applies independently of [enabled] (the parametric controls
+  /// above), so a look can carry the whole grade by itself.
+  ColorLut? lut;
+
+  /// How strongly [lut] applies, from `0.0` (off) to `1.0` (the full look).
+  double lutBlend = 1.0;
 }
 
 /// Splits the red and blue channels toward the edges, like a simple lens.
@@ -79,7 +88,7 @@ class ChromaticAberrationSettings {
   bool enabled = false;
 
   /// How far the channels separate at the edges. `0` is none.
-  double intensity = 0.5;
+  double intensity = 0.2;
 }
 
 /// Darkens the image toward the edges, after tone mapping.
@@ -120,8 +129,71 @@ class BloomSettings {
   double threshold = 1.0;
 
   /// How strongly the bloom is added back to the scene. `0` is none.
-  double intensity = 0.5;
+  double intensity = 0.15;
 
   /// Spread of the blur, from `0` to `1`. Higher values bloom wider.
   double scatter = 0.7;
+
+  /// Whether an isolated extreme pixel is weighted down against its
+  /// neighbors before it blooms, so a mirror glint of a small, intense light
+  /// cannot flood the frame or strobe as it moves. A uniformly bright region,
+  /// however intense, keeps its full bloom.
+  bool fireflySuppression = true;
+
+  /// The render size, in pixels along its larger side, that the blur's spread
+  /// is measured against. Null measures each view against its own size, so
+  /// the bloom covers the same fraction of whatever the view draws.
+  ///
+  /// Views that each show part of one picture (a header, and a taller overlay
+  /// that the same character moves into) should share one value, so a glow
+  /// spreads the same number of pixels in either and nothing changes as it
+  /// crosses between them.
+  double? referenceSize;
+
+  /// How many levels the chain downsamples through, clamped to 3 to 6. Each
+  /// level below 6 drops one downsample and one upsample pass, and the widest
+  /// part of the glow with them. Brightness stays the same, so 4 gives a
+  /// tighter glow in seven passes instead of eleven.
+  int levels = 6;
+
+  /// The brightness a source pixel softly compresses toward before it blooms,
+  /// so an extreme highlight cannot flood the frame. Values well below it pass
+  /// nearly unchanged. 0 turns compression off.
+  double highlight = 1000.0;
+
+  /// Screen-space lens flares, generated inside the bloom chain. Only run
+  /// while bloom is [enabled].
+  final LensFlareSettings lensFlare = LensFlareSettings();
+}
+
+/// Screen-space lens flares: a chain of ghosts mirrored through the screen
+/// center and a circular halo, with radial chromatic dispersion, generated
+/// from the bloom pyramid. Rides the bloom chain, so bloom must be enabled
+/// and the flare brightness scales with [BloomSettings.intensity].
+///
+/// Reachable through `Scene.postProcess.bloom.lensFlare`.
+/// {@category Rendering}
+class LensFlareSettings {
+  /// Whether lens flares run. Off by default.
+  bool enabled = false;
+
+  /// Strength of the flare features relative to the bloom they ride in.
+  double intensity = 1.0;
+
+  /// Number of internal-reflection ghosts along the line through the
+  /// screen center. Values above 8 are clamped to 8 when rendered.
+  int ghostCount = 4;
+
+  /// Spacing between successive ghosts, as a fraction of the distance from
+  /// the source's mirrored position to the screen center.
+  double ghostSpacing = 0.3;
+
+  /// Radius of the circular halo, in UV units of the screen.
+  double haloRadius = 0.35;
+
+  /// Strength of the halo relative to the ghosts. `0` disables the halo.
+  double haloIntensity = 1.0;
+
+  /// Radial chromatic dispersion of the flare features, in UV units.
+  double chromaticAberration = 0.005;
 }

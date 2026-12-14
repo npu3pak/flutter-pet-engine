@@ -5,6 +5,7 @@ import 'package:vector_math/vector_math.dart' as vm;
 
 import 'package:flutter_scene/src/geometry/interleaved_layout.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
+import 'package:scene/physics.dart' show ConvexHullShape, TriMeshShape;
 
 /// One named per-vertex attribute stream carried by a [MeshData], matching a
 /// custom material's `attributes` entry (see `Geometry.setCustomAttribute`).
@@ -140,7 +141,9 @@ class MeshData {
     required this.vertexCount,
     this.normals,
     this.texCoords,
+    this.texCoords1,
     this.colors,
+    this.tangents,
     this.indices,
     this.primitiveType = gpu.PrimitiveType.triangle,
     this.customAttributes = const {},
@@ -155,7 +158,9 @@ class MeshData {
     required Float32List positions,
     Float32List? normals,
     Float32List? texCoords,
+    Float32List? texCoords1,
     Float32List? colors,
+    Float32List? tangents,
     List<int>? indices,
     gpu.PrimitiveType primitiveType = gpu.PrimitiveType.triangle,
     Map<String, MeshAttributeData> customAttributes = const {},
@@ -181,7 +186,9 @@ class MeshData {
       vertexCount: vertexCount,
       normals: resolvedNormals,
       texCoords: texCoords,
+      texCoords1: texCoords1,
       colors: colors,
+      tangents: tangents,
       indices: indices,
       primitiveType: primitiveType,
       customAttributes: customAttributes,
@@ -201,8 +208,14 @@ class MeshData {
   /// Texture coordinates (two floats each), or null to default to `(0, 0)`.
   final Float32List? texCoords;
 
+  /// Secondary texture coordinates, or null to default to `(0, 0)`.
+  final Float32List? texCoords1;
+
   /// Vertex colors (four floats each), or null to default to opaque white.
   final Float32List? colors;
+
+  /// Vertex tangents (four floats each), or null to derive tangent space.
+  final Float32List? tangents;
 
   /// Triangle (or line/point) indices, or null for a non-indexed mesh.
   final List<int>? indices;
@@ -235,6 +248,157 @@ class MeshData {
     }
   }
 
+  /// This mesh placed by [transform].
+  ///
+  /// Positions move as points. [normals] are carried by the inverse
+  /// transpose, so a non-uniform scale leaves them perpendicular to the
+  /// surface, and [tangents] by [transform] itself; both are renormalized.
+  /// Every other attribute carries through untouched.
+  ///
+  /// A mirroring [transform] reverses orientation, so it flips the tangent
+  /// handedness and reverses triangle winding to match. The renderer flips
+  /// winding per node for a mirrored node transform, which cannot help once
+  /// the mirror lives in the vertices. An unindexed triangle list comes back
+  /// indexed, since that is where its winding lives.
+  MeshData transformed(vm.Matrix4 transform) {
+    final m = transform.storage;
+    final outPositions = Float32List(vertexCount * 3);
+    for (var v = 0; v < vertexCount; v++) {
+      final i = v * 3;
+      final x = positions[i];
+      final y = positions[i + 1];
+      final z = positions[i + 2];
+      outPositions[i] = m[0] * x + m[4] * y + m[8] * z + m[12];
+      outPositions[i + 1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+      outPositions[i + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+    }
+
+    final linear = transform.getRotation();
+    final mirrored = linear.determinant() < 0;
+
+    Float32List? outNormals;
+    final srcNormals = normals;
+    if (srcNormals != null) {
+      // A singular linear part has no inverse transpose; carrying normals
+      // through unchanged beats emitting NaNs.
+      final normalMatrix = vm.Matrix3.copy(linear);
+      if (normalMatrix.invert() == 0.0) {
+        normalMatrix.setFrom(linear);
+      } else {
+        normalMatrix.transpose();
+      }
+      outNormals = _transformVectors(srcNormals, normalMatrix, 3);
+    }
+
+    Float32List? outTangents;
+    final srcTangents = tangents;
+    if (srcTangents != null) {
+      outTangents = _transformVectors(srcTangents, linear, 4);
+      if (mirrored) {
+        for (var v = 0; v < vertexCount; v++) {
+          outTangents[v * 4 + 3] = -outTangents[v * 4 + 3];
+        }
+      }
+    }
+
+    return MeshData(
+      positions: outPositions,
+      vertexCount: vertexCount,
+      normals: outNormals,
+      texCoords: texCoords,
+      texCoords1: texCoords1,
+      colors: colors,
+      tangents: outTangents,
+      indices: mirrored ? _reversedWinding() : indices,
+      primitiveType: primitiveType,
+      customAttributes: customAttributes,
+    );
+  }
+
+  /// This mesh's triangle corners with each triangle's last two swapped, or
+  /// [indices] unchanged when winding does not apply. Synthesizes the corners
+  /// for an unindexed list, which has no other place to carry winding.
+  List<int>? _reversedWinding() {
+    if (primitiveType != gpu.PrimitiveType.triangle) return indices;
+    final source = indices;
+    final cornerCount = source?.length ?? vertexCount;
+    // A partial triangle has no winding to preserve; leave it as it came.
+    if (cornerCount == 0 || cornerCount % 3 != 0) return indices;
+    final out = List<int>.filled(cornerCount, 0);
+    for (var t = 0; t < cornerCount; t += 3) {
+      out[t] = source?[t] ?? t;
+      out[t + 1] = source?[t + 2] ?? t + 2;
+      out[t + 2] = source?[t + 1] ?? t + 1;
+    }
+    return out;
+  }
+
+  /// A collision triangle mesh over this mesh's triangles.
+  ///
+  /// The shape holds its own copy of the positions and indices, so the
+  /// snapshot can be discarded afterwards. Triangle meshes are hollow and
+  /// carry no volume, so they collide as static environment geometry; use
+  /// [toConvexHullShape] for a dynamic body. Each triangle collides from its
+  /// front face, the counter-clockwise side it renders from.
+  ///
+  /// Throws a [StateError] when this snapshot is not a triangle list or
+  /// has no triangles.
+  TriMeshShape toTriMeshShape() {
+    _requireTriangles('toTriMeshShape');
+    final count = triangleCount;
+    if (count == 0) {
+      throw StateError('toTriMeshShape requires at least one triangle');
+    }
+    final outIndices = Uint32List(count * 3);
+    for (var corner = 0; corner < outIndices.length; corner++) {
+      outIndices[corner] = _cornerIndex(corner);
+    }
+    return TriMeshShape(
+      vertices: Float32List.fromList(positions),
+      indices: outIndices,
+    );
+  }
+
+  /// A collision convex hull enclosing this mesh's vertices.
+  ///
+  /// The backend computes the hull from the positions, so concave detail is
+  /// filled in. Unlike [toTriMeshShape] the result is solid and works on a
+  /// dynamic body.
+  ConvexHullShape toConvexHullShape() {
+    if (vertexCount == 0) {
+      throw StateError('toConvexHullShape requires at least one vertex');
+    }
+    return ConvexHullShape(points: Float32List.fromList(positions));
+  }
+
+  Float32List _transformVectors(
+    Float32List source,
+    vm.Matrix3 matrix,
+    int stride,
+  ) {
+    final m = matrix.storage;
+    final out = Float32List.fromList(source);
+    for (var v = 0; v < vertexCount; v++) {
+      final i = v * stride;
+      final x = source[i];
+      final y = source[i + 1];
+      final z = source[i + 2];
+      var nx = m[0] * x + m[3] * y + m[6] * z;
+      var ny = m[1] * x + m[4] * y + m[7] * z;
+      var nz = m[2] * x + m[5] * y + m[8] * z;
+      final length = math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (length > 0) {
+        nx /= length;
+        ny /= length;
+        nz /= length;
+      }
+      out[i] = nx;
+      out[i + 1] = ny;
+      out[i + 2] = nz;
+    }
+    return out;
+  }
+
   /// A flat-shaded triangle soup derived from this mesh.
   ///
   /// Every triangle gets three unique vertices carrying its face normal
@@ -244,21 +408,36 @@ class MeshData {
   /// the names in [UnweldAttribute], ready for a custom material's
   /// `attributes` list.
   ///
+  /// [keepVertexNormals] carries each corner's source vertex normal through
+  /// instead of the face normal, so the unwelded mesh still shades smooth
+  /// (needed when the same geometry has to render as an ordinary solid, not
+  /// just a shattered/faceted one). Has no effect when this mesh has no
+  /// source normals.
+  ///
   /// Triples the vertex data of an indexed mesh; run it on a background
   /// isolate for large inputs (the whole derivation is pure CPU work).
-  MeshData unweld({Set<UnweldAttribute> attributes = const {}}) {
+  MeshData unweld({
+    Set<UnweldAttribute> attributes = const {},
+    bool keepVertexNormals = false,
+  }) {
     _requireTriangles('unweld');
     final count = triangleCount;
     final outCount = count * 3;
 
     final srcTexCoords = texCoords;
+    final srcTexCoords1 = texCoords1;
     final srcColors = colors;
+    final srcTangents = tangents;
     final outPositions = Float32List(outCount * 3);
     final outNormals = Float32List(outCount * 3);
     final outTexCoords = srcTexCoords == null
         ? null
         : Float32List(outCount * 2);
+    final outTexCoords1 = srcTexCoords1 == null
+        ? null
+        : Float32List(outCount * 2);
     final outColors = srcColors == null ? null : Float32List(outCount * 4);
+    final outTangents = srcTangents == null ? null : Float32List(outCount * 4);
     final outCustom = <String, MeshAttributeData>{
       for (final entry in customAttributes.entries)
         entry.key: MeshAttributeData(
@@ -344,16 +523,31 @@ class MeshData {
         outPositions[v * 3] = positions[src * 3];
         outPositions[v * 3 + 1] = positions[src * 3 + 1];
         outPositions[v * 3 + 2] = positions[src * 3 + 2];
-        outNormals[v * 3] = nx;
-        outNormals[v * 3 + 1] = ny;
-        outNormals[v * 3 + 2] = nz;
+        if (keepVertexNormals && srcNormals != null) {
+          outNormals[v * 3] = srcNormals[src * 3];
+          outNormals[v * 3 + 1] = srcNormals[src * 3 + 1];
+          outNormals[v * 3 + 2] = srcNormals[src * 3 + 2];
+        } else {
+          outNormals[v * 3] = nx;
+          outNormals[v * 3 + 1] = ny;
+          outNormals[v * 3 + 2] = nz;
+        }
         if (outTexCoords != null) {
           outTexCoords[v * 2] = srcTexCoords![src * 2];
           outTexCoords[v * 2 + 1] = srcTexCoords[src * 2 + 1];
         }
+        if (outTexCoords1 != null) {
+          outTexCoords1[v * 2] = srcTexCoords1![src * 2];
+          outTexCoords1[v * 2 + 1] = srcTexCoords1[src * 2 + 1];
+        }
         if (outColors != null) {
           for (var i = 0; i < 4; i++) {
             outColors[v * 4 + i] = srcColors![src * 4 + i];
+          }
+        }
+        if (outTangents != null) {
+          for (var i = 0; i < 4; i++) {
+            outTangents[v * 4 + i] = srcTangents![src * 4 + i];
           }
         }
         for (final entry in customAttributes.entries) {
@@ -401,7 +595,9 @@ class MeshData {
       vertexCount: outCount,
       normals: outNormals,
       texCoords: outTexCoords,
+      texCoords1: outTexCoords1,
       colors: outColors,
+      tangents: outTangents,
       primitiveType: gpu.PrimitiveType.triangle,
       customAttributes: outCustom,
     );
@@ -536,7 +732,9 @@ class MeshData {
       if (part.primitiveType != first.primitiveType ||
           (part.normals == null) != (first.normals == null) ||
           (part.texCoords == null) != (first.texCoords == null) ||
-          (part.colors == null) != (first.colors == null)) {
+          (part.texCoords1 == null) != (first.texCoords1 == null) ||
+          (part.colors == null) != (first.colors == null) ||
+          (part.tangents == null) != (first.tangents == null)) {
         throw ArgumentError(
           'merge requires matching primitive types and attribute sets',
         );
@@ -567,7 +765,13 @@ class MeshData {
     final texCoords = first.texCoords == null
         ? null
         : Float32List(vertexCount * 2);
+    final texCoords1 = first.texCoords1 == null
+        ? null
+        : Float32List(vertexCount * 2);
     final colors = first.colors == null ? null : Float32List(vertexCount * 4);
+    final tangents = first.tangents == null
+        ? null
+        : Float32List(vertexCount * 4);
     final custom = <String, MeshAttributeData>{
       for (final entry in first.customAttributes.entries)
         entry.key: MeshAttributeData(
@@ -595,10 +799,20 @@ class MeshData {
         vertexBase * 2 + part.texCoords!.length,
         part.texCoords!,
       );
+      texCoords1?.setRange(
+        vertexBase * 2,
+        vertexBase * 2 + part.texCoords1!.length,
+        part.texCoords1!,
+      );
       colors?.setRange(
         vertexBase * 4,
         vertexBase * 4 + part.colors!.length,
         part.colors!,
+      );
+      tangents?.setRange(
+        vertexBase * 4,
+        vertexBase * 4 + part.tangents!.length,
+        part.tangents!,
       );
       for (final entry in part.customAttributes.entries) {
         final components = entry.value.components;
@@ -624,7 +838,9 @@ class MeshData {
       vertexCount: vertexCount,
       normals: normals,
       texCoords: texCoords,
+      texCoords1: texCoords1,
       colors: colors,
+      tangents: tangents,
       indices: indices,
       primitiveType: first.primitiveType,
       customAttributes: custom,

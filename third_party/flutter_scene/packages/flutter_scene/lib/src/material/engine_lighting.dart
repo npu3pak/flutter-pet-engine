@@ -1,12 +1,19 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 
 import 'package:flutter_scene/src/fog.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/material/environment.dart';
 import 'package:flutter_scene/src/material/material.dart';
+import 'package:flutter_scene/src/material/physically_based_material.dart'
+    show TextureTransform;
 import 'package:flutter_scene/src/render/custom_render_pass.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/irradiance_field.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 /// Packs the engine lighting half of the shared `FragInfo` uniform block and
 /// binds the image-based-lighting and shadow samplers.
@@ -19,11 +26,27 @@ import 'package:flutter_scene/src/render/frame_transients.dart';
 /// [PhysicallyBasedMaterial] and `PreprocessedMaterial` use it so the lighting
 /// packing lives in one place.
 class EngineLightingUniforms {
-  /// The float count of the full `FragInfo` block (656 bytes / 164 floats:
+  /// The float count of the full `FragInfo` block (832 bytes / 208 floats:
   /// the mat4 `environment_transform` ends at float 155, the `ssao_params`
   /// vec4 at floats 156..159, then the `radiance_blend` vec4 at floats
-  /// 160..163). See the layout map in the implementation.
-  static const fragInfoFloatCount = 164;
+  /// 160..163, `ssao_lighting` at 164..167, `model_scale` at 168..171,
+  /// `dielectric_f0` at 172..175, the five irradiance-field vec4s at
+  /// 176..195, `froxel_grid` at 196..199, `view_projection` at 200..203, and
+  /// `camera_position` at 204..207). See the layout map in the
+  /// implementation.
+  static const fragInfoFloatCount = 208;
+
+  /// Index of the `dielectric_f0` vec4 in `FragInfo`. [packInto] writes the
+  /// standard 0.04 dielectric reflectance; a material with a non-default
+  /// ior, specular factor, or specular color overwrites it afterward.
+  static const dielectricF0Index = 172;
+
+  /// The dielectric F0 of a default material (ior 1.5, specular 1, white
+  /// specular color), the value the standard shader used to hard-code.
+  static const defaultDielectricF0 = 0.04;
+
+  /// Index of the first irradiance-field vec4 (`gi_grid`).
+  static const irradianceFieldIndex = 176;
 
   /// Index of the LOD cross-fade `fade` field in `FragInfo`, occupying std140
   /// padding before `environment_transform` (so the block size is unchanged).
@@ -34,28 +57,68 @@ class EngineLightingUniforms {
   /// std140 padding after `fade`) so every lit material gets antialiasing by
   /// default; a material that exposes the knobs overwrites these afterward.
   static const defaultSpecularAaVariance = 0.15;
-  static const defaultSpecularAaThreshold = 0.2;
+  static const defaultSpecularAaThreshold = 1.0;
 
   /// Writes the engine lighting / IBL / shadow fields of `FragInfo` into
   /// [fragInfo] from [lighting] and [env]. Leaves the material-specific fields
   /// (color, factors, alpha mode) untouched for the caller to fill.
+  ///
+  /// [nodeChannelMask] is the drawing item's `Node.lightChannelMask`. When it
+  /// misses the directional light's own channels the light is packed away for
+  /// this draw, which is what suppresses the primary directional per object
+  /// (the punctual lights are already filtered by the culler).
   static void packInto(
     Float32List fragInfo,
     Lighting lighting,
-    EnvironmentMap env,
-  ) {
+    EnvironmentMap env, {
+    int nodeChannelMask = 0xFF,
+    double modelScaleX = 1.0,
+    double modelScaleY = 1.0,
+    double modelScaleZ = 1.0,
+  }) {
     // Default to fully drawn; a material with an active LOD cross-fade
     // overwrites this. Without it the zero-initialized slot would discard
     // every fragment.
     fragInfo[fadeIndex] = 1.0;
-    final light = lighting.directionalLight;
+    // A node outside the light's channels gets no direct sun and no cast
+    // shadow; the image-based ambient is untouched, so the shadow-ambient
+    // control is cleared with it below.
+    final scene = lighting.directionalLight;
+    final light = scene != null && (scene.channelMask & nodeChannelMask) != 0
+        ? scene
+        : null;
     final cascades = lighting.shadowMap == null
         ? const <ShadowCascade>[]
         : lighting.cascades;
 
-    // diffuse_sh0..8 at [8..43] are now unused: the shader samples the
+    // diffuse_sh0..6 at [8..35] are now unused: the shader samples the
     // sh_coefficients texture (bound in bindEngineTextures) instead, so the
     // GPU-computed coefficients of a baked sky need no read-back. Left zero.
+
+    // probe_box [36..39] and probe_extents [40..43] (the retired sh7/sh8
+    // rows): the primary environment's parallax box proxy, when it carries
+    // one. Written unconditionally since the scratch list is shared across
+    // draws with different environments.
+    final parallaxCenter = env.parallaxBoxCenter;
+    final parallaxExtents = env.parallaxBoxHalfExtents;
+    if (parallaxCenter != null && parallaxExtents != null) {
+      fragInfo[36] = parallaxCenter.x;
+      fragInfo[37] = parallaxCenter.y;
+      fragInfo[38] = parallaxCenter.z;
+      fragInfo[39] = 1.0;
+      fragInfo[40] = parallaxExtents.x;
+      fragInfo[41] = parallaxExtents.y;
+      fragInfo[42] = parallaxExtents.z;
+    } else {
+      fragInfo[36] = 0.0;
+      fragInfo[37] = 0.0;
+      fragInfo[38] = 0.0;
+      fragInfo[39] = 0.0;
+      fragInfo[40] = 0.0;
+      fragInfo[41] = 0.0;
+      fragInfo[42] = 0.0;
+    }
+    fragInfo[43] = 0.0;
 
     // directional_light_direction [44..47], directional_light_color [48..51].
     if (light != null) {
@@ -65,9 +128,13 @@ class EngineLightingUniforms {
       fragInfo[44] = direction.x;
       fragInfo[45] = direction.y;
       fragInfo[46] = direction.z;
+      fragInfo[47] = light.shadowFilter.index.toDouble();
       fragInfo[48] = light.color.x * light.intensity;
       fragInfo[49] = light.color.y * light.intensity;
       fragInfo[50] = light.color.z * light.intensity;
+      // directional_light_color.w is the cascade cross-fade fraction; 0 (the
+      // default) leaves the shader's hard cascade hand-off.
+      fragInfo[51] = light.cascadeOverlap.clamp(0.0, 1.0);
     }
     // light_space_matrix[4] at [52..115], cascade_box_sizes at [116..119].
     for (var i = 0; i < cascades.length; i++) {
@@ -83,7 +150,11 @@ class EngineLightingUniforms {
     fragInfo[128] = cascades.isEmpty ? 0.0 : 1.0;
     fragInfo[129] = light?.shadowDepthBias ?? 0.0;
     fragInfo[130] = light?.shadowNormalBias ?? 0.0;
-    fragInfo[131] = light == null ? 0.0 : 1.0 / light.shadowMapResolution;
+    final atlas = lighting.shadowAtlas;
+    final cascadeResolution = atlas != null && atlas.cascadeResolution > 0
+        ? atlas.cascadeResolution
+        : light?.shadowMapResolution;
+    fragInfo[131] = cascadeResolution == null ? 0.0 : 1.0 / cascadeResolution;
     fragInfo[134] = light?.shadowFadeRange ?? 0.0;
     fragInfo[135] = light?.shadowSoftness ?? 0.0;
     fragInfo[136] = cascades.length.toDouble();
@@ -117,32 +188,120 @@ class EngineLightingUniforms {
         ? lighting.environmentBlend.clamp(0.0, 1.0)
         : 0.0;
     fragInfo[161] = light?.shadowAmbientStrength.clamp(0.0, 1.0) ?? 0.0;
+    // camera_up.w flags the occlusion texture's indirect-light layout
+    // (radiance in rgb, visibility in a). radiance_blend.zw are the per-draw
+    // punctual light slice, so they cannot carry frame flags.
+    fragInfo[31] = lighting.ssaoIndirectLight ? 1.0 : 0.0;
+    // ssao_lighting at [164..167]: x is the fraction of screen-space
+    // occlusion applied to analytic direct lights, y the multi-bounce
+    // amount, z whether the occlusion texture's ba carry a packed bent
+    // normal, w whether its g channel carries the sun contact shadow.
+    fragInfo[164] = lighting.ssaoDirectLightAffect.clamp(0.0, 1.0);
+    fragInfo[165] = lighting.ssaoMultiBounce.clamp(0.0, 1.0);
+    fragInfo[166] = lighting.ssaoBentNormals ? 1.0 : 0.0;
+    fragInfo[167] = lighting.ssaoContactShadows ? 1.0 : 0.0;
+    // model_scale at [168..170]: the draw's model scale, set by the encoder
+    // on the material before bind (replaces the old v_model_scale varying).
+    fragInfo[168] = modelScaleX;
+    fragInfo[169] = modelScaleY;
+    fragInfo[170] = modelScaleZ;
+    // dielectric_f0 at [172..174]: the standard shader path's dielectric
+    // reflectance, the plain 0.04 unless the material overwrites it.
+    fragInfo[dielectricF0Index] = defaultDielectricF0;
+    fragInfo[dielectricF0Index + 1] = defaultDielectricF0;
+    fragInfo[dielectricF0Index + 2] = defaultDielectricF0;
+    // dielectric_f0.w: the view depth where directional shadows end.
+    fragInfo[dielectricF0Index + 3] = cascades.isEmpty
+        ? 0.0
+        : cascades.last.splitDistance;
+    // The irradiance field at [176..195]. A zero intensity in gi_grid.w
+    // disables the whole receiver, so a scene without the field pays nothing
+    // beyond these writes.
+    const gi = irradianceFieldIndex;
+    final field = lighting.irradianceField;
+    if (field == null) {
+      for (var i = gi; i < gi + 20; i++) {
+        fragInfo[i] = 0.0;
+      }
+    } else {
+      final placement = field.placement;
+      final layout = field.layout;
+      fragInfo[gi] = placement.spacing.x;
+      fragInfo[gi + 1] = placement.spacing.y;
+      fragInfo[gi + 2] = placement.spacing.z;
+      fragInfo[gi + 3] = field.intensity;
+      fragInfo[gi + 4] = placement.anchor.x;
+      fragInfo[gi + 5] = placement.anchor.y;
+      fragInfo[gi + 6] = placement.anchor.z;
+      fragInfo[gi + 7] = field.shadowBias;
+      fragInfo[gi + 8] = layout.resolution.x;
+      fragInfo[gi + 9] = layout.resolution.y;
+      fragInfo[gi + 10] = layout.resolution.z;
+      fragInfo[gi + 11] = layout.tilesPerRow.toDouble();
+      fragInfo[gi + 12] = layout.irradianceOriginY.toDouble();
+      fragInfo[gi + 13] = layout.depthOriginY.toDouble();
+      fragInfo[gi + 14] = 1.0 / layout.atlasWidth;
+      fragInfo[gi + 15] = 1.0 / layout.atlasHeight;
+      fragInfo[gi + 16] = field.visibility;
+      // The visibility bias is authored relative to the cell edge, so one
+      // default holds across scene scales.
+      fragInfo[gi + 17] = field.visibilityBias * placement.minCellEdge;
+      fragInfo[gi + 18] = placement.maxProbeDistance;
+      fragInfo[gi + 19] = IrradianceFieldBinding.boundaryFadeCells;
+    }
     // punctual_dims [8..10] (the first unused diffuse-SH vec4 slot): the
     // dimensions the shader needs to normalize its punctual-light fetches.
     // x: parameters-texture row count (all scene lights). y/z: the light-index
-    // texture width/height. These are frame-constant. The per-object slice
-    // (radiance_blend.z count, .w offset) is written per draw by the material.
+    // texture width/height (the froxel data texture's in froxel mode). These
+    // are frame-constant. The per-object slice (radiance_blend.z count, .w
+    // offset) is written per draw by the material and ignored in froxel mode.
     fragInfo[8] = lighting.punctualParamsCount.toDouble();
     fragInfo[9] = lighting.punctualIndexWidth.toDouble();
     fragInfo[10] = lighting.punctualIndexHeight.toDouble();
-    // spot_shadow_params [12..15] (more of the unused SH region): the shared
-    // spot-shadow parameters. count 0 disables spot shadow sampling; the shader
-    // also uses count to size the shared shadow atlas (cascades + spot tiles).
-    fragInfo[12] = lighting.spotShadowCount.toDouble();
-    fragInfo[13] = lighting.spotShadowDepthBias;
-    fragInfo[14] = lighting.spotShadowNormalBias;
-    fragInfo[15] = lighting.spotShadowSoftness;
+    // punctual_dims.w [11] + froxel_grid [196..199]: this view's froxel
+    // clustering. froxel_grid.z (slice count) of 0 selects the per-object
+    // path; nonzero, the fragment derives its froxel from the camera basis
+    // and reads its light slice from the froxel data texture.
+    final froxels = lighting.froxels;
+    fragInfo[11] = froxels?.zBias ?? 0.0;
+    fragInfo[196] = froxels?.nx.toDouble() ?? 0.0;
+    fragInfo[197] = froxels?.ny.toDouble() ?? 0.0;
+    fragInfo[198] = froxels?.nz.toDouble() ?? 0.0;
+    fragInfo[199] = froxels?.zScale ?? 0.0;
+    // view_projection [200..203]: the projection's NDC axis offset, whether it
+    // is orthographic (the extents in scene_inputs.w and camera_forward.w are
+    // then half sizes), and the froxel depth-slice offset.
+    fragInfo[200] = lighting.projectionOffsetX;
+    fragInfo[201] = lighting.projectionOffsetY;
+    fragInfo[202] = lighting.orthographic ? 1.0 : 0.0;
+    fragInfo[203] = froxels?.depthOffset ?? 0.0;
+    // camera_position [204..207]: the eye, for projecting world positions.
+    final cameraPosition = lighting.cameraPosition;
+    fragInfo[204] = cameraPosition?.x ?? 0.0;
+    fragInfo[205] = cameraPosition?.y ?? 0.0;
+    fragInfo[206] = cameraPosition?.z ?? 0.0;
+    fragInfo[207] = 0.0;
+    // shadow_atlas_params [12..15] (more of the unused SH region). x is the
+    // spot plus point-shadow tile count, 0 disabling both; yz one cascade
+    // tile's extent in atlas UV, and w the cascades per atlas row.
+    fragInfo[12] = (lighting.spotShadowCount + lighting.pointShadowTileCount)
+        .toDouble();
+    final cascadeExtent = atlas?.cascadeUvExtent;
+    fragInfo[13] = cascadeExtent?.x ?? 0.0;
+    fragInfo[14] = cascadeExtent?.y ?? 0.0;
+    fragInfo[15] = (atlas?.cascadeColumns ?? 0).toDouble();
     // scene_inputs [16..19] (more of the unused SH region): gates for the
     // material scene-input samplers (bound only into materials that declare
-    // engine_inputs) and the engine time. The opaque snapshot exists only
-    // while translucent draws encode, so opaque draws read 0 for x.
+    // engine_inputs) and the engine time. The accumulated snapshot exists only
+    // while a screen-reading translucent batch encodes, so earlier draws read
+    // 0 for x.
     fragInfo[16] = lighting.opaqueSceneColor != null ? 1.0 : 0.0;
     fragInfo[17] = lighting.sceneDepthLinear != null ? 1.0 : 0.0;
     fragInfo[18] = lighting.time;
-    // scene_inputs.w / camera_forward.w: the projection's half-fov
-    // tangents, for materials that project world positions to screen UV
-    // (screen-space reflection marches). Zero when non-perspective.
-    fragInfo[19] = lighting.tanHalfFovX;
+    // scene_inputs.w / camera_forward.w: the projection's view-space extent
+    // per unit of NDC (half-fov tangents, or half sizes when orthographic),
+    // for materials that project world positions to screen UV.
+    fragInfo[19] = lighting.projectionScaleX;
     // camera_forward [20..23]: the camera's world-space forward direction,
     // for a fragment's planar view depth (dot(-v_viewvector, forward)).
     final forward = lighting.cameraForward;
@@ -151,7 +310,63 @@ class EngineLightingUniforms {
       fragInfo[21] = forward.y;
       fragInfo[22] = forward.z;
     }
-    fragInfo[23] = lighting.tanHalfFovY;
+    fragInfo[23] = lighting.projectionScaleY;
+    // camera_right/camera_up [24..31]: the remaining camera basis axes used
+    // to project a world-space refraction exit back into scene-color UV. The
+    // right axis' w slot [27] carries the sun's angular radius for the
+    // percentage-closer soft-shadow penumbra.
+    final right = lighting.cameraRight;
+    if (right != null) {
+      fragInfo[24] = right.x;
+      fragInfo[25] = right.y;
+      fragInfo[26] = right.z;
+    }
+    fragInfo[27] = light?.angularRadius ?? 0.005;
+    final up = lighting.cameraUp;
+    if (up != null) {
+      fragInfo[28] = up.x;
+      fragInfo[29] = up.y;
+      fragInfo[30] = up.z;
+    }
+    // transmission_info [32..35]: the filtered scene-color atlas is packed
+    // into unused SH storage so the shared uniform block does not grow.
+    final filtered = lighting.filteredSceneColor;
+    fragInfo[32] = filtered != null ? 1.0 : 0.0;
+    fragInfo[33] = lighting.transmissionFilterBandCount.toDouble();
+    if (filtered != null) {
+      fragInfo[34] = filtered.width > 0 ? 1.0 / filtered.width : 0.0;
+      fragInfo[35] = filtered.height > 0 ? 1.0 / filtered.height : 0.0;
+    }
+  }
+
+  /// Binds the `ViewInfo` block `material_varyings.glsl` declares for
+  /// `GetViewDirection`, which needs the camera axis under an orthographic
+  /// camera. Does nothing when [shader] never reads it (the block is then
+  /// optimized away and reflects no size).
+  static void bindViewInfo(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer,
+    Lighting lighting,
+  ) {
+    if (_memoPassIs(pass) && identical(_viewInfoMemo[shader], lighting)) {
+      return;
+    }
+    final slot = shader.cachedUniformSlot('ViewInfo');
+    if (slot.sizeInBytes == null) return;
+    _viewInfoMemo[shader] = lighting;
+    final forward = lighting.cameraForward;
+    final info = Float32List(4);
+    if (forward != null) {
+      info[0] = forward.x;
+      info[1] = forward.y;
+      info[2] = forward.z;
+    }
+    info[3] = lighting.orthographic && forward != null ? 1.0 : 0.0;
+    pass.bindUniform(
+      slot,
+      transientsBuffer.emplace(ByteData.sublistView(info)),
+    );
   }
 
   /// Packs the `FogInfo` block (7 vec4s / 28 floats, see `shaders/fog.glsl`)
@@ -209,27 +424,22 @@ class EngineLightingUniforms {
     }
     // buffer[1] left 0 (disabled) when there is no active fog.
     pass.bindUniform(
-      shader.getUniformSlot('FogInfo'),
+      shader.cachedUniformSlot('FogInfo'),
       transientsBuffer.emplace(ByteData.sublistView(buffer)),
     );
   }
 
-  // Tiny constant uniform blocks (std140, 16 bytes) selecting the bound
-  // prefiltered radiance's layout in the shader (RadianceLayoutInfo in
-  // texture.glsl); device-resident so binding needs no per-frame buffer.
-  // (mip_layout, cube_layout). Cube: read the samplerCube. Mip: the 2D mip
-  // equirect. Atlas: the legacy 2D stacked-band equirect.
-  static final gpu.BufferView _layoutCube = _layoutFlagBuffer(0.0, 1.0);
-  static final gpu.BufferView _layoutMip = _layoutFlagBuffer(1.0, 0.0);
-  static final gpu.BufferView _layoutAtlas = _layoutFlagBuffer(0.0, 0.0);
+  // Tiny constant uniform blocks (std140, 16 bytes) telling the two 2D
+  // radiance layouts apart in the shader (RadianceLayoutInfo in texture.glsl);
+  // device-resident so binding needs no per-frame buffer. Mip: the 2D mip
+  // equirect. Atlas: the legacy 2D stacked-band equirect. The cube layout has
+  // its own shader variant and reads neither.
+  static final gpu.BufferView _layoutMip = _layoutFlagBuffer(1.0);
+  static final gpu.BufferView _layoutAtlas = _layoutFlagBuffer(0.0);
 
-  static gpu.BufferView _layoutFlagBuffer(double mip, double cube) {
+  static gpu.BufferView _layoutFlagBuffer(double mip) {
     final buffer = gpu.gpuContext.createDeviceBufferWithCopy(
-      ByteData.sublistView(
-        Float32List(4)
-          ..[0] = mip
-          ..[1] = cube,
-      ),
+      ByteData.sublistView(Float32List(4)..[0] = mip),
     );
     return gpu.BufferView(buffer, offsetInBytes: 0, lengthInBytes: 16);
   }
@@ -288,30 +498,57 @@ class EngineLightingUniforms {
   static void bindPrefilteredRadiance(
     gpu.RenderPass pass,
     gpu.Shader shader,
-    EnvironmentMap env,
-  ) {
-    final cubeLayout = env.usesCubeRadianceLayout;
+    EnvironmentMap env, {
+    bool? cubeShader,
+  }) {
+    final cubeLayout = cubeShader ?? env.usesCubeRadianceLayout;
     final mipLayout = env.usesMipRadianceLayout;
-    // 2D atlas (real on the equirect layouts, a dummy on the cube layout).
-    // Horizontal repeat (longitude wraps), vertical clamp. The mip layout
-    // needs a linear mip filter for textureLod to take effect; the legacy
-    // band atlas has a single level, where the mip filter is inert.
+    // A material built without the cube variant keeps its 2D sampler, which
+    // cannot read a cubemap. Bind a 2D placeholder rather than a texture the
+    // sampler would misread, and say so once.
+    if (cubeLayout != env.usesCubeRadianceLayout) {
+      assert(() {
+        if (!_warnedLayoutMismatch) {
+          _warnedLayoutMismatch = true;
+          debugPrint(
+            'flutter_scene: a material that samples the environment has no '
+            'cubemap-radiance variant, so it contributes no image-based '
+            'specular. Pass radianceCubeFragmentShader (the entry built with '
+            'FLUTTER_SCENE_RADIANCE_CUBE) when constructing it.',
+          );
+        }
+        return true;
+      }());
+      pass.bindTexture(
+        shader.cachedUniformSlot('prefiltered_radiance'),
+        Material.getBlackPlaceholderTexture(),
+        sampler: _radianceSampler(false),
+      );
+      pass.bindUniform(
+        shader.cachedUniformSlot('RadianceLayoutInfo'),
+        _layoutAtlas,
+      );
+      return;
+    }
+    // The cube wants mip-linear for the roughness textureLod and clamped
+    // faces. The 2D mip equirect needs the linear mip filter too; the legacy
+    // band atlas has a single level, where the mip filter is inert, and both
+    // repeat horizontally (longitude wraps) and clamp vertically.
     pass.bindTexture(
-      shader.getUniformSlot('prefiltered_radiance'),
-      env.prefilteredRadianceTexture,
-      sampler: _radianceSampler(mipLayout),
+      shader.cachedUniformSlot('prefiltered_radiance'),
+      env.prefilteredRadiance,
+      sampler: cubeLayout ? _cubeSampler : _radianceSampler(mipLayout),
     );
-    // Radiance cubemap (real on the cube layout, a dummy otherwise). Mip-linear
-    // for the roughness textureLod; clamp the faces.
-    pass.bindTexture(
-      shader.getUniformSlot('prefiltered_radiance_cube'),
-      env.prefilteredRadianceCube,
-      sampler: _cubeSampler,
-    );
-    pass.bindUniform(
-      shader.getUniformSlot('RadianceLayoutInfo'),
-      cubeLayout ? _layoutCube : (mipLayout ? _layoutMip : _layoutAtlas),
-    );
+    // Only the 2D variants read the layout flag, to tell the mip equirect from
+    // the legacy band atlas. The cube variant declares the block through the
+    // shared include but never samples it, so it has no live binding to fill
+    // and binding one anyway is rejected.
+    if (!cubeLayout) {
+      pass.bindUniform(
+        shader.cachedUniformSlot('RadianceLayoutInfo'),
+        mipLayout ? _layoutMip : _layoutAtlas,
+      );
+    }
   }
 
   // Pass-scoped memo for the engine-constant bind set. Bindings persist
@@ -324,6 +561,7 @@ class EngineLightingUniforms {
   static gpu.RenderPass? _memoPass;
   static final Map<gpu.Shader, (Lighting, EnvironmentMap)> _texturesMemo = {};
   static final Map<gpu.Shader, Lighting> _fogMemo = {};
+  static final Map<gpu.Shader, Lighting> _viewInfoMemo = {};
 
   /// Forgets all memoized bindings; the encoder calls this whenever it clears
   /// the render pass's bindings.
@@ -331,6 +569,7 @@ class EngineLightingUniforms {
     _memoPass = null;
     _texturesMemo.clear();
     _fogMemo.clear();
+    _viewInfoMemo.clear();
   }
 
   static bool _memoPassIs(gpu.RenderPass pass) {
@@ -338,6 +577,7 @@ class EngineLightingUniforms {
     _memoPass = pass;
     _texturesMemo.clear();
     _fogMemo.clear();
+    _viewInfoMemo.clear();
     return false;
   }
 
@@ -347,8 +587,13 @@ class EngineLightingUniforms {
     gpu.RenderPass pass,
     gpu.Shader shader,
     Lighting lighting,
-    EnvironmentMap env,
-  ) {
+    EnvironmentMap env, {
+    bool bindSsao = true,
+    bool bindShadows = true,
+    bool bindDiffuseSh = true,
+    bool bindEnvironment = true,
+    bool? cubeShader,
+  }) {
     if (_memoPassIs(pass)) {
       final previous = _texturesMemo[shader];
       if (previous != null &&
@@ -358,48 +603,65 @@ class EngineLightingUniforms {
       }
     }
     _texturesMemo[shader] = (lighting, env);
-    bindPrefilteredRadiance(pass, shader, env);
-    pass.bindTexture(
-      shader.getUniformSlot('brdf_lut'),
-      Material.getBrdfLutTexture(),
-      sampler: _clampLinearSampler,
-    );
-    pass.bindTexture(
-      shader.getUniformSlot('shadow_map'),
-      Material.whitePlaceholder(lighting.shadowMap),
-      // The atlas is fp32. GLES devices may support rendering/sampling float
-      // textures without GL_OES_texture_float_linear, making linear filtering
-      // incomplete. The shader already performs PCF explicitly, so nearest is
-      // the portable choice.
-      sampler: _nearestSampler,
-    );
-    // Diffuse irradiance SH coefficients, point-sampled (each texel is one
-    // coefficient). During a cross-fade [Lighting.diffuseShTexture] carries a
-    // 9x2 composite holding both environments' rows; otherwise the primary's
-    // own 9x1 texture is bound and both shader row coordinates land on its
-    // single row. Sampled in EvaluateDiffuseSH.
-    pass.bindTexture(
-      shader.getUniformSlot('sh_coefficients'),
-      lighting.diffuseShTexture ?? env.diffuseShTexture,
-      sampler: _nearestClampSampler,
-    );
+    if (bindEnvironment) {
+      bindPrefilteredRadiance(pass, shader, env, cubeShader: cubeShader);
+      pass.bindTexture(
+        shader.cachedUniformSlot('brdf_lut'),
+        Material.getBrdfLutTexture(),
+        sampler: _clampLinearSampler,
+      );
+    }
+    if (bindShadows) {
+      pass.bindTexture(
+        shader.cachedUniformSlot('shadow_map'),
+        Material.whitePlaceholder(lighting.shadowMap),
+        // The atlas is fp32. GLES devices may support rendering/sampling float
+        // textures without GL_OES_texture_float_linear, making linear filtering
+        // incomplete. The shader already performs PCF explicitly, so nearest is
+        // the portable choice.
+        sampler: _nearestSampler,
+      );
+    }
+    // The environment's diffuse SH coefficients, or the irradiance field's
+    // atlas (whose first two rows are that same strip) when the field is on.
+    // During a cross-fade [Lighting.diffuseShTexture] carries a 9x2 composite
+    // holding both environments' rows; otherwise the primary's own 9x1
+    // texture is bound and both shader row coordinates land on its single
+    // row. Sampled in EvaluateDiffuseSH. A baked-lightmap variant reads its
+    // diffuse ambient from the lightmap and declares no such sampler.
+    if (bindDiffuseSh && bindEnvironment) {
+      final field = lighting.irradianceField;
+      pass.bindTexture(
+        shader.cachedUniformSlot('irradiance_field'),
+        field?.atlas ?? lighting.diffuseShTexture ?? env.diffuseShTexture,
+        sampler: field != null ? _clampLinearSampler : _nearestClampSampler,
+      );
+    }
     // The secondary cross-fade environment's radiance (the *_b samplers).
     // When no cross-fade is active the primary is bound here too (a valid
     // no-op, since frag_info.radiance_blend.x is 0 and the shader never
     // reads it).
-    bindSecondaryRadiance(pass, shader, lighting.environmentMapB ?? env);
+    if (bindEnvironment) {
+      bindSecondaryRadiance(
+        pass,
+        shader,
+        lighting.environmentMapB ?? env,
+        primary: env,
+        cubeShader: cubeShader,
+      );
+    }
     // Punctual light parameters (all scene lights) and the per-object light
     // index buffer, both RGBA32F data textures, point-sampled (each texel is
     // packed data). White placeholders are bound when there are no lights or no
     // reached items; the shader never reads them because the per-object count is
     // 0.
     pass.bindTexture(
-      shader.getUniformSlot('punctual_lights'),
+      shader.cachedUniformSlot('punctual_lights'),
       Material.whitePlaceholder(lighting.punctualParamsTexture),
       sampler: _nearestClampSampler,
     );
     pass.bindTexture(
-      shader.getUniformSlot('punctual_index'),
+      shader.cachedUniformSlot('punctual_index'),
       Material.whitePlaceholder(lighting.punctualIndexTexture),
       sampler: _nearestClampSampler,
     );
@@ -407,10 +669,114 @@ class EngineLightingUniforms {
     // occlusion buffer upsamples smoothly; a white placeholder makes the
     // sample a no-op when occlusion is off. The shader gates it on
     // ssao_params.x regardless.
+    if (bindSsao) {
+      pass.bindTexture(
+        shader.cachedUniformSlot('ssao_texture'),
+        Material.whitePlaceholder(lighting.ssaoMap),
+        sampler: samplerOrPlaceholder(lighting.ssaoMap, _clampLinearSampler),
+      );
+    }
+  }
+
+  /// Binds the engine samplers a shadow-catcher fragment shader declares.
+  ///
+  /// The catcher's generated `main()` never calls `EvaluateLighting`, so the
+  /// radiance, BRDF, and SH samplers (and the fog block) are compiled out of
+  /// it; binding those slots would fail. Its shadow variant, selected exactly
+  /// when [Lighting.shadowMap] is set, is the only one that declares the
+  /// shadow atlas and the punctual textures (its no-shadow twin compiles the
+  /// spot loop out), so those bind only then.
+  static void bindShadowCatcherTextures(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    Lighting lighting,
+  ) {
+    final shadowMap = lighting.shadowMap;
+    if (shadowMap != null) {
+      // fp32 atlas; PCF is explicit in the shader, so nearest is portable.
+      pass.bindTexture(
+        shader.cachedUniformSlot('shadow_map'),
+        shadowMap,
+        sampler: _nearestSampler,
+      );
+      pass.bindTexture(
+        shader.cachedUniformSlot('punctual_lights'),
+        Material.whitePlaceholder(lighting.punctualParamsTexture),
+        sampler: _nearestClampSampler,
+      );
+      pass.bindTexture(
+        shader.cachedUniformSlot('punctual_index'),
+        Material.whitePlaceholder(lighting.punctualIndexTexture),
+        sampler: _nearestClampSampler,
+      );
+    }
     pass.bindTexture(
-      shader.getUniformSlot('ssao_texture'),
+      shader.cachedUniformSlot('ssao_texture'),
       Material.whitePlaceholder(lighting.ssaoMap),
-      sampler: _clampLinearSampler,
+      sampler: samplerOrPlaceholder(lighting.ssaoMap, _clampLinearSampler),
+    );
+  }
+
+  static final Float32List _lightmapInfoScratch = Float32List(12);
+  static final Float32List _sceneInputInfoScratch = Float32List(24);
+
+  /// Packs the `LightmapInfo` std140 block (three vec4s) into [target]. See
+  /// `shaders/lightmap.glsl` for the field layout.
+  @visibleForTesting
+  static void packLightmapInfo(
+    Float32List target, {
+    required TextureTransform transform,
+    required int texCoord,
+    required double intensity,
+    required bool rgbm,
+  }) {
+    target
+      ..[0] = transform.offset.x
+      ..[1] = transform.offset.y
+      ..[2] = transform.scale.x
+      ..[3] = transform.scale.y
+      ..[4] = math.cos(transform.rotation)
+      ..[5] = math.sin(transform.rotation)
+      ..[6] = texCoord.clamp(0, 1).toDouble()
+      ..[7] = rgbm ? 1.0 : 0.0
+      ..[8] = intensity
+      ..[9] = 0.0
+      ..[10] = 0.0
+      ..[11] = 0.0;
+  }
+
+  /// Binds the baked lightmap sampler and its `LightmapInfo` block. Both exist
+  /// only in the `FLUTTER_SCENE_LIGHTMAP` variants, so this runs exactly when
+  /// the material selected one (see `lightmap.glsl`).
+  ///
+  /// The bake replaces the SH diffuse ambient, so an unbound texture reads
+  /// black (no indirect light) rather than white.
+  static void bindLightmap(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer, {
+    required gpu.Texture? texture,
+    required TextureTransform transform,
+    required int texCoord,
+    required double intensity,
+    required bool rgbm,
+    gpu.SamplerOptions? sampler,
+  }) {
+    pass.bindTexture(
+      shader.cachedUniformSlot('lightmap_texture'),
+      texture ?? Material.getBlackPlaceholderTexture(),
+      sampler: sampler ?? _clampLinearSampler,
+    );
+    packLightmapInfo(
+      _lightmapInfoScratch,
+      transform: transform,
+      texCoord: texCoord,
+      intensity: intensity,
+      rgbm: rgbm,
+    );
+    pass.bindUniform(
+      shader.cachedUniformSlot('LightmapInfo'),
+      transientsBuffer.emplace(scratchBytesOf(_lightmapInfoScratch)),
     );
   }
 
@@ -427,40 +793,133 @@ class EngineLightingUniforms {
   ) {
     if (sceneInputs.contains(RenderInput.opaqueSceneColor)) {
       pass.bindTexture(
-        shader.getUniformSlot('scene_opaque_color'),
+        shader.cachedUniformSlot('scene_opaque_color'),
         Material.whitePlaceholder(lighting.opaqueSceneColor),
-        sampler: _clampLinearSampler,
+        sampler: samplerOrPlaceholder(
+          lighting.opaqueSceneColor,
+          _clampLinearSampler,
+        ),
+      );
+    }
+    if (sceneInputs.contains(RenderInput.filteredSceneColor)) {
+      pass.bindTexture(
+        shader.cachedUniformSlot('scene_filtered_color'),
+        Material.whitePlaceholder(lighting.filteredSceneColor),
+        sampler: samplerOrPlaceholder(
+          lighting.filteredSceneColor,
+          _clampLinearSampler,
+        ),
       );
     }
     if (sceneInputs.contains(RenderInput.depth)) {
       pass.bindTexture(
-        shader.getUniformSlot('scene_depth'),
+        shader.cachedUniformSlot('scene_depth'),
         Material.whitePlaceholder(lighting.sceneDepthLinear),
         sampler: _nearestClampSampler,
       );
     }
   }
 
+  /// Binds the standalone `SceneInputInfo` block that
+  /// `shaders/scene_inputs.glsl` declares, carrying what a `.fmat` material
+  /// reads out of `FragInfo`: which inputs exist this frame, the render-target
+  /// size the screen UV comes from, and the camera basis a refraction projects
+  /// against. A raw [gpu.Shader] has no `FragInfo`, so without this it can
+  /// neither gate on availability nor find the UV to sample with.
+  ///
+  /// Does nothing when the shader does not declare the block, which is both
+  /// the material that computes its own mapping and the one whose declaration
+  /// was optimized away. Unlike a sampler, an absent block reflects as a null
+  /// size, so this is detectable rather than a bad bind.
+  static void bindSceneInputInfo(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    Lighting lighting,
+    TransientWriter transientsBuffer,
+  ) {
+    final slot = shader.cachedUniformSlot('SceneInputInfo');
+    if (slot.sizeInBytes == null) return;
+
+    final info = _sceneInputInfoScratch..fillRange(0, 24, 0.0);
+    info[0] = lighting.opaqueSceneColor != null ? 1.0 : 0.0;
+    info[1] = lighting.sceneDepthLinear != null ? 1.0 : 0.0;
+    info[2] = lighting.filteredSceneColor != null ? 1.0 : 0.0;
+    final viewport = lighting.viewportSize;
+    info[4] = viewport.width;
+    info[5] = viewport.height;
+    info[6] = viewport.width > 0 ? 1.0 / viewport.width : 0.0;
+    info[7] = viewport.height > 0 ? 1.0 / viewport.height : 0.0;
+    final forward = lighting.cameraForward;
+    if (forward != null) {
+      info[8] = forward.x;
+      info[9] = forward.y;
+      info[10] = forward.z;
+    }
+    info[11] = lighting.projectionScaleY;
+    final right = lighting.cameraRight;
+    if (right != null) {
+      info[12] = right.x;
+      info[13] = right.y;
+      info[14] = right.z;
+    }
+    info[15] = lighting.projectionScaleX;
+    final up = lighting.cameraUp;
+    if (up != null) {
+      info[16] = up.x;
+      info[17] = up.y;
+      info[18] = up.z;
+    }
+    info[20] = lighting.projectionOffsetX;
+    info[21] = lighting.projectionOffsetY;
+    info[22] = lighting.orthographic ? 1.0 : 0.0;
+    pass.bindUniform(slot, transientsBuffer.emplace(scratchBytesOf(info)));
+  }
+
   /// Binds the secondary cross-fade environment's prefiltered radiance to the
-  /// `prefiltered_radiance_b` / `prefiltered_radiance_cube_b` samplers (the
-  /// specular pair only, no diffuse SH). Shared by the lit material and the
-  /// environment skybox; both share the primary's [RadianceLayoutInfo], so the
-  /// layout flag is not re-bound here.
+  /// `prefiltered_radiance_b` sampler (the specular term only, no diffuse SH).
+  /// Shared by the lit material and the environment skybox; both share the
+  /// primary's [RadianceLayoutInfo], so the layout flag is not re-bound here.
+  ///
+  /// [primary] selects the shader variant in use, so a secondary built in the
+  /// other layout cannot be bound. It falls back to [primary], which leaves
+  /// the cross-fade sampling one environment instead of binding a cube to a 2D
+  /// sampler.
+  static bool _warnedLayoutMismatch = false;
+
   static void bindSecondaryRadiance(
     gpu.RenderPass pass,
     gpu.Shader shader,
-    EnvironmentMap env,
-  ) {
-    final mipLayout = env.usesMipRadianceLayout;
+    EnvironmentMap env, {
+    required EnvironmentMap primary,
+    bool? cubeShader,
+  }) {
+    if (cubeShader != null && cubeShader != primary.usesCubeRadianceLayout) {
+      pass.bindTexture(
+        shader.cachedUniformSlot('prefiltered_radiance_b'),
+        Material.getBlackPlaceholderTexture(),
+        sampler: _radianceSampler(false),
+      );
+      return;
+    }
+    final source = env.usesCubeRadianceLayout == primary.usesCubeRadianceLayout
+        ? env
+        : primary;
+    assert(() {
+      if (!identical(source, env)) {
+        debugPrint(
+          'flutter_scene: the cross-faded environment uses a different '
+          'prefiltered radiance layout than the primary; its specular '
+          'contribution is skipped.',
+        );
+      }
+      return true;
+    }());
     pass.bindTexture(
-      shader.getUniformSlot('prefiltered_radiance_b'),
-      env.prefilteredRadianceTexture,
-      sampler: _radianceSampler(mipLayout),
-    );
-    pass.bindTexture(
-      shader.getUniformSlot('prefiltered_radiance_cube_b'),
-      env.prefilteredRadianceCube,
-      sampler: _cubeSampler,
+      shader.cachedUniformSlot('prefiltered_radiance_b'),
+      source.prefilteredRadiance,
+      sampler: source.usesCubeRadianceLayout
+          ? _cubeSampler
+          : _radianceSampler(source.usesMipRadianceLayout),
     );
   }
 }

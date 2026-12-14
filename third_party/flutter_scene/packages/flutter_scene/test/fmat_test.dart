@@ -84,7 +84,84 @@ fragment { void Surface(inout MaterialInputs material) {} }
       expect(m.shadingModel, FmatShadingModel.lit);
       expect(m.blending, FmatBlending.opaque);
       expect(m.culling, FmatCulling.back);
+      expect(m.depthWrite, isFalse);
       expect(m.parameters, isEmpty);
+    });
+
+    test('parses translucent depth writes into the sidecar', () {
+      final m = parseFmat('''
+material {
+  name: "Glass",
+  blending: alpha,
+  depth_write: true,
+}
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(m.depthWrite, isTrue);
+      expect(buildSidecar(m)['depth_write'], isTrue);
+    });
+
+    test('parses depth_test into the AST and the sidecar', () {
+      final m = parseFmat('''
+material {
+  name: "Decal",
+  blending: alpha,
+  culling: front,
+  depth_test: always,
+}
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(m.depthTest, FmatDepthTest.always);
+      expect(buildSidecar(m)['depth_test'], 'always');
+
+      // The default is the plain occluding test, and it stays out of the
+      // sidecar so every existing material's metadata is unchanged.
+      final byDefault = parseFmat('''
+material { name: "Plain", blending: alpha }
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(byDefault.depthTest, FmatDepthTest.lessEqual);
+      expect(buildSidecar(byDefault).containsKey('depth_test'), isFalse);
+
+      final explicit = parseFmat('''
+material { name: "Explicit", blending: alpha, depth_test: less_equal }
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(explicit.depthTest, FmatDepthTest.lessEqual);
+
+      expect(
+        () => parseFmat('''
+material { name: "X", blending: alpha, depth_test: greater }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('must be `less_equal` or `always`'),
+      );
+      // The test only applies in the translucent pass.
+      expect(
+        () => parseFmat('''
+material { name: "X", depth_test: always }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('needs `blending: alpha`'),
+      );
+    });
+
+    test('parses blending: additive on lit and unlit alike', () {
+      final lit = parseFmat('''
+material { name: "AddLit", shading_model: lit, blending: additive }
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(lit.blending, FmatBlending.additive);
+
+      final unlit = parseFmat('''
+material { name: "AddUnlit", shading_model: unlit, blending: additive }
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(1.0);
+  }
+}
+''');
+      expect(unlit.blending, FmatBlending.additive);
     });
 
     test('parses engine_inputs and rejects invalid combinations', () {
@@ -93,18 +170,29 @@ material {
   name: "Water",
   shading_model: lit,
   blending: alpha,
-  engine_inputs: [scene_color, scene_depth],
+  engine_inputs: [scene_color, filtered_scene_color, scene_depth],
 }
 fragment { void Surface(inout MaterialInputs material) {} }
 ''');
-      expect(m.engineInputs, ['scene_color', 'scene_depth']);
+      expect(m.engineInputs, [
+        'scene_color',
+        'filtered_scene_color',
+        'scene_depth',
+      ]);
       final sidecar = buildSidecar(m);
-      expect(sidecar['engine_inputs'], ['scene_color', 'scene_depth']);
+      expect(sidecar['engine_inputs'], [
+        'scene_color',
+        'filtered_scene_color',
+        'scene_depth',
+      ]);
+      // The samplers and accessors compile in through the shared include,
+      // gated by what the material declared.
       final glsl = emitFragmentGlsl(m);
-      expect(glsl, contains('uniform sampler2D scene_opaque_color;'));
-      expect(glsl, contains('uniform sampler2D scene_depth;'));
-      expect(glsl, contains('vec3 GetSceneColor(vec2 uv_offset)'));
-      expect(glsl, contains('float GetSceneDepth(vec2 uv_offset)'));
+      expect(glsl, contains('#define FLUTTER_SCENE_SCENE_COLOR'));
+      expect(glsl, contains('#define FLUTTER_SCENE_SCENE_DEPTH'));
+      expect(glsl, contains('#include <material_engine_lighting.glsl>'));
+      expect(glsl, contains('#include <filtered_scene_color.glsl>'));
+      expect(glsl, isNot(contains('TransmissionWeight0')));
 
       // Unknown entries are rejected.
       expect(
@@ -114,14 +202,122 @@ fragment { void Surface(inout MaterialInputs material) {} }
 '''),
         _throwsFmat('Unknown `engine_inputs` entry'),
       );
-      // Unlit materials cannot declare engine inputs (the samplers ride the
-      // engine lighting frame data).
       expect(
         () => parseFmat('''
-material { name: "X", shading_model: unlit, engine_inputs: [scene_color] }
+material { name: "X", engine_inputs: [filtered_scene_color] }
 fragment { void Surface(inout MaterialInputs material) {} }
 '''),
-        _throwsFmat('requires `shading_model: lit`'),
+        _throwsFmat('requires `scene_color`'),
+      );
+    });
+
+    test('physical materials enable layered inputs and engine textures', () {
+      final material = parseFmat('''
+material {
+  name: "Physical",
+  shading_model: physical,
+  engine_inputs: [scene_color],
+}
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(material.shadingModel, FmatShadingModel.physical);
+      final glsl = emitFragmentGlsl(material);
+      expect(glsl, contains('#define FLUTTER_SCENE_PHYSICAL_MATERIAL'));
+      expect(glsl, contains('#include <material_lighting.glsl>'));
+      expect(glsl, contains('#define FLUTTER_SCENE_SCENE_COLOR'));
+      expect(buildSidecar(material)['shading_model'], 'physical');
+    });
+
+    test('unlit materials may declare engine inputs', () {
+      final m = parseFmat('''
+material {
+  name: "Haze",
+  shading_model: unlit,
+  blending: additive,
+  engine_inputs: [scene_color],
+}
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(GetSceneColor(vec2(0.01, 0.0)), 1.0);
+  }
+}
+''');
+      expect(m.shadingModel, FmatShadingModel.unlit);
+      expect(m.engineInputs, ['scene_color']);
+      expect(buildSidecar(m)['engine_inputs'], ['scene_color']);
+    });
+
+    test('parses scene_color_reach into the AST and the sidecar', () {
+      final m = parseFmat('''
+material {
+  name: "Reach",
+  shading_model: unlit,
+  engine_inputs: [scene_color],
+  scene_color_reach: 0.25,
+}
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(GetSceneColor(vec2(0.0)), 1.0);
+  }
+}
+''');
+      expect(m.sceneColorReach, 0.25);
+      expect(buildSidecar(m)['scene_color_reach'], 0.25);
+
+      // Omitted means unbounded, so nothing lands in the sidecar.
+      final unbounded = parseFmat('''
+material { name: "Unbounded", engine_inputs: [scene_color] }
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(unbounded.sceneColorReach, isNull);
+      expect(buildSidecar(unbounded).containsKey('scene_color_reach'), isFalse);
+
+      expect(
+        () => parseFmat('''
+material { name: "X", engine_inputs: [scene_color], scene_color_reach: -1.0 }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('must not be negative'),
+      );
+      expect(
+        () => parseFmat('''
+material { name: "X", scene_color_reach: 0.5 }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('requires `engine_inputs`'),
+      );
+    });
+
+    test('an unlit surface material carries no RadianceLayoutInfo block', () {
+      // The block is only written by the engine lighting path, and nothing
+      // binds it on an unlit material (see PreprocessedMaterial.bind). A
+      // fragment-stage uniform block no draw writes is reflected at set 0 /
+      // binding 0, which collides with the vertex stage's FrameInfo: GLES
+      // resolves uniforms per stage and ignores it, Vulkan builds one
+      // descriptor set layout for both stages and every draw with the
+      // material disappears.
+      final m = parseFmat('''
+material { name: "U", shading_model: unlit }
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(SphericalToEquirectangular(vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
+  }
+}
+''');
+      final glsl = emitFragmentGlsl(m);
+      // texture.glsl is still included -- unlit shaders use its UV helpers.
+      expect(glsl, contains('#include <texture.glsl>'));
+      expect(glsl, contains('#define FLUTTER_SCENE_NO_ENGINE_RADIANCE'));
+    });
+
+    test('a lit material keeps the RadianceLayoutInfo block', () {
+      final m = parseFmat('''
+material { name: "L", shading_model: lit }
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(
+        emitFragmentGlsl(m),
+        isNot(contains('#define FLUTTER_SCENE_NO_ENGINE_RADIANCE')),
       );
     });
 
@@ -133,6 +329,7 @@ fragment { void Surface(inout MaterialInputs material) {} }
       expect(m.engineInputs, isEmpty);
       final glsl = emitFragmentGlsl(m);
       expect(glsl, isNot(contains('scene_opaque_color')));
+      expect(glsl, isNot(contains('scene_filtered_color')));
       expect(glsl, isNot(contains('uniform sampler2D scene_depth;')));
       expect(buildSidecar(m).containsKey('engine_inputs'), isFalse);
     });
@@ -156,12 +353,12 @@ fragment { void Surface(inout MaterialInputs material) {} }
       expect(c.glsl, contains('#include <material_lighting.glsl>'));
       expect(c.glsl, contains('#include <material_engine_lighting.glsl>'));
       expect(c.glsl, contains('uniform MaterialParams {'));
-      expect(c.glsl, contains('  vec4 tint;'));
-      expect(c.glsl, contains('  int steps;'));
+      expect(c.glsl, contains('  highp vec4 tint;'));
+      expect(c.glsl, contains('  highp int steps;'));
       expect(c.glsl, contains('material_params;'));
       expect(c.glsl, contains('uniform sampler2D detail_texture;'));
       expect(c.glsl, contains('#line ${c.material.fragmentSourceLine}'));
-      expect(c.glsl, contains('frag_color = EvaluateLighting(material);'));
+      expect(c.glsl, contains('return EvaluateLighting(material);'));
       expect(c.glsl, contains('Surface(material);'));
     });
 
@@ -180,6 +377,95 @@ fragment {
         c.glsl,
         contains('vec4(material.base_color.rgb, 1.0) * material.base_color.a'),
       );
+    });
+
+    test('additive unlit zeroes output alpha, keeps premultiplied rgb', () {
+      final c = compileFmat('''
+material { name: "AddU", shading_model: unlit, blending: additive }
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(1.0);
+  }
+}
+''');
+      expect(
+        c.glsl,
+        contains(
+          'return vec4(material.base_color.rgb * '
+          'material.base_color.a, 0.0);',
+        ),
+      );
+    });
+
+    test('additive lit zeroes output alpha, keeps lit rgb', () {
+      final c = compileFmat('''
+material { name: "AddL", shading_model: lit, blending: additive }
+fragment { void Surface(inout MaterialInputs material) {} }
+''');
+      expect(c.glsl, contains('vec4 lit = EvaluateLighting(material);'));
+      expect(c.glsl, contains('return vec4(lit.rgb, 0.0);'));
+    });
+
+    test(
+      'unlit engine inputs pull in the scene-input include, not lighting',
+      () {
+        final c = compileFmat('''
+material {
+  name: "UHaze",
+  shading_model: unlit,
+  blending: additive,
+  engine_inputs: [scene_color, scene_depth],
+}
+fragment {
+  void Surface(inout MaterialInputs material) {
+    float behind = GetSceneDepth(vec2(0.0)) - GetFragmentViewDepth();
+    material.base_color =
+        vec4(GetSceneColor(vec2(0.01, 0.0)) * behind, 1.0);
+  }
+}
+''');
+        expect(c.glsl, contains('#define FLUTTER_SCENE_SCENE_COLOR'));
+        expect(c.glsl, contains('#define FLUTTER_SCENE_SCENE_DEPTH'));
+        expect(c.glsl, contains('#include <material_scene_inputs.glsl>'));
+        expect(c.glsl, isNot(contains('material_engine_lighting.glsl')));
+        expect(c.glsl, isNot(contains('material_lighting.glsl')));
+        // FragInfo is bound for this material, so the block must survive
+        // compilation even though the accessors are all the shader reads of it.
+        expect(
+          c.glsl,
+          contains('uniform FragmentKeepAlive { vec4 keep_alive; }'),
+        );
+        expect(c.glsl, contains('frag_info.scene_inputs.x'));
+      },
+    );
+
+    test('an unlit material without engine inputs declares no FragInfo', () {
+      final c = compileFmat('''
+material { name: "UPlain", shading_model: unlit }
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(1.0);
+  }
+}
+''');
+      expect(c.glsl, isNot(contains('material_scene_inputs.glsl')));
+      expect(c.glsl, isNot(contains('material_engine_lighting.glsl')));
+      expect(c.glsl, isNot(contains('frag_info')));
+      expect(c.glsl, isNot(contains('FragmentKeepAlive')));
+    });
+
+    test('an unread engine input stays live through the keep-alive', () {
+      // A material that declares an input its Surface() never samples still
+      // has the sampler bound, so a zero-multiplied fetch keeps it live.
+      final c = compileFmat('''
+material { name: "UUnread", shading_model: unlit, engine_inputs: [scene_color] }
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(1.0);
+  }
+}
+''');
+      expect(c.glsl, contains('texture(scene_opaque_color, vec2(0.0)).x'));
     });
 
     test('keeps MaterialParams live when the fragment reads no parameter', () {
@@ -353,8 +639,10 @@ fragment {
       );
       expect(c.glsl, contains('texture(unused_texture, vec2(0.0)).x'));
       expect(c.glsl, contains('texture(unused_cube, vec3(0.0, 0.0, 1.0)).x'));
-      // The sampler the fragment really uses pays no keep-alive fetch.
-      expect(c.glsl, isNot(contains('texture(used_texture, vec2(0.0))')));
+      // A sampler the source names is kept too, since the reference may be
+      // dead code; the fetches sit under a branch that never runs.
+      expect(c.glsl, contains('texture(used_texture, vec2(0.0)).x'));
+      expect(c.glsl, contains('if (fragment_keep_alive.keep_alive.x != 0.0)'));
     });
 
     test(
@@ -378,7 +666,7 @@ fragment {
           c.glsl,
           contains(
             'fragment_keep_alive.keep_alive.x * '
-            'fragment_keep_alive.keep_alive.y',
+            '(texture(tex, vec2(0.0)).x)',
           ),
         );
       },
@@ -433,6 +721,78 @@ sky {
       final samplers = (s['samplers'] as List).cast<Map<String, Object?>>();
       expect(samplers.single['name'], 'detail_texture');
       expect((samplers.single['hint'] as Map)['kind'], 'default_white');
+    });
+
+    test('records additive blending', () {
+      final c = compileFmat('''
+material { name: "Add", shading_model: unlit, blending: additive }
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(1.0);
+  }
+}
+''');
+      expect(c.sidecar['blending'], 'additive');
+    });
+  });
+
+  group('array samplers', () {
+    const source = '''
+material {
+  name: "Layers",
+  shading_model: unlit,
+  parameters: [
+    { type: sampler2DArray, name: layers, hint: default_black },
+    { type: sampler2darray, name: unused_layers },
+  ],
+}
+fragment {
+  void Surface(inout MaterialInputs material) {
+    float a = texture(layers, vec3(GetUV0(), 2.0)).r;
+    material.base_color = vec4(a, 0.0, 0.0, 1.0);
+  }
+}
+''';
+
+    test('parse with the GLSL spelling and the lowercase alias', () {
+      final m = parseFmat(source);
+      expect(m.parameters.map((p) => p.type), [
+        FmatType.sampler2DArray,
+        FmatType.sampler2DArray,
+      ]);
+      expect(m.parameters.every((p) => p.isSampler), isTrue);
+      expect(m.parameters.first.hint?.kind, FmatHintKind.defaultBlack);
+    });
+
+    test('declare top-level uniforms and fetch with vec3 coordinates', () {
+      final c = compileFmat(source);
+      expect(c.glsl, contains('uniform sampler2DArray layers;'));
+      // The keep-alive fetch must use the coordinate type of each sampler, or
+      // the generated shader fails to compile.
+      expect(c.glsl, contains('texture(unused_layers, vec3(0.0)).x'));
+      expect(c.glsl, isNot(contains('texture(layers, vec2(0.0))')));
+    });
+
+    test('record their types in the sidecar', () {
+      final samplers = (compileFmat(source).sidecar['samplers'] as List)
+          .cast<Map<String, Object?>>();
+      expect(samplers.map((s) => s['type']), [
+        'sampler2DArray',
+        'sampler2DArray',
+      ]);
+    });
+
+    test('take placeholders through hint, not default', () {
+      expect(
+        () => parseFmat('''
+material {
+  name: "Bad",
+  parameters: [ { type: sampler2DArray, name: v, default: 1.0 } ],
+}
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('Samplers take a placeholder via `hint`'),
+      );
     });
   });
 
@@ -554,6 +914,24 @@ sky {
 }
 ''';
 
+    test(
+      'a sky that never samples the environment drops the radiance block',
+      () {
+        expect(
+          emitFragmentGlsl(parseFmat(validSky, fileName: 'sky.fmat')),
+          contains('#define FLUTTER_SCENE_NO_ENGINE_RADIANCE'),
+        );
+        final sampling = parseFmat('''
+material { name: "Env", requires: [environment] }
+sky { vec3 Sky(vec3 d) { return SampleEnvironment(d, 0.0); } }
+''', fileName: 'env.fmat');
+        expect(
+          emitFragmentGlsl(sampling),
+          isNot(contains('#define FLUTTER_SCENE_NO_ENGINE_RADIANCE')),
+        );
+      },
+    );
+
     test('parses a sky domain', () {
       final m = parseFmat(validSky, fileName: 'sky.fmat');
       expect(m.domain, FmatDomain.sky);
@@ -609,8 +987,8 @@ sky {
       final m = parseFmat(envSky);
       expect(m.useEnvironment, isTrue);
       final glsl = emitFragmentGlsl(m);
-      expect(glsl, contains('uniform sampler2D prefiltered_radiance;'));
-      expect(glsl, contains('uniform samplerCube prefiltered_radiance_cube;'));
+      expect(glsl, contains('uniform RadianceSampler prefiltered_radiance;'));
+      expect(glsl, isNot(contains('prefiltered_radiance_cube')));
       expect(glsl, contains('vec3 SampleEnvironment('));
       expect(buildSidecar(m)['use_environment'], isTrue);
     });
@@ -630,7 +1008,7 @@ sky { vec3 Sky(vec3 direction) { return vec3(0.0); } }
       expect(m.useEnvironment, isFalse);
       expect(
         emitFragmentGlsl(m),
-        isNot(contains('uniform sampler2D prefiltered_radiance;')),
+        isNot(contains('uniform RadianceSampler prefiltered_radiance;')),
       );
       expect(buildSidecar(m).containsKey('use_environment'), isFalse);
     });
@@ -927,6 +1305,246 @@ vertex { void Vertex(inout VertexInputs vertex) {} }
 fragment { void Surface(inout MaterialInputs material) {} }
 '''),
         _throwsFmat('collides with a parameter or varying'),
+      );
+    });
+  });
+
+  group('instance attributes', () {
+    const withInstanceAttributes = '''
+material {
+  name: "Inst",
+  shading_model: unlit,
+  instance_attributes: [
+    { type: float, name: wobble },
+    { type: vec3, name: tint_shift },
+    { type: vec2, name: uv_pan },
+  ],
+}
+vertex {
+  void Vertex(inout VertexInputs vertex) {
+    vertex.world_position.y += sin(instance_wobble);
+  }
+}
+fragment {
+  void Surface(inout MaterialInputs material) {
+    material.base_color = vec4(GetInstanceTintShift(), 1.0);
+    PrepareMaterial(material);
+  }
+}
+''';
+
+    test('parses declared attributes in order', () {
+      final m = parseFmat(withInstanceAttributes);
+      expect(m.instanceAttributes.map((a) => a.name), [
+        'wobble',
+        'tint_shift',
+        'uv_pan',
+      ]);
+      expect(m.instanceAttributes.map((a) => a.type), [
+        FmatType.float_,
+        FmatType.vec3,
+        FmatType.vec2,
+      ]);
+    });
+
+    test('appends after the fixed record and pads a vec3 to 16 bytes', () {
+      final m = parseFmat(withInstanceAttributes);
+      expect(kInstanceRecordBaseBytes, 80);
+      expect(m.instanceAttributes.map((a) => a.byteOffset), [80, 84, 100]);
+      // tint_shift occupies 16 bytes though it is 12 wide, so uv_pan starts at
+      // 100 rather than 96.
+      expect(m.instanceAttributes[1].packedFloats, 4);
+      expect(m.instanceRecordBytes, 108);
+    });
+
+    test('derives the input, varying, and accessor names', () {
+      final a = parseFmat(withInstanceAttributes).instanceAttributes[1];
+      expect(a.inputName, 'instance_tint_shift');
+      expect(a.varyingName, 'v_instance_tint_shift');
+      expect(a.accessorName, 'GetInstanceTintShift');
+    });
+
+    test('the unskinned variant declares each attribute as an in', () {
+      final unskinned = emitVertexGlsl(
+        parseFmat(withInstanceAttributes),
+      )['InstUnskinnedVertex']!;
+      expect(unskinned, contains('in float instance_wobble;'));
+      expect(unskinned, contains('in vec3 instance_tint_shift;'));
+      expect(unskinned, contains('in vec2 instance_uv_pan;'));
+      // A declared input the hook never reads must survive the optimizer.
+      expect(
+        unskinned,
+        contains(
+          '#define MATERIAL_ATTRIBUTES_KEEP_ALIVE (instance_wobble + '
+          'instance_tint_shift.x + instance_uv_pan.x)',
+        ),
+      );
+    });
+
+    test('variants without an instance-rate slot read zero', () {
+      final variants = emitVertexGlsl(parseFmat(withInstanceAttributes));
+      for (final key in ['InstSkinnedVertex', 'InstUnskinnedDepthVertex']) {
+        expect(variants[key], contains('float instance_wobble = 0.0;'));
+        expect(
+          variants[key],
+          contains('vec3 instance_tint_shift = vec3(0.0);'),
+        );
+        expect(variants[key], isNot(contains('in float instance_wobble;')));
+      }
+    });
+
+    test('forwards a varying only for the attributes Surface() reads', () {
+      final material = parseFmat(withInstanceAttributes);
+      expect(forwardedInstanceAttributes(material).map((a) => a.name), [
+        'tint_shift',
+      ]);
+      final fragment = emitFragmentGlsl(material);
+      expect(fragment, contains('in vec3 v_instance_tint_shift;'));
+      expect(
+        fragment,
+        contains(
+          'vec3 GetInstanceTintShift() { return v_instance_tint_shift; }',
+        ),
+      );
+      expect(fragment, isNot(contains('v_instance_wobble')));
+
+      final unskinned = emitVertexGlsl(material)['InstUnskinnedVertex']!;
+      expect(unskinned, contains('out vec3 v_instance_tint_shift;'));
+      expect(
+        unskinned,
+        contains(
+          '#define MATERIAL_INSTANCE_VARYINGS '
+          'v_instance_tint_shift = instance_tint_shift;',
+        ),
+      );
+      expect(unskinned, isNot(contains('out float v_instance_wobble;')));
+    });
+
+    test('a material declaring none emits no instance-attribute plumbing', () {
+      final material = parseFmat('''
+material { name: "Plain", shading_model: unlit }
+vertex { void Vertex(inout VertexInputs vertex) {} }
+fragment {
+  void Surface(inout MaterialInputs material) { PrepareMaterial(material); }
+}
+''');
+      expect(emitFragmentGlsl(material), isNot(contains('v_instance_')));
+      for (final glsl in emitVertexGlsl(material).values) {
+        expect(glsl, isNot(contains('MATERIAL_INSTANCE_VARYINGS')));
+      }
+      expect(
+        buildSidecar(material).containsKey('instance_attributes'),
+        isFalse,
+      );
+    });
+
+    test('records the resolved offsets in the sidecar', () {
+      final sidecar = buildSidecar(parseFmat(withInstanceAttributes));
+      expect(sidecar['instance_attributes'], [
+        {'name': 'wobble', 'type': 'float', 'offset': 80},
+        {'name': 'tint_shift', 'type': 'vec3', 'offset': 84},
+        {'name': 'uv_pan', 'type': 'vec2', 'offset': 100},
+      ]);
+      expect(sidecar['instance_record_bytes'], 108);
+    });
+
+    test('rejects a matrix instance attribute', () {
+      for (final type in ['mat3', 'mat4']) {
+        expect(
+          () => parseFmat('''
+material { name: "X", instance_attributes: [ { type: $type, name: m } ] }
+vertex { void Vertex(inout VertexInputs vertex) {} }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+          _throwsFmat('spans several instance-rate inputs'),
+          reason: type,
+        );
+      }
+    });
+
+    test('rejects a non-interpolatable instance attribute type', () {
+      expect(
+        () => parseFmat('''
+material { name: "X", instance_attributes: [ { type: int, name: i } ] }
+vertex { void Vertex(inout VertexInputs vertex) {} }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('must be one of float, vec2, vec3, vec4'),
+      );
+    });
+
+    test('rejects a duplicate instance attribute name', () {
+      expect(
+        () => parseFmat('''
+material {
+  name: "X",
+  instance_attributes: [
+    { type: float, name: a },
+    { type: vec2, name: a },
+  ],
+}
+vertex { void Vertex(inout VertexInputs vertex) {} }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('Duplicate instance attribute name'),
+      );
+    });
+
+    test('rejects a collision with a parameter, varying, or attribute', () {
+      expect(
+        () => parseFmat('''
+material {
+  name: "X",
+  attributes: [ { type: float, name: shared } ],
+  instance_attributes: [ { type: float, name: shared } ],
+}
+vertex { void Vertex(inout VertexInputs vertex) {} }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('collides with a parameter, varying, or vertex attribute'),
+      );
+    });
+
+    test('rejects a name deriving a reserved vertex input', () {
+      expect(
+        () => parseFmat('''
+material { name: "X", instance_attributes: [ { type: vec4, name: color } ] }
+vertex { void Vertex(inout VertexInputs vertex) {} }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('reserved vertex input `instance_color`'),
+      );
+    });
+
+    test('rejects instance attributes without a vertex block', () {
+      expect(
+        () => parseFmat('''
+material { name: "X", instance_attributes: [ { type: float, name: a } ] }
+fragment { void Surface(inout MaterialInputs material) {} }
+'''),
+        _throwsFmat('must declare a `vertex'),
+      );
+    });
+
+    test('rejects instance attributes on a sky', () {
+      expect(
+        () => parseFmat('''
+material { name: "X", instance_attributes: [ { type: float, name: a } ] }
+sky { vec3 Sky(vec3 direction) { return vec3(0.0); } }
+'''),
+        _throwsFmat('only supported in surface materials'),
+      );
+    });
+
+    test('stamps framework_varying_schema in sidecar', () {
+      final sidecar = buildSidecar(
+        parseFmat(
+          'material { name: "X" } fragment { void Surface(inout MaterialInputs material) {} }',
+        ),
+      );
+      expect(
+        sidecar['framework_varying_schema'],
+        kFrameworkVaryingSchemaVersion,
       );
     });
   });

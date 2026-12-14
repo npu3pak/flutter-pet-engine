@@ -8,7 +8,7 @@ import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/particle_property_values.dart';
 // ignore: implementation_imports
 import 'package:flutter_scene/src/particles/distribution.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:vector_math/vector_math.dart' show Vector4;
 
 const _labelWidth = 90.0;
@@ -509,7 +509,7 @@ class _InlineNumberState extends State<_InlineNumber> {
   void _commit() {
     if (_ctrl.text == widget.value.toStringAsFixed(3)) return;
     final v = double.tryParse(_ctrl.text);
-    if (v != null) widget.onChanged(v);
+    if (v != null && v.isFinite) widget.onChanged(v);
   }
 
   @override

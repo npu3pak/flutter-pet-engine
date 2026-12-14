@@ -11,6 +11,7 @@ import 'package:flutter_scene/src/texture/texture2d.dart';
 
 import 'package:vector_math/vector_math.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 /// Selects how a sprite's color is blended into the scene.
 /// {@category Materials}
@@ -35,9 +36,6 @@ enum SpriteBlendMode {
 /// Sprites are always treated as translucent (so they are depth-sorted
 /// against the scene and skip the shadow and depth passes) and are drawn
 /// double-sided, since a camera-facing quad's winding is not meaningful.
-/// Set [opaque] to route the sprite through the opaque pass with an alpha
-/// test instead — the depth buffer then resolves ordering exactly (used by
-/// the grass field).
 ///
 /// Wraps the `SpriteFragment` shader from [baseShaderLibrary].
 /// {@category Materials}
@@ -84,6 +82,9 @@ class SpriteMaterial extends Material {
     doubleSided = value; // opaque billboards are drawn double-sided
   }
 
+  @override
+  bool get depthPrepassParticipates => false;
+
   // Soft particles read the opaque linear depth.
   @override
   Set<RenderInput> get sceneInputs =>
@@ -98,7 +99,8 @@ class SpriteMaterial extends Material {
     heightAddressMode: gpu.SamplerAddressMode.clampToEdge,
   );
 
-  // Sprites always blend; they never write depth or cast shadows.
+  // Translucent sprites blend and skip depth; opaque alpha-tested sprites
+  // route through the opaque pass and let the depth buffer resolve ordering.
   @override
   bool isOpaque() => _opaque;
 
@@ -132,13 +134,17 @@ class SpriteMaterial extends Material {
     fragInfo[8] = viewport.width > 0 ? 1.0 / viewport.width : 0.0;
     fragInfo[9] = viewport.height > 0 ? 1.0 / viewport.height : 0.0;
     pass.bindUniform(
-      fragmentShader.getUniformSlot('FragInfo'),
+      fragmentShader.cachedUniformSlot('FragInfo'),
       transientsBuffer.emplace(ByteData.sublistView(fragInfo)),
     );
+    final resolved = resolveTextureSource(colorTexture);
     pass.bindTexture(
-      fragmentShader.getUniformSlot('base_color_texture'),
-      Material.whitePlaceholder(resolveTextureSource(colorTexture)),
-      sampler: textureSourceSampler(colorTexture) ?? sampler,
+      fragmentShader.cachedUniformSlot('base_color_texture'),
+      Material.whitePlaceholder(resolved),
+      sampler: samplerOrPlaceholder(
+        resolved,
+        textureSourceSampler(colorTexture) ?? sampler,
+      ),
     );
     // Always bound (a white placeholder when the prepass did not run) so the
     // sampler is never left dangling; the fade is disabled in that case.
@@ -148,8 +154,14 @@ class SpriteMaterial extends Material {
       lighting,
       const {RenderInput.depth},
     );
-    // The sprite shader carries the FogInfo block (fog.glsl) too.
+    // The sprite shader carries the FogInfo block (fog.glsl) and ViewInfo.
     EngineLightingUniforms.bindFog(
+      pass,
+      fragmentShader,
+      transientsBuffer,
+      lighting,
+    );
+    EngineLightingUniforms.bindViewInfo(
       pass,
       fragmentShader,
       transientsBuffer,

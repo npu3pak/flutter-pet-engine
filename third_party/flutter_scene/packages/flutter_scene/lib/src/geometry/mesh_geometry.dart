@@ -36,13 +36,14 @@ enum GeometryStorage {
 /// [GeometryBuilder].
 ///
 /// Callers supply attributes as independent typed arrays (positions,
-/// normals, texture coordinates, colors) and never pack vertex bytes by
+/// normals, texture coordinates, colors, tangents) and never pack vertex bytes by
 /// hand; the arrays are interleaved into the engine vertex layout
 /// internally.
 ///
 /// Pass [GeometryStorage.updatable] as the storage mode to create a
 /// geometry that can be mutated in place. [updatePositions],
-/// [updateNormals], [updateTexCoords], and [updateColors] replace one
+/// [updateNormals], [updateTexCoords], [updateTexCoords1], [updateColors], and
+/// [updateTangents] replace one
 /// attribute when the vertex count is unchanged; [rebuild] replaces
 /// everything and reallocates only when the data outgrows the spare
 /// capacity.
@@ -52,8 +53,8 @@ class MeshGeometry extends UnskinnedGeometry {
   ///
   /// [positions] is required and holds three floats per vertex. The
   /// optional attributes hold, per vertex, three floats for [normals],
-  /// two for [texCoords], and four for [colors]; each must match the
-  /// vertex count implied by [positions] when supplied. Absent
+  /// two for [texCoords] and [texCoords1], and four for [colors] and [tangents];
+  /// each must match the vertex count implied by [positions] when supplied. Absent
   /// attributes fall back to defaults: texture coordinate `(0, 0)` and
   /// color opaque white.
   ///
@@ -67,6 +68,11 @@ class MeshGeometry extends UnskinnedGeometry {
   /// primitives when drawn, and defaults to a triangle list.
   ///
   /// [storage] selects whether the mesh can later be updated in place.
+  /// Pass [bufferArena] to share immutable GPU buffer blocks with other fixed
+  /// meshes. Set [retainCpuData] to false when the mesh does not need
+  /// raycasting or [extractMeshData], avoiding a retained CPU copy after the
+  /// upload. Updatable geometry requires retained CPU data and cannot use an
+  /// arena.
   /// An updatable mesh fixes its indexed-or-not state at construction:
   /// supplying [indices] makes [rebuild] require indices thereafter, and
   /// omitting them makes it reject them. To start empty, pass a
@@ -80,12 +86,22 @@ class MeshGeometry extends UnskinnedGeometry {
     required Float32List positions,
     Float32List? normals,
     Float32List? texCoords,
+    Float32List? texCoords1,
     Float32List? colors,
+    Float32List? tangents,
     List<int>? indices,
     gpu.PrimitiveType primitiveType = gpu.PrimitiveType.triangle,
     Aabb3? bounds,
     this.storage = GeometryStorage.fixed,
+    GeometryBufferArena? bufferArena,
+    this.retainCpuData = true,
   }) {
+    if (storage == GeometryStorage.updatable && bufferArena != null) {
+      throw ArgumentError('Updatable geometry cannot use a buffer arena');
+    }
+    if (storage == GeometryStorage.updatable && !retainCpuData) {
+      throw ArgumentError('Updatable geometry must retain CPU data');
+    }
     if (positions.length % 3 != 0) {
       throw ArgumentError(
         'positions has ${positions.length} floats; expected a multiple of '
@@ -121,8 +137,11 @@ class MeshGeometry extends UnskinnedGeometry {
         vertexCount,
         resolvedNormals,
         texCoords,
+        texCoords1,
         colors,
+        tangents,
         indices,
+        bufferArena,
       );
     } else {
       _indexed = indices != null;
@@ -131,7 +150,9 @@ class MeshGeometry extends UnskinnedGeometry {
         vertexCount,
         resolvedNormals,
         texCoords,
+        texCoords1,
         colors,
+        tangents,
       );
       _positionRing = _RingBufferStream(
         InterleavedLayoutAdapter.positionStreamBytes,
@@ -142,7 +163,13 @@ class MeshGeometry extends UnskinnedGeometry {
       _texCoordRing = _RingBufferStream(
         InterleavedLayoutAdapter.texCoordStreamBytes,
       );
+      _texCoord1Ring = _RingBufferStream(
+        InterleavedLayoutAdapter.texCoord1StreamBytes,
+      );
       _colorRing = _RingBufferStream(InterleavedLayoutAdapter.colorStreamBytes);
+      _tangentRing = _RingBufferStream(
+        InterleavedLayoutAdapter.tangentStreamBytes,
+      );
       _liveVertexCount = vertexCount;
       // Indices first, so the attribute upload can retain them for raycasting.
       if (_indexed) _uploadIndices(indices!);
@@ -157,19 +184,26 @@ class MeshGeometry extends UnskinnedGeometry {
   /// The snapshot's CPU work (vertex assembly, normal generation) can run
   /// on a background isolate; this constructor performs only the GPU
   /// upload. See [MeshData] for the recipe. [storage] selects whether the
-  /// mesh can later be updated in place.
+  /// mesh can later be updated in place. [bufferArena] and [retainCpuData]
+  /// match [MeshGeometry.fromArrays].
   factory MeshGeometry.fromMeshData(
     MeshData data, {
     GeometryStorage storage = GeometryStorage.fixed,
+    GeometryBufferArena? bufferArena,
+    bool retainCpuData = true,
   }) {
     final geometry = MeshGeometry.fromArrays(
       positions: data.positions,
       normals: data.normals,
       texCoords: data.texCoords,
+      texCoords1: data.texCoords1,
       colors: data.colors,
+      tangents: data.tangents,
       indices: data.indices,
       primitiveType: data.primitiveType,
       storage: storage,
+      bufferArena: bufferArena,
+      retainCpuData: retainCpuData,
     );
     for (final entry in data.customAttributes.entries) {
       geometry.setCustomAttribute(
@@ -191,7 +225,9 @@ class MeshGeometry extends UnskinnedGeometry {
       positions: data.positions,
       normals: data.normals,
       texCoords: data.texCoords,
+      texCoords1: data.texCoords1,
       colors: data.colors,
+      tangents: data.tangents,
       indices: data.indices,
     );
     for (final entry in data.customAttributes.entries) {
@@ -206,6 +242,9 @@ class MeshGeometry extends UnskinnedGeometry {
   /// How this geometry's GPU buffers are managed; see [GeometryStorage].
   final GeometryStorage storage;
 
+  /// Whether this mesh keeps CPU attributes for raycasting and extraction.
+  final bool retainCpuData;
+
   // --- Updatable-storage state. Unused while [storage] is fixed. ---
 
   bool _indexed = false;
@@ -219,11 +258,13 @@ class MeshGeometry extends UnskinnedGeometry {
   // write-vs-read race). The index buffer stays single-buffered, since
   // topology-stable updates leave it untouched and only the slow rebuild path
   // rewrites it. [_streamViews] holds the currently bound view of each ring,
-  // in slot order (position, normal, texcoord, color).
+  // in slot order (position, normal, texcoord, color, tangent).
   late final _RingBufferStream _positionRing;
   late final _RingBufferStream _normalRing;
   late final _RingBufferStream _texCoordRing;
+  late final _RingBufferStream _texCoord1Ring;
   late final _RingBufferStream _colorRing;
+  late final _RingBufferStream _tangentRing;
   List<gpu.BufferView> _streamViews = const [];
 
   // The interleaved vertex bytes, built lazily from the structure-of-arrays
@@ -239,42 +280,55 @@ class MeshGeometry extends UnskinnedGeometry {
   /// emits the de-interleaved [soaData] instead; this stays as a convenience
   /// for callers wanting the interleaved form.
   ({Uint8List vertexBytes, Uint8List? indexBytes, bool indices32Bit})
-  get packedData => (
-    vertexBytes: _packedVertexBytes ??= InterleavedLayoutAdapter.packUnskinned(
-      positions: _cpuPositions,
-      vertexCount: _liveVertexCount,
-      normals: _cpuNormals,
-      texCoords: _cpuTexCoords,
-      colors: _cpuColors,
-    ),
-    indexBytes: _packedIndexBytes,
-    indices32Bit: _packedIndices32Bit,
-  );
+  get packedData {
+    _requireReadable('packedData');
+    return (
+      vertexBytes: _packedVertexBytes ??=
+          InterleavedLayoutAdapter.packUnskinned(
+            positions: _cpuPositions,
+            vertexCount: _liveVertexCount,
+            normals: _cpuNormals,
+            texCoords: _cpuTexCoords,
+            texCoords1: _cpuTexCoords1,
+            colors: _cpuColors,
+            tangents: _cpuTangents,
+          ),
+      indexBytes: _packedIndexBytes,
+      indices32Bit: _packedIndices32Bit,
+    );
+  }
 
-  /// The de-interleaved (structure-of-arrays) vertex bytes (the four attribute
+  /// The de-interleaved (structure-of-arrays) vertex bytes
   /// streams concatenated) plus the packed index bytes, for re-emitting this
   /// geometry as a `.fscene` payload with the
   /// [InterleavedLayoutAdapter.unskinnedSoaLayout] layout. Built directly from
   /// the per-attribute CPU streams, no interleave.
   @internal
   ({Uint8List vertexBytes, Uint8List? indexBytes, bool indices32Bit})
-  get soaData => (
-    vertexBytes: InterleavedLayoutAdapter.concatUnskinnedStreams(
-      UnskinnedAttributeStreams(
-        position: _bytesOf(_cpuPositions),
-        normal: _bytesOf(_cpuNormals),
-        texCoord: _bytesOf(_cpuTexCoords),
-        color: _bytesOf(_cpuColors),
+  get soaData {
+    _requireReadable('soaData');
+    return (
+      vertexBytes: InterleavedLayoutAdapter.concatUnskinnedStreams(
+        UnskinnedAttributeStreams(
+          position: _bytesOf(_cpuPositions),
+          normal: _bytesOf(_cpuNormals),
+          texCoord: _bytesOf(_cpuTexCoords),
+          texCoord1: _bytesOf(_cpuTexCoords1),
+          color: _bytesOf(_cpuColors),
+          tangent: _bytesOf(_cpuTangents),
+        ),
       ),
-    ),
-    indexBytes: _packedIndexBytes,
-    indices32Bit: _packedIndices32Bit,
-  );
+      indexBytes: _packedIndexBytes,
+      indices32Bit: _packedIndices32Bit,
+    );
+  }
 
   Float32List _cpuPositions = Float32List(0);
   Float32List _cpuNormals = Float32List(0);
   Float32List _cpuTexCoords = Float32List(0);
+  Float32List _cpuTexCoords1 = Float32List(0);
   Float32List _cpuColors = Float32List(0);
+  Float32List _cpuTangents = Float32List(0);
 
   /// The number of vertices currently drawn.
   int get vertexCount => _liveVertexCount;
@@ -301,11 +355,11 @@ class MeshGeometry extends UnskinnedGeometry {
   }) {
     _ensureUpdatable('updatePositions');
     _checkAttributeLength('positions', positions.length, 3);
-    _cpuPositions = Float32List.fromList(positions);
     _writeStream(
       0,
       _positionRing,
       _cpuPositions,
+      positions,
       dirtyStart: dirtyStart,
       dirtyCount: dirtyCount,
     );
@@ -319,11 +373,11 @@ class MeshGeometry extends UnskinnedGeometry {
   void updateNormals(Float32List normals, {int? dirtyStart, int? dirtyCount}) {
     _ensureUpdatable('updateNormals');
     _checkAttributeLength('normals', normals.length, 3);
-    _cpuNormals = Float32List.fromList(normals);
     _writeStream(
       1,
       _normalRing,
       _cpuNormals,
+      normals,
       dirtyStart: dirtyStart,
       dirtyCount: dirtyCount,
     );
@@ -341,11 +395,29 @@ class MeshGeometry extends UnskinnedGeometry {
   }) {
     _ensureUpdatable('updateTexCoords');
     _checkAttributeLength('texCoords', texCoords.length, 2);
-    _cpuTexCoords = Float32List.fromList(texCoords);
     _writeStream(
       2,
       _texCoordRing,
       _cpuTexCoords,
+      texCoords,
+      dirtyStart: dirtyStart,
+      dirtyCount: dirtyCount,
+    );
+  }
+
+  /// Replaces every secondary texture coordinate.
+  void updateTexCoords1(
+    Float32List texCoords1, {
+    int? dirtyStart,
+    int? dirtyCount,
+  }) {
+    _ensureUpdatable('updateTexCoords1');
+    _checkAttributeLength('texCoords1', texCoords1.length, 2);
+    _writeStream(
+      3,
+      _texCoord1Ring,
+      _cpuTexCoords1,
+      texCoords1,
       dirtyStart: dirtyStart,
       dirtyCount: dirtyCount,
     );
@@ -358,11 +430,31 @@ class MeshGeometry extends UnskinnedGeometry {
   void updateColors(Float32List colors, {int? dirtyStart, int? dirtyCount}) {
     _ensureUpdatable('updateColors');
     _checkAttributeLength('colors', colors.length, 4);
-    _cpuColors = Float32List.fromList(colors);
     _writeStream(
-      3,
+      4,
       _colorRing,
       _cpuColors,
+      colors,
+      dirtyStart: dirtyStart,
+      dirtyCount: dirtyCount,
+    );
+  }
+
+  /// Replaces every vertex tangent, keeping the vertex count unchanged.
+  ///
+  /// Each tangent contains its xyz direction and bitangent sign in w.
+  void updateTangents(
+    Float32List tangents, {
+    int? dirtyStart,
+    int? dirtyCount,
+  }) {
+    _ensureUpdatable('updateTangents');
+    _checkAttributeLength('tangents', tangents.length, 4);
+    _writeStream(
+      5,
+      _tangentRing,
+      _cpuTangents,
+      tangents,
       dirtyStart: dirtyStart,
       dirtyCount: dirtyCount,
     );
@@ -381,7 +473,9 @@ class MeshGeometry extends UnskinnedGeometry {
     required Float32List positions,
     Float32List? normals,
     Float32List? texCoords,
+    Float32List? texCoords1,
     Float32List? colors,
+    Float32List? tangents,
     List<int>? indices,
   }) {
     _ensureUpdatable('rebuild');
@@ -413,7 +507,15 @@ class MeshGeometry extends UnskinnedGeometry {
               )
             : null);
 
-    _setCpuStreams(positions, vertexCount, resolvedNormals, texCoords, colors);
+    _setCpuStreams(
+      positions,
+      vertexCount,
+      resolvedNormals,
+      texCoords,
+      texCoords1,
+      colors,
+      tangents,
+    );
     _liveVertexCount = vertexCount;
     // The rings reallocate themselves when the count outgrows their capacity.
     if (_indexed) _uploadIndices(indices!);
@@ -426,52 +528,92 @@ class MeshGeometry extends UnskinnedGeometry {
     int vertexCount,
     Float32List? normals,
     Float32List? texCoords,
+    Float32List? texCoords1,
     Float32List? colors,
+    Float32List? tangents,
     List<int>? indices,
+    GeometryBufferArena? bufferArena,
   ) {
     _liveVertexCount = vertexCount;
     // Retain the structure-of-arrays attributes (defaults filled). These back
     // both lazy serialization (interleaved on demand) and raycasting, and they
     // are uploaded straight to per-attribute GPU streams with no interleave.
-    _setCpuStreams(positions, vertexCount, normals, texCoords, colors);
+    if (retainCpuData) {
+      _setCpuStreams(
+        positions,
+        vertexCount,
+        normals,
+        texCoords,
+        texCoords1,
+        colors,
+        tangents,
+      );
+    }
     ByteData? indexBytes;
+    TypedData? indexUpload;
     var indexType = gpu.IndexType.int16;
     if (indices != null) {
       final packed = InterleavedLayoutAdapter.packIndices(indices);
       indexBytes = ByteData.sublistView(packed.bytes);
+      // The same bytes again, as the integer list they already are, so the
+      // upload keeps their element type; see Geometry._uploadStreams.
+      indexUpload = InterleavedLayoutAdapter.indexUploadView(
+        packed.bytes,
+        is32Bit: packed.is32Bit,
+      );
       indexType = packed.is32Bit ? gpu.IndexType.int32 : gpu.IndexType.int16;
-      _packedIndexBytes = packed.bytes;
+      if (retainCpuData) _packedIndexBytes = packed.bytes;
       _packedIndices32Bit = packed.is32Bit;
     }
+    // The caller's own arrays, so an attribute it left out binds a shared
+    // default stream instead of a per-mesh copy of the default. The retained
+    // copies above already hold the defaults for readback.
     uploadUnskinnedAttributes(
-      positions: _cpuPositions,
+      positions: positions,
       vertexCount: vertexCount,
-      normals: _cpuNormals,
-      texCoords: _cpuTexCoords,
-      colors: _cpuColors,
-      indices: indexBytes,
+      normals: normals,
+      texCoords: texCoords,
+      texCoords1: texCoords1,
+      colors: colors,
+      tangents: tangents,
+      indices: indexUpload,
       indexType: indexType,
+      bufferArena: bufferArena,
+      retainCpuData: false,
+      shareAbsentStreams: true,
     );
     // Raycast off this geometry's own attribute arrays instead of the
     // transient upload copies, so no extra position/texcoord copy lingers.
     // Keep the index bytes so an indexed mesh raycasts as indexed.
-    setRaycastAttributes(
-      positions: _cpuPositions,
-      texCoords: _cpuTexCoords,
-      normals: _cpuNormals,
-      colors: _cpuColors,
-      indices: indexBytes,
-    );
+    if (retainCpuData) {
+      setRaycastAttributes(
+        positions: _cpuPositions,
+        texCoords: _cpuTexCoords,
+        texCoords1: _cpuTexCoords1,
+        normals: _cpuNormals,
+        colors: _cpuColors,
+        tangents: _cpuTangents,
+        indices: indexBytes,
+      );
+    }
   }
 
-  // Writes all four attribute streams into their rings and binds them.
+  void _requireReadable(String operation) {
+    if (!retainCpuData) {
+      throw StateError('$operation requires retainCpuData');
+    }
+  }
+
+  // Writes all attribute streams into their rings and binds them.
   // Used at construction and on rebuild.
   void _uploadAllStreams() {
     _streamViews = [
       _positionRing.write(_bytesOf(_cpuPositions), _liveVertexCount),
       _normalRing.write(_bytesOf(_cpuNormals), _liveVertexCount),
       _texCoordRing.write(_bytesOf(_cpuTexCoords), _liveVertexCount),
+      _texCoord1Ring.write(_bytesOf(_cpuTexCoords1), _liveVertexCount),
       _colorRing.write(_bytesOf(_cpuColors), _liveVertexCount),
+      _tangentRing.write(_bytesOf(_cpuTangents), _liveVertexCount),
     ];
     setVertexStreams(_streamViews, _liveVertexCount);
     _refreshRaycastData();
@@ -485,11 +627,13 @@ class MeshGeometry extends UnskinnedGeometry {
   void _writeStream(
     int slot,
     _RingBufferStream ring,
-    Float32List attribute, {
+    Float32List attribute,
+    Float32List source, {
     int? dirtyStart,
     int? dirtyCount,
   }) {
     final (start, end) = _resolveDirtyRange(dirtyStart, dirtyCount);
+    attribute.setAll(0, source);
     _streamViews = List<gpu.BufferView>.of(_streamViews);
     _streamViews[slot] = ring.writeRange(
       _bytesOf(attribute),
@@ -524,8 +668,10 @@ class MeshGeometry extends UnskinnedGeometry {
     setRaycastAttributes(
       positions: _cpuPositions,
       texCoords: _cpuTexCoords,
+      texCoords1: _cpuTexCoords1,
       normals: _cpuNormals,
       colors: _cpuColors,
+      tangents: _cpuTangents,
       indices: _packedIndexBytes == null
           ? null
           : ByteData.sublistView(_packedIndexBytes!),
@@ -548,6 +694,10 @@ class MeshGeometry extends UnskinnedGeometry {
     if (_indexBuffer == null ||
         indices.length > _indexCapacity ||
         indexType != _indexType) {
+      // TODO(gpu-release): release the outgrown buffer through
+      // gpuHost.releaseBuffer once nothing unsubmitted can still reference it
+      // (WebGPU rejects a submit that reads a destroyed buffer). It waits for
+      // the collector meanwhile.
       _indexCapacity = nextBufferCapacity(indices.length);
       _indexType = indexType;
       // Host-visible for the same reason as the attribute streams (see
@@ -577,7 +727,9 @@ class MeshGeometry extends UnskinnedGeometry {
     int vertexCount,
     Float32List? normals,
     Float32List? texCoords,
+    Float32List? texCoords1,
     Float32List? colors,
+    Float32List? tangents,
   ) {
     if (normals != null && normals.length != vertexCount * 3) {
       throw ArgumentError(
@@ -590,9 +742,20 @@ class MeshGeometry extends UnskinnedGeometry {
         '${vertexCount * 2}',
       );
     }
+    if (texCoords1 != null && texCoords1.length != vertexCount * 2) {
+      throw ArgumentError(
+        'texCoords1 has ${texCoords1.length} floats; expected '
+        '${vertexCount * 2}',
+      );
+    }
     if (colors != null && colors.length != vertexCount * 4) {
       throw ArgumentError(
         'colors has ${colors.length} floats; expected ${vertexCount * 4}',
+      );
+    }
+    if (tangents != null && tangents.length != vertexCount * 4) {
+      throw ArgumentError(
+        'tangents has ${tangents.length} floats; expected ${vertexCount * 4}',
       );
     }
     _cpuPositions = Float32List.fromList(positions);
@@ -602,9 +765,15 @@ class MeshGeometry extends UnskinnedGeometry {
     _cpuTexCoords = texCoords != null
         ? Float32List.fromList(texCoords)
         : Float32List(vertexCount * 2);
+    _cpuTexCoords1 = texCoords1 != null
+        ? Float32List.fromList(texCoords1)
+        : Float32List(vertexCount * 2);
     _cpuColors = colors != null
         ? Float32List.fromList(colors)
         : _filledStream(vertexCount, 4, const [1.0, 1.0, 1.0, 1.0]);
+    _cpuTangents = tangents != null
+        ? Float32List.fromList(tangents)
+        : Float32List(vertexCount * 4);
   }
 
   void _recomputeBounds() {
@@ -711,6 +880,19 @@ int nextBufferCapacity(int needed, {int minimum = 16}) {
   );
 }
 
+/// [range] with both ends pulled back to [vertexCount].
+///
+/// A mesh that shrank leaves a stale span reaching past the current
+/// snapshot's byte array. Those vertices are no longer rendered, and a later
+/// growth marks them stale again through its full-stream change range.
+({int start, int end}) clampVertexRange(
+  ({int start, int end}) range,
+  int vertexCount,
+) => (
+  start: range.start > vertexCount ? vertexCount : range.start,
+  end: range.end > vertexCount ? vertexCount : range.end,
+);
+
 // A ring of host-visible device buffers for one updatable attribute stream.
 //
 // Vertex data must be CPU-written every update, and `hostVisible` is the
@@ -757,6 +939,8 @@ class _RingBufferStream {
     int dirtyEnd,
   ) {
     if (_buffers.isEmpty || vertexCount > _capacityVertices) {
+      // TODO(gpu-release): release the outgrown ring as the index buffer
+      // above would.
       _capacityVertices = nextBufferCapacity(vertexCount);
       _buffers
         ..clear()
@@ -779,10 +963,14 @@ class _RingBufferStream {
       _cursor = (_cursor + 1) % _ringDepth;
     }
 
-    // The caller's change makes every buffer stale over that span.
+    // The caller's change makes every buffer stale over that span. A mesh that
+    // shrank leaves spans reaching past the new snapshot, so clamp them back.
     final change = (start: dirtyStart, end: dirtyEnd);
     for (var i = 0; i < _stale.length; i++) {
-      _stale[i] = unionVertexRange(_stale[i], change);
+      _stale[i] = clampVertexRange(
+        unionVertexRange(_stale[i], change),
+        vertexCount,
+      );
     }
 
     final buffer = _buffers[_cursor];
@@ -808,11 +996,11 @@ class _RingBufferStream {
 
 /// Assembles a [MeshGeometry] one vertex and triangle at a time.
 ///
-/// The attribute setters ([normal], [texCoord], [color]) are sticky:
-/// each value applies to every [addVertex] call that follows until it is
-/// changed. [addVertex] returns the index of the added vertex; when
-/// [deduplicate] is set, a vertex equal to one already added is merged
-/// and the existing index is returned instead.
+/// The attribute setters ([normal], [texCoord], [texCoord1], [color], and
+/// [tangent]) are sticky. Each value applies to every [addVertex] call that
+/// follows until it is changed. [addVertex] returns the index of the added
+/// vertex. When [deduplicate] is set, a vertex equal to one already added is
+/// merged and the existing index is returned instead.
 ///
 /// ```dart
 /// final geometry = (GeometryBuilder()
@@ -837,13 +1025,17 @@ class GeometryBuilder {
   final List<double> _positions = [];
   final List<double> _normals = [];
   final List<double> _texCoords = [];
+  final List<double> _texCoords1 = [];
   final List<double> _colors = [];
+  final List<double> _tangents = [];
   final List<int> _indices = [];
   final Map<String, int> _vertexLookup = {};
 
   Vector3 _normal = Vector3(0.0, 0.0, 1.0);
   Vector2 _texCoord = Vector2.zero();
+  Vector2 _texCoord1 = Vector2.zero();
   Vector4 _color = Vector4(1.0, 1.0, 1.0, 1.0);
+  Vector4 _tangent = Vector4.zero();
   bool _normalsAuthored = false;
 
   /// The number of vertices added so far.
@@ -870,9 +1062,21 @@ class GeometryBuilder {
     return this;
   }
 
+  /// Sets the secondary texture coordinate for subsequent vertices.
+  GeometryBuilder texCoord1(Vector2 value) {
+    _texCoord1 = value.clone();
+    return this;
+  }
+
   /// Sets the color applied to vertices added after this call.
   GeometryBuilder color(Vector4 value) {
     _color = value.clone();
+    return this;
+  }
+
+  /// Sets the tangent applied to vertices added after this call.
+  GeometryBuilder tangent(Vector4 value) {
+    _tangent = value.clone();
     return this;
   }
 
@@ -894,6 +1098,9 @@ class GeometryBuilder {
   }
 
   /// Adds a triangle referencing three previously added vertex indices.
+  ///
+  /// Vertices must be specified in Counter-Clockwise (CCW) order around the
+  /// outward-facing normal, matching the glTF and engine front-face convention.
   GeometryBuilder addTriangle(int a, int b, int c) {
     final count = vertexCount;
     for (final index in [a, b, c]) {
@@ -918,22 +1125,33 @@ class GeometryBuilder {
       vertexCount: vertexCount,
       normals: _resolveNormals(),
       texCoords: Float32List.fromList(_texCoords),
+      texCoords1: Float32List.fromList(_texCoords1),
       colors: Float32List.fromList(_colors),
+      tangents: Float32List.fromList(_tangents),
     );
   }
 
   /// Builds and GPU-uploads the accumulated mesh.
   ///
   /// Pass [GeometryStorage.updatable] for [storage] to build a mesh that
-  /// can be mutated in place afterwards.
-  MeshGeometry build({GeometryStorage storage = GeometryStorage.fixed}) {
+  /// can be mutated in place afterwards. [bufferArena] and [retainCpuData]
+  /// match [MeshGeometry.fromArrays].
+  MeshGeometry build({
+    GeometryStorage storage = GeometryStorage.fixed,
+    GeometryBufferArena? bufferArena,
+    bool retainCpuData = true,
+  }) {
     return MeshGeometry.fromArrays(
       positions: Float32List.fromList(_positions),
       normals: _resolveNormals(),
       texCoords: Float32List.fromList(_texCoords),
+      texCoords1: Float32List.fromList(_texCoords1),
       colors: Float32List.fromList(_colors),
+      tangents: Float32List.fromList(_tangents),
       indices: _indices.isEmpty ? null : List.of(_indices),
       storage: storage,
+      bufferArena: bufferArena,
+      retainCpuData: retainCpuData,
     );
   }
 
@@ -958,17 +1176,27 @@ class GeometryBuilder {
     _texCoords
       ..add(_texCoord.x)
       ..add(_texCoord.y);
+    _texCoords1
+      ..add(_texCoord1.x)
+      ..add(_texCoord1.y);
     _colors
       ..add(_color.x)
       ..add(_color.y)
       ..add(_color.z)
       ..add(_color.w);
+    _tangents
+      ..add(_tangent.x)
+      ..add(_tangent.y)
+      ..add(_tangent.z)
+      ..add(_tangent.w);
   }
 
   String _vertexKey(Vector3 position) {
     return '${position.x},${position.y},${position.z},'
         '${_normal.x},${_normal.y},${_normal.z},'
         '${_texCoord.x},${_texCoord.y},'
-        '${_color.x},${_color.y},${_color.z},${_color.w}';
+        '${_texCoord1.x},${_texCoord1.y},'
+        '${_color.x},${_color.y},${_color.z},${_color.w},'
+        '${_tangent.x},${_tangent.y},${_tangent.z},${_tangent.w}';
   }
 }

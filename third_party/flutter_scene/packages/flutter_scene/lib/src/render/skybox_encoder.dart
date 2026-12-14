@@ -1,6 +1,7 @@
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter_scene/src/render/viewport_camera.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 import 'package:vector_math/vector_math.dart';
@@ -12,6 +13,8 @@ import 'package:flutter_scene/src/scene_encoder.dart' show resolvePipeline;
 import 'package:flutter_scene/src/shaders.dart';
 import 'package:flutter_scene/src/skybox.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/planar_reflection.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 // Two triangles of NDC positions covering the whole render target (6 vec2s).
 final gpu.DeviceBuffer _fullscreenQuad = gpu.gpuContext
@@ -56,9 +59,12 @@ void encodeSkybox(
   final vertexShader = baseShaderLibrary['SkyboxVertex']!;
   final gpu.Shader fragmentShader;
   if (source is EnvironmentSkySource) {
-    fragmentShader = baseShaderLibrary['SkyboxEnvironmentFragment']!;
+    // The variant declaring the sampler type of the bound radiance layout.
+    fragmentShader = environment.usesCubeRadianceLayout
+        ? baseShaderLibrary['SkyboxEnvironmentCubeFragment']!
+        : baseShaderLibrary['SkyboxEnvironmentFragment']!;
   } else if (source is ShaderSkySource) {
-    fragmentShader = source.fragmentShader;
+    fragmentShader = source.shaderForEnvironment(environment);
   } else {
     return;
   }
@@ -72,14 +78,13 @@ void encodeSkybox(
   // drawn (depth still at the cleared far value) and never write depth, so
   // opaque geometry draws in front.
   renderPass.setDepthWriteEnable(false);
-  renderPass.setDepthCompareOperation(gpu.CompareFunction.lessEqual);
+  renderPass.setDepthCompareOperation(depthRasterOf(camera).nearerOrEqual);
   renderPass.setCullMode(gpu.CullMode.none);
   renderPass.setPrimitiveType(gpu.PrimitiveType.triangle);
   bindVertexBufferCompat(renderPass, _fullscreenQuadView, 6);
 
-  // Vertex SkyboxFrameInfo: the world view ray is reconstructed from the
-  // inverse of the exact view-projection the scene geometry uses, rotated by
-  // the environment transform. Shared by every sky source.
+  // Reconstruct the world view ray from inverse projection and camera
+  // rotation, then apply the environment transform.
   _bindFrameInfo(
     renderPass,
     transientsBuffer,
@@ -121,8 +126,7 @@ void _bindFrameInfo(
   Camera camera,
   ui.Size dimensions,
 ) {
-  final inverseViewProjection = camera.getViewTransform(dimensions).clone()
-    ..invert();
+  final inverseViewProjection = skyboxInverseViewProjection(camera, dimensions);
   bindSkyboxFrameInfo(
     renderPass,
     transientsBuffer,
@@ -130,7 +134,31 @@ void _bindFrameInfo(
     inverseViewProjection,
     camera.position,
     environmentTransform,
+    farClipDepth: depthRasterOf(camera).farClipDepth,
   );
+}
+
+/// Builds the skybox transform without camera translation.
+///
+/// A skybox depends only on camera orientation. Removing translation before
+/// inversion avoids subtracting two large float32 world positions in the
+/// vertex shader.
+@visibleForTesting
+Matrix4 skyboxInverseViewProjection(Camera camera, ui.Size dimensions) {
+  final viewRotation = camera.getViewMatrix().clone()
+    ..setTranslationRaw(0.0, 0.0, 0.0);
+  // The sky is at infinity, so a mirror's oblique near plane clips none of it.
+  // That plane gives each far corner a different w, which bends the
+  // interpolated view rays.
+  var skyProjection = camera.projection;
+  while (skyProjection is ObliqueNearClipProjection) {
+    skyProjection = skyProjection.base;
+  }
+  final projection = skyProjection.getProjectionMatrix(
+    dimensions.width / dimensions.height,
+  );
+  final viewProjection = projection * viewRotation;
+  return viewProjection..invert();
 }
 
 /// Binds the sky vertex shader's `SkyboxFrameInfo` from an explicit
@@ -142,8 +170,11 @@ void bindSkyboxFrameInfo(
   gpu.Shader vertexShader,
   Matrix4 inverseViewProjection,
   Vector3 cameraPosition,
-  Matrix3? environmentTransform,
-) {
+  Matrix3? environmentTransform, {
+  // The clip depth the sky draws at, the far plane of the pass's depth
+  // mapping (see DepthRaster.farClipDepth).
+  double farClipDepth = 1.0,
+}) {
   final transform = (environmentTransform ?? Matrix3.identity()).storage;
   final frameInfo = Float32List(36);
   frameInfo.setRange(0, 16, inverseViewProjection.storage);
@@ -158,8 +189,9 @@ void bindSkyboxFrameInfo(
   frameInfo[32] = cameraPosition.x;
   frameInfo[33] = cameraPosition.y;
   frameInfo[34] = cameraPosition.z;
+  frameInfo[35] = farClipDepth;
   renderPass.bindUniform(
-    vertexShader.getUniformSlot('SkyboxFrameInfo'),
+    vertexShader.cachedUniformSlot('SkyboxFrameInfo'),
     transientsBuffer.emplace(ByteData.sublistView(frameInfo)),
   );
 }
@@ -186,7 +218,7 @@ void _bindEnvironmentSource(
   skyboxInfo[3] = environment.backgroundIsLinear ? 1.0 : 0.0;
   skyboxInfo[4] = blend.clamp(0.0, 1.0);
   renderPass.bindUniform(
-    fragmentShader.getUniformSlot('SkyboxInfo'),
+    fragmentShader.cachedUniformSlot('SkyboxInfo'),
     transientsBuffer.emplace(ByteData.sublistView(skyboxInfo)),
   );
 
@@ -196,6 +228,7 @@ void _bindEnvironmentSource(
     renderPass,
     fragmentShader,
     environment,
+    cubeShader: environment.usesCubeRadianceLayout,
   );
   // The secondary cross-fade environment (the `_b` specular pair). The visible
   // sky mixes toward it by radiance_blend, matching the lit IBL cross-fade.
@@ -203,11 +236,12 @@ void _bindEnvironmentSource(
     renderPass,
     fragmentShader,
     environmentB,
+    primary: environment,
   );
   // The full-res source equirect for a sharp background (a dummy when the
   // environment has none; the SkyboxInfo flag gates its use).
   renderPass.bindTexture(
-    fragmentShader.getUniformSlot('environment_background'),
+    fragmentShader.cachedUniformSlot('environment_background'),
     environment.backgroundTexture,
     sampler: gpu.SamplerOptions(
       minFilter: gpu.MinMagFilter.linear,

@@ -5,6 +5,7 @@ dartdoc:
     - "Materials"
     - "Lighting and environment"
     - "Rendering"
+    - "Debugging and profiling"
     - "Particles"
     - "Animation"
     - "Physics"
@@ -15,3 +16,4 @@ dartdoc:
     - "Gaussian splatting"
     - "Assets and loading"
     - "Noise"
+    - "Gameplay kit"

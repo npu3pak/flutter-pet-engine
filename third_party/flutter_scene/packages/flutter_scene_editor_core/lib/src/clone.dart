@@ -80,8 +80,9 @@ NodeSpec _copyNode(NodeSpec n, LocalId Function(LocalId) remap) => NodeSpec(
   layers: n.layers,
   skin: n.skin == null ? null : remap(n.skin!),
   instance: n.instance == null ? null : _copyInstance(n.instance!, remap),
-  excludeFromWindingParity: n.excludeFromWindingParity,
   visible: n.visible,
+  shadowCastingMode: n.shadowCastingMode,
+  unknown: n.unknown,
 );
 
 TransformSpec _copyTransform(TransformSpec t) => switch (t) {
@@ -89,8 +90,9 @@ TransformSpec _copyTransform(TransformSpec t) => switch (t) {
     translation: trs.translation.clone(),
     rotation: trs.rotation.clone(),
     scale: trs.scale.clone(),
+    unknown: trs.unknown,
   ),
-  MatrixTransform m => MatrixTransform(m.matrix.clone()),
+  MatrixTransform m => MatrixTransform(m.matrix.clone(), unknown: m.unknown),
 };
 
 ComponentSpec _copyComponent(
@@ -101,6 +103,7 @@ ComponentSpec _copyComponent(
   properties: {
     for (final e in c.properties.entries) e.key: _copyValue(e.value, remap),
   },
+  unknown: c.unknown,
 );
 
 /// Deep-copies a property value, remapping node references through [remap].
@@ -129,14 +132,31 @@ PrefabInstanceSpec _copyInstance(
   // remap leaves alone, so they are simply deep-copied.
   overrides: [
     for (final o in i.overrides)
-      PropertyOverride(target: o.target, path: o.path, value: o.value),
+      PropertyOverride(
+        target: o.target,
+        path: o.path,
+        value: o.value,
+        unknown: o.unknown,
+      ),
   ],
   attachments: [
-    for (final a in i.attachments) Attachment(remap(a.node), parent: a.parent),
+    for (final a in i.attachments)
+      Attachment(remap(a.node), parent: a.parent, unknown: a.unknown),
   ],
   removedNodes: List.of(i.removedNodes),
   addedComponents: [
     for (final c in i.addedComponents) _copyComponent(c, remap),
   ],
   removedComponentTypes: List.of(i.removedComponentTypes),
+  // Member targets are prefab-local ids, untouched by the remap; the carried
+  // components deep-copy like the root-added ones.
+  memberComponents: [
+    for (final mc in i.memberComponents)
+      MemberComponent(
+        member: mc.member,
+        component: _copyComponent(mc.component, remap),
+        unknown: mc.unknown,
+      ),
+  ],
+  unknown: i.unknown,
 );

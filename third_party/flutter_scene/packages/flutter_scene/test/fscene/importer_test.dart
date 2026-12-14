@@ -1,15 +1,19 @@
 // Covers the glTF -> .fscene importer. The load-bearing check is byte parity
-// against packGltfPrimitive (the same packer the runtime GLB importer uses).
+// against the shared packer in native-baking mode.
 // Skinned geometry is stored interleaved, so its payload equals the packer's
 // bytes directly; unskinned geometry is stored de-interleaved (structure of
 // arrays), so its payload equals the packer's interleaved bytes split into the
-// four attribute streams and concatenated. This is the project's proven
+// six attribute streams and concatenated. This is the project's proven
 // import-verification method (compare bytes against the known-good packer
 // rather than eyeballing renders).
 //
 // Runs only when the source GLB corpus is present (CI without it skips).
 
+@TestOn('vm')
+library;
+
 import 'dart:io';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:scene/scene.dart';
@@ -17,7 +21,10 @@ import 'package:flutter_scene/src/geometry/interleaved_layout.dart';
 import 'package:flutter_scene/src/importer/gltf.dart';
 import 'package:flutter_scene/src/importer/in_memory_import.dart';
 import 'package:flutter_scene/src/importer/src/gltf/bounds_baker.dart';
+// ignore: implementation_imports
+import 'package:flutter_scene/src/importer/src/fscene_emitter/fscene_emitter.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:vector_math/vector_math.dart';
 
 // Every committed corpus GLB; each is checked when present.
 const _corpus = [
@@ -29,6 +36,66 @@ const _corpus = [
 
 void main() {
   group('buildSceneDocument', () {
+    test('emits punctual lights as node components', () {
+      final source = GltfDocument(
+        scenes: [
+          GltfScene(nodes: [0, 1, 2]),
+        ],
+        nodes: [
+          GltfNode(name: 'Sun', light: 0),
+          GltfNode(name: 'Lamp', light: 1),
+          GltfNode(name: 'Cone', light: 2),
+        ],
+        lights: [
+          GltfPunctualLight(type: 'directional', intensity: 100000),
+          GltfPunctualLight(
+            type: 'point',
+            color: Vector3(0, 0, 1),
+            intensity: 4,
+            range: 12,
+          ),
+          GltfPunctualLight(
+            type: 'spot',
+            intensity: 8,
+            range: 20,
+            innerConeAngle: 0.1,
+            outerConeAngle: 0.5,
+          ),
+        ],
+      );
+
+      final document = buildSceneDocument(source, Uint8List(0));
+      final nodes = {for (final node in document.nodes.values) node.name: node};
+      final directional = nodes['Sun']!.components.single;
+      final point = nodes['Lamp']!.components.single;
+      final spot = nodes['Cone']!.components.single;
+
+      expect(directional.type, 'directionalLight');
+      expect(directional.properties, isNot(contains('direction')));
+      expect(
+        (directional.properties['castsShadow'] as BoolValue).value,
+        isFalse,
+      );
+      expect(
+        (directional.properties['intensity'] as DoubleValue).value,
+        closeTo(100000 / 683, 1e-9),
+      );
+      expect(point.type, 'pointLight');
+      expect(
+        (point.properties['intensity'] as DoubleValue).value,
+        closeTo(4 / (683 * 0.0722), 1e-9),
+      );
+      expect((point.properties['range'] as DoubleValue).value, 12);
+      expect(spot.type, 'spotLight');
+      expect(
+        (spot.properties['intensity'] as DoubleValue).value,
+        closeTo(8 / 683, 1e-12),
+      );
+      expect((spot.properties['innerConeAngle'] as DoubleValue).value, 0.1);
+      expect((spot.properties['outerConeAngle'] as DoubleValue).value, 0.5);
+      expect((spot.properties['castsShadow'] as BoolValue).value, isFalse);
+    });
+
     for (final name in _corpus) {
       test('packs $name geometry byte-for-byte like the shared packer', () {
         final path = _resolve('examples/assets_src/$name');
@@ -46,17 +113,29 @@ void main() {
         // Expected packed primitives, in the same mesh/primitive walk order
         // the emitter uses.
         final expected = <PackedPrimitive>[];
-        for (final mesh in doc.meshes) {
-          for (final primitive in mesh.primitives) {
-            if (primitive.mode != 4) continue;
-            expected.add(
-              packGltfPrimitive(
-                primitive: primitive,
-                accessors: doc.accessors,
-                bufferViews: doc.bufferViews,
-                bufferData: container.binaryChunk,
-              ),
-            );
+        for (var meshIndex = 0; meshIndex < doc.meshes.length; meshIndex++) {
+          final users = doc.nodes.where((node) => node.mesh == meshIndex);
+          final hasSkinnedUsers = users.any((node) => node.skin != null);
+          final hasUnskinnedUsers = users.any((node) => node.skin == null);
+          final modes = [
+            if (hasUnskinnedUsers || !hasSkinnedUsers) false,
+            if (hasSkinnedUsers) true,
+          ];
+          final mesh = doc.meshes[meshIndex];
+          for (final includeSkinning in modes) {
+            for (final primitive in mesh.primitives) {
+              if (primitive.mode != 4) continue;
+              expected.add(
+                packGltfPrimitive(
+                  primitive: primitive,
+                  accessors: doc.accessors,
+                  bufferViews: doc.bufferViews,
+                  bufferData: container.binaryChunk,
+                  coordinatePolicy: GltfCoordinatePolicy.bakeNative,
+                  includeSkinning: includeSkinning,
+                ),
+              );
+            }
           }
         }
 
@@ -72,7 +151,10 @@ void main() {
           final vertexPayload = document.payload(geometry.vertices!)!;
           final indexPayload = document.payload(geometry.indices!)!;
           if (packed.isSkinned) {
-            expect(vertexPayload.layout, 'skinned');
+            expect(
+              vertexPayload.layout,
+              InterleavedLayoutAdapter.skinnedLayout,
+            );
             expect(
               vertexPayload.bytes,
               equals(packed.vertexBytes),
@@ -137,7 +219,39 @@ void main() {
       }
     });
 
-    test('declares right-handed glTF coordinates and a generator', () {
+    test('joint attributes without a skin emit unskinned geometry', () {
+      final document = importGlbToSceneDocument(_jointedStaticGlb());
+      final geometry =
+          document.resources.values.singleWhere(
+                (resource) => resource is GeometryResource,
+              )
+              as GeometryResource;
+      expect(
+        document.payload(geometry.vertices!)!.layout,
+        InterleavedLayoutAdapter.unskinnedSoaLayout,
+      );
+    });
+
+    test('a -split name hint splits the mesh into grid cells at import', () {
+      final document = importGlbToSceneDocument(_splitHintGlb());
+      final node = document.nodes.values.singleWhere((n) => n.name == 'Ground');
+      expect(node.components.where((c) => c.type == 'mesh'), isEmpty);
+      // Two triangles a world apart on x; native coordinates negate z, so
+      // the z in [0, 1] source geometry bins into the z-1 cell.
+      final names = [for (final c in node.children) document.nodes[c]!.name]
+        ..sort();
+      expect(names, ['Ground_x0_z-1', 'Ground_x2_z-1']);
+      // Re-importing reproduces the same split with the same ids, so the
+      // hint is safe to leave on a source asset.
+      final again = importGlbToSceneDocument(_splitHintGlb());
+      expect(again.nodes.keys.toSet(), document.nodes.keys.toSet());
+      expect(
+        [for (final c in again.nodes.values) c.name]..sort(),
+        [for (final c in document.nodes.values) c.name]..sort(),
+      );
+    });
+
+    test('emits a native-space document and a generator', () {
       final path = _resolve('examples/assets_src/fcar.glb');
       if (!File(path).existsSync()) {
         // ignore: avoid_print
@@ -145,8 +259,7 @@ void main() {
         return;
       }
       final document = importGlbToSceneDocument(File(path).readAsBytesSync());
-      expect(document.stage.handedness, Handedness.right);
-      expect(document.stage.upAxis, UpAxis.y);
+      expect(document.formatVersion, currentFsceneVersion);
       expect(document.generator, isNotNull);
       expect(document.roots, isNotEmpty);
     });
@@ -228,7 +341,7 @@ void main() {
         final doc = parseGltfJson(container.json);
         final document = importGlbToSceneDocument(bytes);
 
-        final unions = bakeSkinnedPoseUnionAabbs(doc, container.binaryChunk);
+        final unions = bakeSkinnedNodeBounds(doc, container.binaryChunk);
         expect(unions, isNotEmpty, reason: '$name has skinned nodes');
 
         // Geometries are emitted in mesh/primitive walk order; map each
@@ -256,10 +369,10 @@ void main() {
             // BoundsSpec vectors store float32; quantize the baker's doubles.
             expect(bounds!.min.x, _f32(union.minX));
             expect(bounds.min.y, _f32(union.minY));
-            expect(bounds.min.z, _f32(union.minZ));
+            expect(bounds.min.z, _f32(-union.maxZ));
             expect(bounds.max.x, _f32(union.maxX));
             expect(bounds.max.y, _f32(union.maxY));
-            expect(bounds.max.z, _f32(union.maxZ));
+            expect(bounds.max.z, _f32(-union.minZ));
             checked++;
           }
         }
@@ -333,17 +446,214 @@ void main() {
         if (min == null || max == null) continue;
         final bounds = geometries[i].bounds;
         expect(bounds, isNotNull);
-        expect(bounds!.min.x, min[0]);
-        expect(bounds.min.y, min[1]);
-        expect(bounds.min.z, min[2]);
-        expect(bounds.max.x, max[0]);
-        expect(bounds.max.y, max[1]);
-        expect(bounds.max.z, max[2]);
+        expect(bounds!.min.x, _f32(min[0]));
+        expect(bounds.min.y, _f32(min[1]));
+        expect(bounds.min.z, _f32(-max[2]));
+        expect(bounds.max.x, _f32(max[0]));
+        expect(bounds.max.y, _f32(max[1]));
+        expect(bounds.max.z, _f32(-min[2]));
         checked++;
       }
       expect(checked, greaterThan(0));
     });
   });
+}
+
+// A node named `Ground-split1` with two triangles a world apart along +X
+// (x in [0, 1] and [2, 3], z in [0, 1]), so a 1-unit grid split puts each in
+// its own cell.
+Uint8List _splitHintGlb() {
+  final buffer = BytesBuilder();
+  buffer.add(
+    Float32List.fromList([
+      // Triangle 1.
+      0, 0, 0, 1, 0, 0, 0, 0, 1,
+      // Triangle 2.
+      2, 0, 0, 3, 0, 0, 2, 0, 1,
+    ]).buffer.asUint8List(),
+  );
+  buffer.add(
+    Float32List.fromList([
+      for (var i = 0; i < 6; i++) ...[0, 1, 0],
+    ]).buffer.asUint8List(),
+  );
+  buffer.add(Uint16List.fromList([0, 1, 2, 3, 4, 5]).buffer.asUint8List());
+  final binary = buffer.takeBytes();
+  final json = {
+    'asset': {'version': '2.0'},
+    'scene': 0,
+    'scenes': [
+      {
+        'nodes': [0],
+      },
+    ],
+    'nodes': [
+      {'name': 'Ground-split1', 'mesh': 0},
+    ],
+    'meshes': [
+      {
+        'primitives': [
+          {
+            'attributes': {'POSITION': 0, 'NORMAL': 1},
+            'indices': 2,
+          },
+        ],
+      },
+    ],
+    'buffers': [
+      {'byteLength': binary.length},
+    ],
+    'bufferViews': [
+      {'buffer': 0, 'byteOffset': 0, 'byteLength': 72},
+      {'buffer': 0, 'byteOffset': 72, 'byteLength': 72},
+      {'buffer': 0, 'byteOffset': 144, 'byteLength': 12},
+    ],
+    'accessors': [
+      {
+        'bufferView': 0,
+        'componentType': 5126,
+        'count': 6,
+        'type': 'VEC3',
+        'min': [0, 0, 0],
+        'max': [3, 0, 1],
+      },
+      {'bufferView': 1, 'componentType': 5126, 'count': 6, 'type': 'VEC3'},
+      {'bufferView': 2, 'componentType': 5123, 'count': 6, 'type': 'SCALAR'},
+    ],
+  };
+  return _glb(json, binary);
+}
+
+Uint8List _jointedStaticGlb() {
+  final buffer = BytesBuilder();
+  buffer.add(
+    Float32List.fromList([
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      1,
+      0,
+      0,
+      1,
+      0,
+      0,
+      1,
+      0,
+      0,
+      1,
+    ]).buffer.asUint8List(),
+  );
+  buffer.add(Uint16List(12).buffer.asUint8List());
+  buffer.add(
+    Float32List.fromList([
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+    ]).buffer.asUint8List(),
+  );
+  buffer.add(Uint16List.fromList([0, 1, 2]).buffer.asUint8List());
+  buffer.add(Uint8List(2));
+  final binary = buffer.takeBytes();
+  final json = {
+    'asset': {'version': '2.0'},
+    'scene': 0,
+    'scenes': [
+      {
+        'nodes': [0],
+      },
+    ],
+    'nodes': [
+      {'mesh': 0},
+    ],
+    'meshes': [
+      {
+        'primitives': [
+          {
+            'attributes': {
+              'POSITION': 0,
+              'NORMAL': 1,
+              'TEXCOORD_0': 2,
+              'JOINTS_0': 3,
+              'WEIGHTS_0': 4,
+            },
+            'indices': 5,
+          },
+        ],
+      },
+    ],
+    'buffers': [
+      {'byteLength': binary.length},
+    ],
+    'bufferViews': [
+      {'buffer': 0, 'byteOffset': 0, 'byteLength': 36},
+      {'buffer': 0, 'byteOffset': 36, 'byteLength': 36},
+      {'buffer': 0, 'byteOffset': 72, 'byteLength': 24},
+      {'buffer': 0, 'byteOffset': 96, 'byteLength': 24},
+      {'buffer': 0, 'byteOffset': 120, 'byteLength': 48},
+      {'buffer': 0, 'byteOffset': 168, 'byteLength': 6},
+    ],
+    'accessors': [
+      {
+        'bufferView': 0,
+        'componentType': 5126,
+        'count': 3,
+        'type': 'VEC3',
+        'min': [0, 0, 0],
+        'max': [1, 1, 0],
+      },
+      {'bufferView': 1, 'componentType': 5126, 'count': 3, 'type': 'VEC3'},
+      {'bufferView': 2, 'componentType': 5126, 'count': 3, 'type': 'VEC2'},
+      {'bufferView': 3, 'componentType': 5123, 'count': 3, 'type': 'VEC4'},
+      {'bufferView': 4, 'componentType': 5126, 'count': 3, 'type': 'VEC4'},
+      {'bufferView': 5, 'componentType': 5123, 'count': 3, 'type': 'SCALAR'},
+    ],
+  };
+  return _glb(json, binary);
+}
+
+Uint8List _glb(Map<String, Object?> json, Uint8List binary) {
+  final jsonBytes = utf8.encode(jsonEncode(json));
+  final jsonLength = (jsonBytes.length + 3) & ~3;
+  final binaryLength = (binary.length + 3) & ~3;
+  final output = BytesBuilder();
+  void uint32(int value) => output.add(
+    Uint8List(4)..buffer.asByteData().setUint32(0, value, Endian.little),
+  );
+  output.add(ascii.encode('glTF'));
+  uint32(2);
+  uint32(12 + 8 + jsonLength + 8 + binaryLength);
+  uint32(jsonLength);
+  output.add(ascii.encode('JSON'));
+  output.add(jsonBytes);
+  output.add(
+    Uint8List(jsonLength - jsonBytes.length)
+      ..fillRange(0, jsonLength - jsonBytes.length, 0x20),
+  );
+  uint32(binaryLength);
+  output.add([0x42, 0x49, 0x4e, 0]);
+  output.add(binary);
+  output.add(Uint8List(binaryLength - binary.length));
+  return output.takeBytes();
 }
 
 double _f32(double v) => (Float32List(1)..[0] = v)[0];

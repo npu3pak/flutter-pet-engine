@@ -27,9 +27,10 @@ void main() {
 
   test('пути файлов проверок, журнала и истории собираются от каталога', () {
     final paths = AppPaths(Directory('temp/paths_test/example'));
-    expect(paths.visualTestsFile.path, endsWith('visual_tests.json'));
-    expect(paths.perfJournalFile.path, endsWith('docs/perf_journal.md'));
-    expect(paths.changelogFile.path, endsWith('CHANGELOG.md'));
-    expect(paths.repoRoot.path, endsWith('paths_test'));
+    String norm(String p) => p.replaceAll('\\', '/');
+    expect(norm(paths.visualTestsFile.path), endsWith('visual_tests.json'));
+    expect(norm(paths.perfJournalFile.path), endsWith('docs/perf_journal.md'));
+    expect(norm(paths.changelogFile.path), endsWith('CHANGELOG.md'));
+    expect(norm(paths.repoRoot.path), endsWith('paths_test'));
   });
 }

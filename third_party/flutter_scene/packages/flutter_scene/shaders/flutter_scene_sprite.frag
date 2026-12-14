@@ -2,7 +2,7 @@ uniform FragInfo {
   vec4 tint;     // linear RGBA, multiplied into the sampled color
   // x: 0 premultiplied source-over, 1 additive. y: reciprocal soft depth
   // fade distance (0 disables). z: reciprocal camera near fade distance
-  // (0 disables). w: 1 opaque alpha-tested (discard alpha < 0.5, no blending).
+  // (0 disables). w: unused.
   vec4 params;
   // xy: reciprocal viewport size, for the gl_FragCoord screen UV. zw:
   // unused.
@@ -16,29 +16,25 @@ uniform sampler2D base_color_texture;
 // disabled then, so it is never sampled meaningfully).
 uniform sampler2D scene_depth;
 
-// Stage inputs. The standard engine varyings come first, in the exact order
-// material_varyings.glsl declares them, so a billboard vertex shader that
-// also serves the depth-prepass/selection-mask passes assigns matching
-// interpolant locations. The sprite-specific varyings follow in the billboard
-// vertex shader's order.
-in vec3 v_position;
-in vec3 v_normal;
-in vec3 v_viewvector;
-in vec2 v_texture_coords;
-in vec4 v_color;
+// Standard engine varyings (declared by material_varyings.glsl, matching the
+// billboard vertex shader's output order), followed by the sprite-specific
+// outputs.
+#include <material_varyings.glsl>
+
 in vec2 v_uv;
 in vec2 v_uv2;
 in float v_frame_blend;
 in float v_view_depth;
 
-out vec4 frag_color;
-
 // Distance fog (the FogInfo block + ApplyFog). Declared after the varyings it
-// reads (v_position, v_viewvector).
+// reads (v_position, v_viewvector and view_info).
 #include <fog.glsl>
 
-const float kGamma = 2.2;
-vec3 SRGBToLinear(vec3 color) { return pow(color, vec3(kGamma)); }
+vec3 SRGBToLinear(vec3 color) {
+  return mix(color / 12.92,
+             pow((color + 0.055) / 1.055, vec3(2.4)),
+             step(0.04045, color));
+}
 
 void main() {
   // Crossfade between adjacent flipbook cells (v_frame_blend is zero when

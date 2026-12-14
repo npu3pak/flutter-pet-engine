@@ -14,11 +14,15 @@ import 'package:flutter_scene/scene.dart' hide Material;
 // ignore: implementation_imports
 import 'package:flutter_scene/src/raycast.dart'
     show PackedTriangleHit, intersectPackedTriangles, intersectSoATriangles;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/importer/constants.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart'
     as gpu
     show IndexType, RenderPass, Shader;
 import 'package:vector_math/vector_math.dart';
+
+import 'support/gpu_available.dart';
 
 /// A bare [Geometry] whose only purpose is to exercise the CPU-side raycast
 /// data contract without a GPU upload.
@@ -31,16 +35,8 @@ class _RaycastDataGeometry extends Geometry {
     Matrix4 cameraTransform,
     Vector3 cameraPosition, {
     gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
   }) {}
-}
-
-bool _gpuAvailable() {
-  try {
-    Scene();
-    return true;
-  } catch (_) {
-    return false;
-  }
 }
 
 /// A unit quad in the XY plane at z = 0, facing +Z, with v = 0 at the top
@@ -73,17 +69,28 @@ Node _quadNode({String name = 'quad', Matrix4? transform}) => Node(
 Ray _rayTo(Vector3 origin, Vector3 target) =>
     Ray.originDirection(origin, target - origin);
 
-/// Hand-packs vertices into the unskinned 48-byte engine layout:
-/// position(3) normal(3) uv(2) color(4) floats per vertex.
+/// Hand-packs position and UV0 into the unskinned engine layout.
 ByteData _packUnskinned(List<double> positions, List<double> uvs) {
   final vertexCount = positions.length ~/ 3;
-  final bytes = ByteData(vertexCount * 48);
+  final bytes = ByteData(vertexCount * kUnskinnedPerVertexSize);
   for (var v = 0; v < vertexCount; v++) {
     for (var c = 0; c < 3; c++) {
-      bytes.setFloat32(v * 48 + c * 4, positions[v * 3 + c], Endian.little);
+      bytes.setFloat32(
+        v * kUnskinnedPerVertexSize + c * 4,
+        positions[v * 3 + c],
+        Endian.little,
+      );
     }
-    bytes.setFloat32(v * 48 + 24, uvs[v * 2], Endian.little);
-    bytes.setFloat32(v * 48 + 28, uvs[v * 2 + 1], Endian.little);
+    bytes.setFloat32(
+      v * kUnskinnedPerVertexSize + 24,
+      uvs[v * 2],
+      Endian.little,
+    );
+    bytes.setFloat32(
+      v * kUnskinnedPerVertexSize + 28,
+      uvs[v * 2 + 1],
+      Endian.little,
+    );
   }
   return bytes;
 }
@@ -108,7 +115,7 @@ void main() {
       final hits = <PackedTriangleHit>[];
       intersectPackedTriangles(
         vertices: vertices,
-        stride: 48,
+        stride: kUnskinnedPerVertexSize,
         indices: indices,
         indexType: gpu.IndexType.int16,
         indexCount: 6,
@@ -311,7 +318,7 @@ void main() {
     });
   });
 
-  if (!_gpuAvailable()) {
+  if (!gpuAvailable()) {
     test('scene raycast integration requires a GPU context', () {
       markTestSkipped('No Impeller GPU context');
     });
@@ -454,6 +461,25 @@ void main() {
         name: 'blocker',
         transform: Matrix4.translation(Vector3(0, 0, 2)),
       )..visible = false;
+      final root = Node()
+        ..add(blocker)
+        ..add(_quadNode(name: 'panel'));
+      final ray = Ray.originDirection(Vector3(0, 0, 5), Vector3(0, 0, -1));
+      expect(raycastNode(root, ray)!.node.name, 'panel');
+      expect(
+        raycastNode(root, ray, includeInvisible: true)!.node.name,
+        'blocker',
+      );
+    });
+
+    test('a hidden primitive is skipped by default, included on request', () {
+      final blockerPrimitive = MeshPrimitive(_quad(), UnlitMaterial())
+        ..visible = false;
+      final blocker = Node(
+        name: 'blocker',
+        localTransform: Matrix4.translation(Vector3(0, 0, 2)),
+        mesh: Mesh.primitives(primitives: [blockerPrimitive]),
+      );
       final root = Node()
         ..add(blocker)
         ..add(_quadNode(name: 'panel'));

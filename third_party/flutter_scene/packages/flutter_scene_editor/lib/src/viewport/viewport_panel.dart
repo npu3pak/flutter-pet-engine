@@ -1,16 +1,40 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_scene/scene.dart';
+// The editor's own OrbitCameraController (a viewport widget) predates the
+// engine's; hide the engine one here to keep using the local widget.
+import 'package:flutter_scene/scene.dart' hide OrbitCameraController;
+import 'package:scene/scene.dart' show LocalId, TrsTransform;
+import 'package:native_mouse_cursor/native_mouse_cursor.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
 import '../controller/editor_controller.dart';
+import '../inspector/material_preview.dart' show MaterialPreview;
+import '../render_graph/debug_shaders.dart' show loadEditorDebugShaders;
+import '../shell/editor_theme.dart';
+import 'component_gizmos.dart';
+import 'debug_visualize.dart';
+import '../shell/editor_ui_handle.dart';
+import 'free_look_camera.dart';
 import 'orbit_camera.dart';
 import 'orientation_gizmo.dart';
 import 'transform_gizmo.dart';
 import 'viewport_camera_handle.dart';
+
+/// How a multi-selection transform chooses its pivot, mirroring Blender's
+/// pivot-point modes. With one node selected the modes are identical.
+enum PivotMode {
+  /// Each selected node rotates and scales about its own origin; positions
+  /// never change under rotate/scale.
+  individualOrigins,
+
+  /// The whole selection rotates and scales about the median of the selected
+  /// nodes' origins, where the gizmo also draws.
+  medianPoint,
+}
 
 /// Interactive viewport: renders the live scene, handles selection via
 /// raycast, and drives a translate gizmo that commits one command per drag.
@@ -26,6 +50,8 @@ class ViewportPanel extends StatefulWidget {
     required this.controller,
     this.repaintBoundaryKey,
     this.cameraHandle,
+    this.uiHandle,
+    this.gizmoPreferences,
   });
 
   final EditorController controller;
@@ -38,21 +64,52 @@ class ViewportPanel extends StatefulWidget {
   /// camera tools).
   final ViewportCameraHandle? cameraHandle;
 
+  /// Lets commands read and switch this viewport's transform tool.
+  final EditorUiHandle? uiHandle;
+
+  /// Shared component-gizmo visibility preferences; null uses a private
+  /// per-viewport default (everything visible).
+  final GizmoPreferences? gizmoPreferences;
+
   @override
   State<ViewportPanel> createState() => _ViewportPanelState();
 }
 
 class _ViewportPanelState extends State<ViewportPanel> {
+  static const double _primaryDragThreshold = 4;
+
   final _camera = OrbitCamera(radius: 10.0, elevation: 0.3);
+  final _freeLook = FreeLookCamera();
+  final _freeLookPointer = InfiniteDragController(
+    axis: InfiniteDragAxis.both,
+    edgeMargin: 24,
+  );
   final _gizmo = GizmoController();
+  final _componentGizmoHits = ComponentGizmoHitCache();
+  final _componentGizmoCache = ComponentGizmoRenderCache();
+  final _fallbackGizmoPrefs = GizmoPreferences();
   final _viewEpoch = ValueNotifier<int>(0);
   final _fps = ValueNotifier<double>(0);
+  // Items that dropped punctual lights last frame (over the per-object cap);
+  // nonzero shows the lighting warning badge.
+  final _lightOverflow = ValueNotifier<int>(0);
+  final _shadowOverflow = ValueNotifier<int>(0);
+
+  // A label shown over the viewport while it compiles shaders, which freezes
+  // the window for a second or more on some platforms. The frame on screen
+  // when the freeze starts stays there, so the label says why.
+  final _compileNotice = ValueNotifier<String?>(null);
+  bool _debugViewsCompiled = false;
   // Holds keyboard focus while the viewport is the active surface, so the
   // app-level shortcuts (undo, delete) fire after the viewport is clicked.
   final _focusNode = FocusNode(debugLabel: 'editorViewport');
 
   bool _draggingGizmo = false;
+  bool _freeLookActive = false;
   bool _showFps = false;
+  TransformSpace _transformSpace = TransformSpace.global;
+  PivotMode _pivotMode = PivotMode.medianPoint;
+  _PendingSelection? _pendingSelection;
 
   // The pointer's last position over this viewport, kept for starting a
   // modal transform at the right anchor.
@@ -63,13 +120,22 @@ class _ViewportPanelState extends State<ViewportPanel> {
 
   // The selected node's local transform components at the start of a gizmo
   // drag, decomposed so each mode can rebuild the preview.
-  final vm.Vector3 _startT = vm.Vector3.zero();
-  final vm.Quaternion _startR = vm.Quaternion.identity();
-  final vm.Vector3 _startS = vm.Vector3(1, 1, 1);
+  // Per-node start state for the active drag (primary first), and the shared
+  // pivot (the selection median under PivotMode.medianPoint, else the
+  // primary's start origin; individual-origin transforms ignore it).
+  List<_TransformTarget> _dragTargets = const [];
+  final vm.Vector3 _dragPivot = vm.Vector3.zero();
+  List<vm.Vector3> _activeTransformAxes = transformSpaceAxes(
+    TransformSpace.global,
+    vm.Matrix4.identity(),
+  );
 
   Size _viewSize = Size.zero;
 
   EditorController get _ctrl => widget.controller;
+
+  GizmoPreferences get _gizmoPrefs =>
+      widget.gizmoPreferences ?? _fallbackGizmoPrefs;
 
   @override
   void initState() {
@@ -77,7 +143,12 @@ class _ViewportPanelState extends State<ViewportPanel> {
     _ctrl.addListener(_onControllerChanged);
     // Repaint overlays while a drag in any viewport previews a transform.
     _ctrl.previewEpoch.addListener(_onControllerChanged);
-    widget.cameraHandle?.attach(_camera, _bumpView);
+    _gizmoPrefs.addListener(_onControllerChanged);
+    widget.uiHandle?.attachTool(_readToolMode, _writeToolMode);
+    widget.cameraHandle?.attach(_camera, _cameraMoved);
+    // Selecting a node shows its material preview, which draws a different
+    // lit variant than this viewport.
+    unawaited(MaterialPreview.warmUp());
   }
 
   @override
@@ -90,32 +161,86 @@ class _ViewportPanelState extends State<ViewportPanel> {
       _ctrl.previewEpoch.addListener(_onControllerChanged);
       _bumpView();
     }
+    if (oldWidget.gizmoPreferences != widget.gizmoPreferences) {
+      (oldWidget.gizmoPreferences ?? _fallbackGizmoPrefs).removeListener(
+        _onControllerChanged,
+      );
+      _gizmoPrefs.addListener(_onControllerChanged);
+      _bumpView();
+    }
     if (oldWidget.cameraHandle != widget.cameraHandle) {
       oldWidget.cameraHandle?.detach(_camera);
-      widget.cameraHandle?.attach(_camera, _bumpView);
+      widget.cameraHandle?.attach(_camera, _cameraMoved);
+      // Attaching may have applied a pose held for this viewport.
+      _bumpView();
     }
   }
 
   @override
   void dispose() {
     widget.cameraHandle?.detach(_camera);
+    widget.uiHandle?.detachTool(_readToolMode);
     _ctrl.removeListener(_onControllerChanged);
     _ctrl.previewEpoch.removeListener(_onControllerChanged);
+    _gizmoPrefs.removeListener(_onControllerChanged);
     _viewEpoch.dispose();
     _fps.dispose();
+    _lightOverflow.dispose();
+    _shadowOverflow.dispose();
+    _compileNotice.dispose();
     _focusNode.dispose();
+    _freeLookPointer.dispose();
     super.dispose();
   }
 
-  void _onControllerChanged() => _bumpView();
+  void _onControllerChanged() {
+    // Document commits and previews can change gizmo-bound component
+    // properties; camera movement alone does not reach this handler, so the
+    // gizmo snapshot cache survives orbit drags.
+    _componentGizmoCache.invalidate();
+    _bumpView();
+  }
 
   void _bumpView() => _viewEpoch.value++;
+
+  /// Runs [action], which turns on a surface debug view, behind a compile
+  /// notice the first time. The views draw with shader variants that compile
+  /// on first use, so the notice paints before that stall and clears after.
+  Future<void> _withDebugViewCompileNotice(VoidCallback action) async {
+    if (_debugViewsCompiled) {
+      action();
+      return;
+    }
+    _debugViewsCompiled = true;
+    _compileNotice.value = 'Compiling debug view shaders…';
+    await WidgetsBinding.instance.endOfFrame;
+    action();
+    // The first frame with the view compiles; the next shows the result.
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted) _compileNotice.value = null;
+  }
+
+  /// The camera saves with the document, so navigating it is a change, even
+  /// though it never becomes an undo step.
+  void _cameraMoved() {
+    _ctrl.session.markDirty();
+    _bumpView();
+  }
 
   void _onTick(Duration elapsed, double deltaSeconds) {
     if (deltaSeconds > 0) {
       final inst = 1.0 / deltaSeconds;
       final prev = _fps.value;
       _fps.value = prev == 0 ? inst : prev * 0.9 + inst * 0.1;
+    }
+    final overflow = _ctrl.scene.punctualLightOverflowCount;
+    if (overflow != _lightOverflow.value) _lightOverflow.value = overflow;
+    final shadows = _ctrl.scene.shadowCasterOverflowCount;
+    if (shadows != _shadowOverflow.value) _shadowOverflow.value = shadows;
+    if (_freeLookActive && _freeLook.move(deltaSeconds)) {
+      _syncOrbitToFreeLook();
+      _cameraMoved();
     }
   }
 
@@ -134,71 +259,109 @@ class _ViewportPanelState extends State<ViewportPanel> {
       }
       return;
     }
+    if (event.buttons & kSecondaryMouseButton != 0) {
+      _startFreeLook(event);
+      return;
+    }
+    if (event.buttons & kPrimaryMouseButton == 0) return;
     final primary = _ctrl.selection.primary;
     if (primary != null) {
       final live = _ctrl.liveNode(primary);
       if (live != null) {
         final grabbed = _gizmo.grab(
           event.localPosition,
-          live.globalTransform.getTranslation(),
+          _gizmoAnchor(live),
+          _axesFor(live),
           _camera.camera,
           viewSize,
         );
         if (grabbed) {
           _draggingGizmo = true;
-          // Decompose the node's local transform so each mode can rebuild it.
-          live.localTransform.decompose(_startT, _startR, _startS);
+          _captureTransformStarts(live);
           return;
         }
       }
     }
-    _performRaycast(event.localPosition, viewSize);
+    _pendingSelection = _PendingSelection(
+      pointer: event.pointer,
+      origin: event.localPosition,
+      viewSize: viewSize,
+    );
   }
 
   void _onPointerMove(PointerMoveEvent event) {
+    if (_freeLookActive) {
+      unawaited(
+        _freeLookPointer
+            .updateOffset(
+              globalPosition: event.position,
+              delta: event.delta,
+              viewportSize: MediaQuery.sizeOf(context),
+            )
+            .then(_applyFreeLookDelta),
+      );
+      return;
+    }
+    final pending = _pendingSelection;
+    if (pending != null &&
+        pending.pointer == event.pointer &&
+        (event.localPosition - pending.origin).distance >=
+            _primaryDragThreshold) {
+      _pendingSelection = null;
+    }
     if (!_draggingGizmo) return;
-    final primary = _ctrl.selection.primary;
-    if (primary == null) return;
-    final live = _ctrl.liveNode(primary);
-    if (live == null) return;
-
+    if (_dragTargets.isEmpty) return;
     _gizmo.update(
       event.localPosition,
-      live.globalTransform.getTranslation(),
+      _pivotMode == PivotMode.medianPoint
+          ? _dragPivot + _gizmo.translation
+          : _dragTargets.first.live.globalTransform.getTranslation(),
       _camera.camera,
       _viewSize,
     );
-    _ctrl.previewLocalTransform(primary, _previewMatrix());
+    for (final target in _dragTargets) {
+      _ctrl.previewLocalTransform(target.id, _previewMatrixFor(target));
+    }
     _bumpView();
   }
 
   void _onPointerUp(PointerUpEvent event) {
-    if (!_draggingGizmo) return;
-    final primary = _ctrl.selection.primary;
-    if (primary != null) {
+    if (_freeLookActive && event.buttons & kSecondaryMouseButton == 0) {
+      _endFreeLook();
+      return;
+    }
+    if (!_draggingGizmo) {
+      final pending = _pendingSelection;
+      _pendingSelection = null;
+      if (pending != null && pending.pointer == event.pointer) {
+        _performRaycast(event.localPosition, pending.viewSize);
+      }
+      return;
+    }
+    if (_dragTargets.isNotEmpty) {
       switch (_gizmo.mode) {
         case GizmoMode.translate:
           if (_gizmo.translation.length2 > 1e-10) {
-            final t = _startT + _gizmo.translation;
-            _ctrl.setNodeTransformRouted(
-              primary,
-              translation: {'x': t.x, 'y': t.y, 'z': t.z},
-            );
+            _commitTransformDrag(_previewMatrixFor, translation: true);
           }
         case GizmoMode.rotate:
           if (_gizmo.angle.abs() > 1e-5) {
-            final r = _rotatedStart();
-            _ctrl.setNodeTransformRouted(
-              primary,
-              rotation: {'x': r.x, 'y': r.y, 'z': r.z, 'w': r.w},
+            _commitTransformDrag(
+              _previewMatrixFor,
+              rotation: true,
+              translation: _dragTargets.length > 1,
+              scale: _transformSpace == TransformSpace.global,
             );
           }
         case GizmoMode.scale:
-          final s = _scaledStart();
-          if ((s - _startS).length2 > 1e-10) {
-            _ctrl.setNodeTransformRouted(
-              primary,
-              scale: {'x': s.x, 'y': s.y, 'z': s.z},
+          if ((_gizmo.scale - vm.Vector3.all(1)).length2 > 1e-12) {
+            _commitTransformDrag(
+              _previewMatrixFor,
+              scale: true,
+              translation: _dragTargets.length > 1,
+              rotation:
+                  _transformSpace == TransformSpace.global &&
+                  _gizmo.activeAxis != axisUniform,
             );
           }
       }
@@ -207,30 +370,314 @@ class _ViewportPanelState extends State<ViewportPanel> {
     _draggingGizmo = false;
   }
 
-  vm.Quaternion _rotatedStart() =>
-      (vm.Quaternion.axisAngle(_gizmo.axisVec, _gizmo.angle) * _startR)
-        ..normalize();
+  void _onPointerCancel(PointerCancelEvent event) {
+    if (_freeLookActive) _endFreeLook();
+    if (_pendingSelection?.pointer == event.pointer) _pendingSelection = null;
+    if (_draggingGizmo) {
+      for (final target in _dragTargets) {
+        _ctrl.previewLocalTransform(target.id, target.startLocal.clone());
+      }
+      _gizmo.end();
+      _draggingGizmo = false;
+      _bumpView();
+    }
+  }
 
-  vm.Vector3 _scaledStart() => vm.Vector3(
-    _startS.x * _gizmo.scale.x,
-    _startS.y * _gizmo.scale.y,
-    _startS.z * _gizmo.scale.z,
-  );
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (!_freeLookActive || event is! PointerScrollEvent) return;
+    _freeLook.adjustSpeed(event.scrollDelta.dy);
+    _bumpView();
+  }
 
-  // The previewed local transform for the active drag, built from the start
-  // components plus the gizmo's accumulated delta for the current mode.
-  vm.Matrix4 _previewMatrix() {
-    final t = _gizmo.mode == GizmoMode.translate
-        ? _startT + _gizmo.translation
-        : _startT;
-    final r = _gizmo.mode == GizmoMode.rotate ? _rotatedStart() : _startR;
-    final s = _gizmo.mode == GizmoMode.scale ? _scaledStart() : _startS;
-    return vm.Matrix4.compose(t, r, s);
+  void _startFreeLook(PointerDownEvent event) {
+    if (_freeLookActive) return;
+    _pendingSelection = null;
+    _freeLook.syncTo(_camera.camera);
+    _camera.orthographic = false;
+    _cameraMoved();
+    setState(() => _freeLookActive = true);
+    unawaited(
+      _freeLookPointer.start(
+        event.position,
+        viewportSize: MediaQuery.sizeOf(context),
+        onLockedDelta: _applyFreeLookDelta,
+      ),
+    );
+    _bumpView();
+  }
+
+  void _applyFreeLookDelta(Offset delta) {
+    if (!_freeLookActive || delta == Offset.zero) return;
+    _freeLook.look(delta);
+    _syncOrbitToFreeLook();
+    _cameraMoved();
+  }
+
+  void _syncOrbitToFreeLook() {
+    _camera.azimuth = _freeLook.yaw;
+    _camera.elevation = -_freeLook.pitch;
+    _camera.target = _freeLook.position + _freeLook.forward * _camera.radius;
+    _camera.orthographic = false;
+  }
+
+  void _endFreeLook() {
+    if (!_freeLookActive) return;
+    _freeLook.releaseKeys();
+    _syncOrbitToFreeLook();
+    unawaited(_freeLookPointer.end());
+    if (mounted) setState(() => _freeLookActive = false);
+    _bumpView();
+  }
+
+  List<vm.Vector3> _axesFor(Node live) =>
+      transformSpaceAxes(_transformSpace, live.globalTransform);
+
+  /// The median of the selected top-level editable nodes' world origins, or
+  /// null when nothing editable is selected.
+  vm.Vector3? _selectionMedian() {
+    var count = 0;
+    final sum = vm.Vector3.zero();
+    for (final id in _ctrl.topLevelSelection()) {
+      if (!_ctrl.isEditableNode(id)) continue;
+      final live = _ctrl.liveNode(id);
+      if (live == null) continue;
+      sum.add(live.globalTransform.getTranslation());
+      count++;
+    }
+    if (count == 0) return null;
+    return sum..scale(1 / count);
+  }
+
+  /// Where the transform gizmo anchors for [primaryLive]: the selection
+  /// median under [PivotMode.medianPoint], the primary's origin otherwise.
+  vm.Vector3 _gizmoAnchor(Node primaryLive) {
+    if (_pivotMode == PivotMode.medianPoint) {
+      final median = _selectionMedian();
+      if (median != null) return median;
+    }
+    return primaryLive.globalTransform.getTranslation();
+  }
+
+  /// The pivot [target]'s rotate/scale applies about for the current mode.
+  vm.Vector3 _pivotFor(_TransformTarget target) =>
+      _pivotMode == PivotMode.individualOrigins
+      ? target.startGlobal.getTranslation()
+      : _dragPivot;
+
+  // Captures start state for every selected top-level editable node, primary
+  // first (the pivot and gizmo axes derive from it). A single selection
+  // behaves exactly as before; extra nodes ride along about the same pivot.
+  void _captureTransformStarts(Node primaryLive) {
+    final primaryId = _ctrl.selection.primary;
+    final targets = <_TransformTarget>[];
+    for (final id in _ctrl.topLevelSelection()) {
+      if (!_ctrl.isEditableNode(id)) continue;
+      final live = _ctrl.liveNode(id);
+      if (live == null) continue;
+      final target = _TransformTarget(id, live);
+      if (id == primaryId) {
+        targets.insert(0, target);
+      } else {
+        targets.add(target);
+      }
+    }
+    if (targets.isEmpty && primaryId != null) {
+      targets.add(_TransformTarget(primaryId, primaryLive));
+    }
+    _dragTargets = targets;
+    if (_pivotMode == PivotMode.medianPoint && targets.isNotEmpty) {
+      _dragPivot.setZero();
+      for (final target in targets) {
+        _dragPivot.add(target.startGlobal.getTranslation());
+      }
+      _dragPivot.scale(1 / targets.length);
+    } else {
+      _dragPivot.setFrom(primaryLive.globalTransform.getTranslation());
+    }
+    _activeTransformAxes = transformSpaceAxes(
+      _transformSpace,
+      primaryLive.globalTransform,
+    );
+  }
+
+  vm.Matrix4 _translatedLocal(_TransformTarget target, vm.Vector3 globalDelta) {
+    final global = target.startGlobal.clone();
+    global.setTranslation(target.startGlobal.getTranslation() + globalDelta);
+    return globalToLocalTransform(global, target.parentGlobalInverse);
+  }
+
+  vm.Matrix4 _rotatedLocal(
+    _TransformTarget target,
+    vm.Vector3 globalAxis,
+    double angle,
+  ) {
+    final rotation = vm.Matrix4.compose(
+      vm.Vector3.zero(),
+      vm.Quaternion.axisAngle(globalAxis, angle),
+      vm.Vector3.all(1),
+    );
+    final pivot = _pivotFor(target);
+    final global =
+        vm.Matrix4.translation(pivot) *
+        rotation *
+        vm.Matrix4.translation(-pivot) *
+        target.startGlobal;
+    return globalToLocalTransform(global, target.parentGlobalInverse);
+  }
+
+  vm.Matrix4 _rotatedInLocalSpace(
+    _TransformTarget target,
+    int axis,
+    double angle,
+  ) {
+    final localAngle = localAxisRotationAngle(angle, target.startGlobal);
+    final rotation =
+        target.startR *
+        vm.Quaternion.axisAngle(vm.Vector3.zero()..[axis] = 1, localAngle);
+    rotation.normalize();
+    return vm.Matrix4.compose(target.startT, rotation, target.startS);
+  }
+
+  vm.Matrix4 _scaledGlobalLocal(
+    _TransformTarget target,
+    vm.Vector3 globalAxis,
+    double factor,
+  ) {
+    final scale = vm.Matrix4.identity();
+    for (var row = 0; row < 3; row++) {
+      for (var column = 0; column < 3; column++) {
+        scale.setEntry(
+          row,
+          column,
+          (row == column ? 1.0 : 0.0) +
+              (factor - 1) * globalAxis[row] * globalAxis[column],
+        );
+      }
+    }
+    final pivot = _pivotFor(target);
+    final global =
+        vm.Matrix4.translation(pivot) *
+        scale *
+        vm.Matrix4.translation(-pivot) *
+        target.startGlobal;
+    return globalToLocalTransform(global, target.parentGlobalInverse);
+  }
+
+  // Scales [target] in its own local frame while pulling its position toward
+  // the shared pivot by [uniform], so a median-point uniform or local-space
+  // scale moves the selection together the way a rotation about the median
+  // does.
+  vm.Matrix4 _scaledLocalAboutPivot(
+    _TransformTarget target,
+    vm.Vector3 scale,
+    double uniform,
+  ) {
+    final local = _scaledLocal(target, scale);
+    final global = target.parentGlobalInverse.clone()
+      ..invert()
+      ..multiply(local);
+    final position = target.startGlobal.getTranslation();
+    global.setTranslation(_dragPivot + (position - _dragPivot) * uniform);
+    return globalToLocalTransform(global, target.parentGlobalInverse);
+  }
+
+  vm.Matrix4 _scaledLocal(_TransformTarget target, vm.Vector3 scale) =>
+      vm.Matrix4.compose(
+        target.startT,
+        target.startR,
+        vm.Vector3(
+          target.startS.x * scale.x,
+          target.startS.y * scale.y,
+          target.startS.z * scale.z,
+        ),
+      );
+
+  vm.Matrix4 _previewMatrixFor(_TransformTarget target) {
+    final individual = _pivotMode == PivotMode.individualOrigins;
+    switch (_gizmo.mode) {
+      case GizmoMode.translate:
+        return _translatedLocal(target, _gizmo.translation);
+      case GizmoMode.rotate:
+        if (_transformSpace == TransformSpace.local && individual) {
+          return _rotatedInLocalSpace(target, _gizmo.activeAxis!, _gizmo.angle);
+        }
+        return _rotatedLocal(target, _gizmo.axisVec, _gizmo.angle);
+      case GizmoMode.scale:
+        final axis = _gizmo.activeAxis;
+        if (_transformSpace == TransformSpace.local || axis == axisUniform) {
+          if (individual) return _scaledLocal(target, _gizmo.scale);
+          final uniform = axis == axisUniform
+              ? _gizmo.scale.x
+              : _gizmo.scale[axis!];
+          return _scaledLocalAboutPivot(target, _gizmo.scale, uniform);
+        }
+        return _scaledGlobalLocal(target, _gizmo.axisVec, _gizmo.scale[axis!]);
+    }
+  }
+
+  // Decomposes each drag target's final matrix and commits everything as one
+  // undoable edit. Fields outside the drag's mode keep their current values.
+  // Prefab-member nodes route through the override path individually.
+  void _commitTransformDrag(
+    vm.Matrix4 Function(_TransformTarget) matrixFor, {
+    bool translation = false,
+    bool rotation = false,
+    bool scale = false,
+  }) {
+    final batch = <LocalId, TrsTransform>{};
+    for (final target in _dragTargets) {
+      final local = matrixFor(target);
+      final t = vm.Vector3.zero();
+      final r = vm.Quaternion.identity();
+      final sc = vm.Vector3.zero();
+      local.decompose(t, r, sc);
+      final source = _ctrl.document.nodes[target.id];
+      if (source == null) {
+        _ctrl.setNodeTransformRouted(
+          target.id,
+          translation: translation ? _vectorMap(t) : null,
+          rotation: rotation ? _quaternionMap(r) : null,
+          scale: scale ? _vectorMap(sc) : null,
+        );
+        continue;
+      }
+      final current = source.transform;
+      final trs = current is TrsTransform ? current : null;
+      batch[target.id] = TrsTransform(
+        translation: translation ? t : (trs?.translation ?? target.startT),
+        rotation: rotation ? r : (trs?.rotation ?? target.startR),
+        scale: scale ? sc : (trs?.scale ?? target.startS),
+      );
+    }
+    if (batch.isNotEmpty) unawaited(_ctrl.setNodeTransformsBatch(batch));
+  }
+
+  String _readToolMode() => _gizmo.mode.name;
+
+  void _writeToolMode(String mode) {
+    for (final candidate in GizmoMode.values) {
+      if (candidate.name == mode) {
+        _setMode(candidate);
+        return;
+      }
+    }
   }
 
   void _setMode(GizmoMode mode) {
     if (_gizmo.mode == mode) return;
     _gizmo.mode = mode;
+    _bumpView();
+  }
+
+  void _setTransformSpace(TransformSpace space) {
+    if (_transformSpace == space) return;
+    setState(() => _transformSpace = space);
+    _bumpView();
+  }
+
+  void _setPivotMode(PivotMode mode) {
+    if (_pivotMode == mode) return;
+    setState(() => _pivotMode = mode);
     _bumpView();
   }
 
@@ -241,8 +688,10 @@ class _ViewportPanelState extends State<ViewportPanel> {
     if (primary == null) return;
     final live = _ctrl.liveNode(primary);
     if (live == null) return;
-    live.localTransform.decompose(_startT, _startR, _startS);
-    final origin = live.globalTransform.getTranslation();
+    _captureTransformStarts(live);
+    final origin = _pivotMode == PivotMode.medianPoint
+        ? _dragPivot.clone()
+        : live.globalTransform.getTranslation();
     _modal = _ModalTransform(
       op: op,
       origin: origin,
@@ -256,38 +705,39 @@ class _ViewportPanelState extends State<ViewportPanel> {
 
   void _updateModal(Offset pointer) {
     final modal = _modal;
-    final primary = _ctrl.selection.primary;
-    if (modal == null || primary == null) return;
+    if (modal == null || _dragTargets.isEmpty) return;
     modal.pointer = pointer;
-    _ctrl.previewLocalTransform(primary, _modalMatrix(modal));
+    for (final target in _dragTargets) {
+      _ctrl.previewLocalTransform(target.id, _modalMatrixFor(target, modal));
+    }
     _bumpView();
   }
 
   void _commitModal() {
     final modal = _modal;
-    final primary = _ctrl.selection.primary;
-    if (modal == null || primary == null) {
+    if (modal == null || _dragTargets.isEmpty) {
       _modal = null;
       return;
     }
+    vm.Matrix4 matrixFor(_TransformTarget target) =>
+        _modalMatrixFor(target, modal);
     switch (modal.op) {
       case _ModalOp.translate:
-        final t = _startT + _modalTranslation(modal);
-        _ctrl.setNodeTransformRouted(
-          primary,
-          translation: {'x': t.x, 'y': t.y, 'z': t.z},
-        );
+        _commitTransformDrag(matrixFor, translation: true);
       case _ModalOp.rotate:
-        final r = _modalRotation(modal);
-        _ctrl.setNodeTransformRouted(
-          primary,
-          rotation: {'x': r.x, 'y': r.y, 'z': r.z, 'w': r.w},
+        _commitTransformDrag(
+          matrixFor,
+          rotation: true,
+          translation: _dragTargets.length > 1,
+          scale: _transformSpace == TransformSpace.global,
         );
       case _ModalOp.scale:
-        final s = _modalScaleVec(modal);
-        _ctrl.setNodeTransformRouted(
-          primary,
-          scale: {'x': s.x, 'y': s.y, 'z': s.z},
+        _commitTransformDrag(
+          matrixFor,
+          scale: true,
+          translation: _dragTargets.length > 1,
+          rotation:
+              _transformSpace == TransformSpace.global && modal.axis != null,
         );
     }
     _modal = null;
@@ -295,30 +745,67 @@ class _ViewportPanelState extends State<ViewportPanel> {
   }
 
   void _cancelModal() {
-    final modal = _modal;
-    final primary = _ctrl.selection.primary;
-    if (modal != null && primary != null) {
-      _ctrl.previewLocalTransform(
-        primary,
-        vm.Matrix4.compose(_startT, _startR, _startS),
-      );
+    if (_modal != null) {
+      for (final target in _dragTargets) {
+        _ctrl.previewLocalTransform(target.id, target.startLocal.clone());
+      }
     }
     _modal = null;
     _bumpView();
   }
 
-  vm.Matrix4 _modalMatrix(_ModalTransform modal) {
-    final t = modal.op == _ModalOp.translate
-        ? _startT + _modalTranslation(modal)
-        : _startT;
-    final r = modal.op == _ModalOp.rotate ? _modalRotation(modal) : _startR;
-    final s = modal.op == _ModalOp.scale ? _modalScaleVec(modal) : _startS;
-    return vm.Matrix4.compose(t, r, s);
+  vm.Matrix4 _modalMatrixFor(_TransformTarget target, _ModalTransform modal) {
+    final individual = _pivotMode == PivotMode.individualOrigins;
+    switch (modal.op) {
+      case _ModalOp.translate:
+        return _translatedLocal(target, _modalTranslation(modal));
+      case _ModalOp.rotate:
+        if (_transformSpace == TransformSpace.local &&
+            modal.axis != null &&
+            individual) {
+          return _rotatedInLocalSpace(
+            target,
+            modal.axis!,
+            _modalRotationAngle(modal),
+          );
+        }
+        return _rotatedLocal(
+          target,
+          _modalRotationAxis(modal),
+          _modalRotationAngle(modal),
+        );
+      case _ModalOp.scale:
+        final factors = _modalScaleFactors(modal);
+        final axis = modal.axis;
+        if (_transformSpace == TransformSpace.local || axis == null) {
+          if (individual) return _scaledLocal(target, factors);
+          final uniform = axis == null ? factors.x : factors[axis];
+          return _scaledLocalAboutPivot(target, factors, uniform);
+        }
+        return _scaledGlobalLocal(
+          target,
+          _activeTransformAxes[axis],
+          factors[axis],
+        );
+    }
   }
 
-  /// Pixels-to-world factor at the modal object's depth (or the orthographic
+  Map<String, Object> _vectorMap(vm.Vector3 value) => {
+    'x': value.x,
+    'y': value.y,
+    'z': value.z,
+  };
+
+  Map<String, Object> _quaternionMap(vm.Quaternion value) => {
+    'x': value.x,
+    'y': value.y,
+    'z': value.z,
+    'w': value.w,
+  };
+
+  /// Pixels-to-global-units factor at the modal object's depth (or orthographic
   /// view scale), for camera-plane translation.
-  double _worldPerPixel(_ModalTransform modal) {
+  double _globalUnitsPerPixel(_ModalTransform modal) {
     if (_viewSize.height <= 0) return 0;
     // Matches the orbit camera's 45 degree vertical field of view and its
     // orthographic height coupling.
@@ -333,8 +820,8 @@ class _ViewportPanelState extends State<ViewportPanel> {
     final axis = modal.axis;
     if (axis != null) {
       // Project mouse movement onto the axis's screen direction, scaled by
-      // how many pixels one world unit of that axis spans.
-      final axisDir = vm.Vector3.zero()..[axis] = 1.0;
+      // how many pixels one global unit of that axis spans.
+      final axisDir = _activeTransformAxes[axis];
       final s0 = _camera.camera.worldToScreen(modal.origin, _viewSize);
       final s1 = _camera.camera.worldToScreen(
         modal.origin + axisDir,
@@ -348,40 +835,37 @@ class _ViewportPanelState extends State<ViewportPanel> {
       final t = (deltaPx.dx * axisPx.dx + deltaPx.dy * axisPx.dy) / len2;
       return axisDir * t;
     }
-    final wpp = _worldPerPixel(modal);
-    return _camera.rightVector * (deltaPx.dx * wpp) +
-        _camera.upVector * (-deltaPx.dy * wpp);
+    final unitsPerPixel = _globalUnitsPerPixel(modal);
+    return _camera.rightVector * (deltaPx.dx * unitsPerPixel) +
+        _camera.upVector * (-deltaPx.dy * unitsPerPixel);
   }
 
-  vm.Quaternion _modalRotation(_ModalTransform modal) {
+  double _modalRotationAngle(_ModalTransform modal) {
     double angleOf(Offset p) =>
         atan2(p.dy - modal.pivotScreen.dy, p.dx - modal.pivotScreen.dx);
     // Positive when the mouse circles clockwise on screen (y grows down).
     final screenAngle = angleOf(modal.pointer) - angleOf(modal.startPointer);
-    final axis = modal.axis == null
-        ? _camera.forwardVector
-        : (vm.Vector3.zero()..[modal.axis!] = 1.0);
-    // Make the object follow the mouse regardless of which way the axis
-    // faces the camera. The scene-root Z flip mirrors handedness, so the
-    // screen-facing branch takes the negated angle.
-    final angle = axis.dot(_camera.forwardVector) >= 0
-        ? -screenAngle
-        : screenAngle;
-    return (vm.Quaternion.axisAngle(axis, angle) * _startR)..normalize();
+    final axis = _modalRotationAxis(modal);
+    // Make the object follow the mouse regardless of which way the axis faces.
+    return axis.dot(_camera.forwardVector) >= 0 ? -screenAngle : screenAngle;
   }
 
-  vm.Vector3 _modalScaleVec(_ModalTransform modal) {
+  vm.Vector3 _modalRotationAxis(_ModalTransform modal) => modal.axis == null
+      ? _camera.forwardVector
+      : _activeTransformAxes[modal.axis!];
+
+  vm.Vector3 _modalScaleFactors(_ModalTransform modal) {
     final base = (modal.startPointer - modal.pivotScreen).distance.clamp(
       5.0,
       double.infinity,
     );
     final factor = (modal.pointer - modal.pivotScreen).distance / base;
     final axis = modal.axis;
-    if (axis == null) return _startS * factor;
+    if (axis == null) return vm.Vector3.all(factor);
     return vm.Vector3(
-      _startS.x * (axis == 0 ? factor : 1),
-      _startS.y * (axis == 1 ? factor : 1),
-      _startS.z * (axis == 2 ? factor : 1),
+      axis == 0 ? factor : 1,
+      axis == 1 ? factor : 1,
+      axis == 2 ? factor : 1,
     );
   }
 
@@ -390,7 +874,7 @@ class _ViewportPanelState extends State<ViewportPanel> {
   Offset? _modalAxisScreenDir(_ModalTransform modal) {
     final axis = modal.axis;
     if (axis == null) return null;
-    final axisDir = vm.Vector3.zero()..[axis] = 1.0;
+    final axisDir = _activeTransformAxes[axis];
     final s0 = _camera.camera.worldToScreen(modal.origin, _viewSize);
     final s1 = _camera.camera.worldToScreen(modal.origin + axisDir, _viewSize);
     if (s0 == null || s1 == null) return null;
@@ -405,10 +889,69 @@ class _ViewportPanelState extends State<ViewportPanel> {
       _ModalOp.scale => 'Scale',
     };
     final axis = modal.axis;
-    return axis == null ? op : '$op ${'XYZ'[axis]}';
+    final label = axis == null ? op : '$op ${'XYZ'[axis]}';
+    final space = _transformSpace == TransformSpace.global ? 'Global' : 'Local';
+    return '$label  $space';
+  }
+
+  bool _frameSelection() {
+    vm.Aabb3? selectionBounds;
+    for (final id in _ctrl.selection.ids) {
+      final node = _ctrl.liveNode(id);
+      if (node == null) continue;
+      final bounds = node.combinedWorldBounds ?? _translationHull(node);
+      if (bounds == null) continue;
+      if (selectionBounds == null) {
+        selectionBounds = vm.Aabb3.copy(bounds);
+      } else {
+        selectionBounds.hull(bounds);
+      }
+    }
+    if (selectionBounds == null) return false;
+    // A meshless node hulls to a point; frame it like a small object instead
+    // of slamming the camera to point-blank range on its origin.
+    if ((selectionBounds.max - selectionBounds.min).length < 1e-4) {
+      const halfExtent = 0.75;
+      final center = selectionBounds.center;
+      selectionBounds = vm.Aabb3.minMax(
+        center - vm.Vector3.all(halfExtent),
+        center + vm.Vector3.all(halfExtent),
+      );
+    }
+    final aspect = _viewSize.height > 0
+        ? _viewSize.width / _viewSize.height
+        : 1.0;
+    _camera.frame(selectionBounds, aspectRatio: aspect);
+    _bumpView();
+    return true;
+  }
+
+  vm.Aabb3? _translationHull(Node root) {
+    // TODO(frame-selection): use posed bounds when skinned nodes expose them.
+    vm.Aabb3? result;
+    for (final node in root.meshNodes) {
+      final point = node.globalTransform.getTranslation();
+      if (result == null) {
+        result = vm.Aabb3.minMax(point.clone(), point.clone());
+      } else {
+        result.hullPoint(point);
+      }
+    }
+    if (result != null) return result;
+    final point = root.globalTransform.getTranslation();
+    return vm.Aabb3.minMax(point.clone(), point.clone());
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (_freeLookActive) {
+      if (event is KeyDownEvent &&
+          event.logicalKey == LogicalKeyboardKey.escape) {
+        _endFreeLook();
+        return KeyEventResult.handled;
+      }
+      final result = _freeLook.onKeyEvent(event);
+      return result == KeyEventResult.ignored ? KeyEventResult.handled : result;
+    }
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     // Ignored with modifiers so app shortcuts still work.
     final keys = HardwareKeyboard.instance;
@@ -437,6 +980,10 @@ class _ViewportPanelState extends State<ViewportPanel> {
       return KeyEventResult.handled;
     }
     switch (event.logicalKey) {
+      case LogicalKeyboardKey.keyF:
+        return _frameSelection()
+            ? KeyEventResult.handled
+            : KeyEventResult.ignored;
       case LogicalKeyboardKey.keyG:
         _startModal(_ModalOp.translate);
         return KeyEventResult.handled;
@@ -451,20 +998,33 @@ class _ViewportPanelState extends State<ViewportPanel> {
   }
 
   void _performRaycast(Offset position, Size viewSize) {
+    // Ctrl/Cmd-click toggles the hit node in and out of the selection
+    // instead of replacing it (and a toggle click on empty space keeps the
+    // selection).
+    final keys = HardwareKeyboard.instance;
+    final toggle = keys.isMetaPressed || keys.isControlPressed;
+    void apply(LocalId? id) {
+      if (id == null) {
+        if (!toggle) _ctrl.clearSelection();
+        return;
+      }
+      _ctrl.select([id], mode: toggle ? 'toggle' : 'replace');
+    }
+
+    // Component gizmos win over the scene raycast: a gizmo is often a
+    // meshless node's only clickable presence, and screen-space slop is what
+    // users expect when clicking thin lines.
+    final gizmoHit = _componentGizmoHits.hitTest(position);
+    if (gizmoHit != null) {
+      apply(gizmoHit);
+      _bumpView();
+      return;
+    }
     final ray = _camera.camera.screenPointToRay(position, viewSize);
     final hit = _ctrl.scene.raycast(ray);
-    if (hit == null) {
-      _ctrl.selection.clear();
-    } else {
-      // Resolve the hit to the source node the editor can act on (the node
-      // itself, or the enclosing prefab instance for prefab-internal geometry).
-      final id = _ctrl.sourceIdForLiveNode(hit.node);
-      if (id != null) {
-        _ctrl.selection.selectOnly(id);
-      } else {
-        _ctrl.selection.clear();
-      }
-    }
+    // Resolve the hit to the source node the editor can act on (the node
+    // itself, or the enclosing prefab instance for prefab-internal geometry).
+    apply(hit == null ? null : _ctrl.sourceIdForLiveNode(hit.node));
     _bumpView();
   }
 
@@ -475,6 +1035,7 @@ class _ViewportPanelState extends State<ViewportPanel> {
         final size = constraints.biggest;
         _viewSize = size;
         return MouseRegion(
+          cursor: _freeLookActive ? SystemMouseCursors.none : MouseCursor.defer,
           onEnter: (event) {
             _mousePos = event.localPosition;
             // Focus follows the mouse into the viewport so G/R/S work on
@@ -501,65 +1062,166 @@ class _ViewportPanelState extends State<ViewportPanel> {
                     final live = primary != null
                         ? _ctrl.liveNode(primary)
                         : null;
-                    final cam = _camera.camera;
+                    final cam = _freeLookActive
+                        ? _freeLook.camera
+                        : _camera.camera;
+                    // Picture-in-picture preview of the selected node's camera
+                    // component, rendered by the same SceneView as a second
+                    // view into a bottom-left sub-rect. Hidden when the panel
+                    // is too small to fit it alongside the badges.
+                    final cameraComponents = live
+                        ?.getComponents<CameraComponent>();
+                    final pipCamera =
+                        (cameraComponents == null || cameraComponents.isEmpty)
+                        ? null
+                        : cameraComponents.first.toCamera();
+                    Rect? pipRect;
+                    if (pipCamera != null) {
+                      final pipWidth = (size.width * 0.3).clamp(160.0, 420.0);
+                      final pipHeight = pipWidth * 9 / 16;
+                      if (size.width >= pipWidth * 2 &&
+                          size.height >= pipHeight * 2) {
+                        pipRect = Rect.fromLTWH(
+                          12,
+                          size.height - pipHeight - 40,
+                          pipWidth,
+                          pipHeight,
+                        );
+                      }
+                    }
                     return Stack(
                       fit: StackFit.expand,
                       children: [
                         Focus(
                           focusNode: _focusNode,
                           onKeyEvent: _onKey,
+                          onFocusChange: (focused) {
+                            if (!focused) {
+                              if (_freeLookActive) _endFreeLook();
+                              _freeLook.releaseKeys();
+                            }
+                          },
                           child: OrbitCameraController(
                             camera: _camera,
-                            isLocked: () => _draggingGizmo || _modal != null,
-                            onChanged: _bumpView,
+                            dragThreshold: _primaryDragThreshold,
+                            isLocked: () =>
+                                _draggingGizmo ||
+                                _modal != null ||
+                                _freeLookActive,
+                            onChanged: _cameraMoved,
                             child: Listener(
                               behavior: HitTestBehavior.opaque,
                               onPointerDown: (e) => _onPointerDown(e, size),
                               onPointerMove: _onPointerMove,
                               onPointerUp: _onPointerUp,
+                              onPointerCancel: _onPointerCancel,
+                              onPointerSignal: _onPointerSignal,
                               child: SceneView(
                                 _ctrl.scene,
-                                camera: cam,
+                                viewsBuilder: (_) => [
+                                  RenderView(camera: cam),
+                                  if (pipCamera != null && pipRect != null)
+                                    RenderView(
+                                      camera: pipCamera,
+                                      viewport: Rect.fromLTWH(
+                                        pipRect.left / size.width,
+                                        pipRect.top / size.height,
+                                        pipRect.width / size.width,
+                                        pipRect.height / size.height,
+                                      ),
+                                      order: 1,
+                                    ),
+                                ],
                                 onTick: _onTick,
+                                // Pipelines build on the UI thread on first
+                                // draw, a multi-second stall on Windows, so
+                                // build them before the scene shows.
+                                warmUp: true,
+                                warmUpExtraNodes: _ctrl.warmUpNodes,
+                                loadingBuilder: (_, _) => const Center(
+                                  child: _InfoBadge(text: 'Compiling shaders…'),
+                                ),
                               ),
                             ),
                           ),
                         ),
-                        if (_ctrl
-                            .scene
-                            .renderScene
-                            .environmentVolumeComponents
-                            .isNotEmpty)
-                          IgnorePointer(
-                            child: CustomPaint(
-                              painter: EnvironmentVolumeComponentPainter(
-                                volumes: _ctrl
-                                    .scene
-                                    .renderScene
-                                    .environmentVolumeComponents,
-                                camera: cam,
-                              ),
-                              size: size,
+                        IgnorePointer(
+                          child: CustomPaint(
+                            painter: ComponentGizmoPainter(
+                              controller: _ctrl,
+                              camera: cam,
+                              preferences: _gizmoPrefs,
+                              hits: _componentGizmoHits,
+                              cache: _componentGizmoCache,
                             ),
+                            size: size,
                           ),
+                        ),
                         if (live != null)
                           IgnorePointer(
                             child: CustomPaint(
                               painter: TransformGizmoPainter(
-                                origin: live.globalTransform.getTranslation(),
+                                origin: _draggingGizmo || _modal != null
+                                    ? (_pivotMode == PivotMode.medianPoint
+                                          ? _dragPivot + _gizmo.translation
+                                          : live.globalTransform
+                                                .getTranslation())
+                                    : _gizmoAnchor(live),
                                 mode: _gizmo.mode,
+                                axes: _draggingGizmo || _modal != null
+                                    ? _activeTransformAxes
+                                    : _axesFor(live),
                                 camera: cam,
                                 activeAxis: _gizmo.activeAxis,
                               ),
                               size: size,
                             ),
                           ),
+                        if (pipRect != null)
+                          Positioned.fromRect(
+                            rect: pipRect,
+                            child: IgnorePointer(
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      border: Border.all(color: Colors.white70),
+                                    ),
+                                    child: const SizedBox.expand(),
+                                  ),
+                                  Positioned(
+                                    top: -24,
+                                    left: 0,
+                                    child: _InfoBadge(
+                                      text: () {
+                                        final name = live?.name ?? '';
+                                        return name.isEmpty
+                                            ? 'Camera preview'
+                                            : name;
+                                      }(),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         Positioned(
                           top: 8,
                           left: 8,
-                          child: _GizmoModeBar(
-                            mode: _gizmo.mode,
-                            onChanged: _setMode,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _GizmoModeBar(
+                                mode: _gizmo.mode,
+                                onChanged: _setMode,
+                              ),
+                              const SizedBox(width: 8),
+                              _PivotModeBar(
+                                mode: _pivotMode,
+                                onChanged: _setPivotMode,
+                              ),
+                            ],
                           ),
                         ),
                         // Constrained-axis guide line for the modal transform.
@@ -579,6 +1241,45 @@ class _ViewportPanelState extends State<ViewportPanel> {
                                 size: size,
                               ),
                             ),
+                        if (_freeLookActive)
+                          Positioned(
+                            top: 8,
+                            left: 0,
+                            right: 0,
+                            child: IgnorePointer(
+                              child: Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.7),
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
+                                  child: Text(
+                                    'FLY  ${_freeLook.speed.toStringAsFixed(2)}  '
+                                    'WASD/QE  Shift boost  Release RMB',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11,
+                                      letterSpacing: 0.2,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ValueListenableBuilder<String?>(
+                          valueListenable: _compileNotice,
+                          builder: (context, notice, _) => notice == null
+                              ? const SizedBox.shrink()
+                              : IgnorePointer(
+                                  child: Center(
+                                    child: _InfoBadge(text: notice),
+                                  ),
+                                ),
+                        ),
                         if (_modal case final modal?)
                           Positioned(
                             bottom: 8,
@@ -614,6 +1315,19 @@ class _ViewportPanelState extends State<ViewportPanel> {
                     _ViewportSettingsButton(
                       showFps: _showFps,
                       onToggleFps: (value) => setState(() => _showFps = value),
+                      transformSpace: _transformSpace,
+                      onTransformSpaceChanged: _setTransformSpace,
+                    ),
+                    const SizedBox(height: 4),
+                    _GizmoMenuButton(
+                      controller: _ctrl,
+                      preferences: _gizmoPrefs,
+                    ),
+                    const SizedBox(height: 4),
+                    _DebugOutputButton(
+                      controller: _ctrl,
+                      onChanged: _bumpView,
+                      surfaceViewNotice: _withDebugViewCompileNotice,
                     ),
                     const SizedBox(height: 4),
                     AnimatedBuilder(
@@ -647,6 +1361,56 @@ class _ViewportPanelState extends State<ViewportPanel> {
                         ),
                       ),
                     ],
+                    ValueListenableBuilder<int>(
+                      valueListenable: _lightOverflow,
+                      builder: (context, overflow, _) => overflow == 0
+                          ? const SizedBox.shrink()
+                          : Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Tooltip(
+                                message:
+                                    'More punctual lights reach these '
+                                    'objects (or screen regions, under '
+                                    'clustered lighting) than the budget '
+                                    'shades; the farthest are dropped. Give '
+                                    'lights a range, or thin dense light '
+                                    'clusters.',
+                                child: _InfoBadge(
+                                  text: overflow == 1
+                                      ? '1 light-budget overflow'
+                                      : '$overflow light-budget overflows',
+                                  color: const Color(0xCC8A6D1F),
+                                ),
+                              ),
+                            ),
+                    ),
+                    // Lights whose authored shadow is not being drawn. Silent
+                    // otherwise: the light still lights, so the missing shadow
+                    // reads as a lighting bug rather than a budget.
+                    ValueListenableBuilder<int>(
+                      valueListenable: _shadowOverflow,
+                      builder: (context, dropped, _) => dropped <= 0
+                          ? const SizedBox.shrink()
+                          : Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Tooltip(
+                                message:
+                                    'More lights ask to cast a shadow than '
+                                    'the shared shadow atlas holds, so these '
+                                    'lights light the scene but throw no '
+                                    'shadow. Turn off Casts shadow on the '
+                                    'lights that do not need one; the ones '
+                                    'that keep their slot are highlighted in '
+                                    'the viewport.',
+                                child: _InfoBadge(
+                                  text: dropped == 1
+                                      ? '1 shadow over budget'
+                                      : '$dropped shadows over budget',
+                                  color: const Color(0xCC8A6D1F),
+                                ),
+                              ),
+                            ),
+                    ),
                   ],
                 ),
               ),
@@ -658,7 +1422,58 @@ class _ViewportPanelState extends State<ViewportPanel> {
   }
 }
 
-/// Translate/rotate/scale mode selector (also bound to W/E/R).
+/// Translate/rotate/scale mode selector.
+/// Blender-style pivot-point selector for multi-selection transforms.
+class _PivotModeBar extends StatelessWidget {
+  const _PivotModeBar({required this.mode, required this.onChanged});
+  final PivotMode mode;
+  final void Function(PivotMode) onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget button(PivotMode m, IconData icon, String tip) {
+      final active = mode == m;
+      return Tooltip(
+        message: tip,
+        child: InkWell(
+          onTap: () => onChanged(m),
+          child: Container(
+            width: 28,
+            height: 24,
+            color: active
+                ? Theme.of(context).colorScheme.primary
+                : Colors.black.withValues(alpha: 0.55),
+            child: Icon(
+              icon,
+              size: 15,
+              color: active ? Colors.black : Colors.white,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          button(
+            PivotMode.medianPoint,
+            Icons.adjust,
+            'Pivot around the median point',
+          ),
+          button(
+            PivotMode.individualOrigins,
+            Icons.scatter_plot,
+            'Pivot around individual origins',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _GizmoModeBar extends StatelessWidget {
   const _GizmoModeBar({required this.mode, required this.onChanged});
   final GizmoMode mode;
@@ -703,14 +1518,17 @@ class _GizmoModeBar extends StatelessWidget {
 }
 
 class _InfoBadge extends StatelessWidget {
-  const _InfoBadge({required this.text});
+  const _InfoBadge({required this.text, this.color});
   final String text;
+
+  /// Background override (a warning tint); null is the neutral scrim.
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.55),
+        color: color ?? Colors.black.withValues(alpha: 0.55),
         borderRadius: BorderRadius.circular(4),
       ),
       child: Padding(
@@ -724,11 +1542,23 @@ class _InfoBadge extends StatelessWidget {
   }
 }
 
+class _PendingSelection {
+  const _PendingSelection({
+    required this.pointer,
+    required this.origin,
+    required this.viewSize,
+  });
+
+  final int pointer;
+  final Offset origin;
+  final Size viewSize;
+}
+
 /// The kind of keyboard-driven transform in progress.
 enum _ModalOp { translate, rotate, scale }
 
 /// State of an in-progress G/R/S transform. The mouse drives the delta from
-/// [startPointer]; [axis] constrains it to a world axis when set.
+/// [startPointer]; [axis] constrains it to a transform-space axis when set.
 class _ModalTransform {
   _ModalTransform({
     required this.op,
@@ -739,7 +1569,7 @@ class _ModalTransform {
 
   final _ModalOp op;
 
-  /// The selected node's world-space origin when the transform started.
+  /// The selected node's global-space origin when the transform started.
   final vm.Vector3 origin;
 
   final Offset startPointer;
@@ -747,7 +1577,7 @@ class _ModalTransform {
   /// The origin's screen position, the pivot for rotate/scale mouse math.
   final Offset pivotScreen;
 
-  /// Constrained world axis (0 = X, 1 = Y, 2 = Z), null when free.
+  /// Constrained transform-space axis, null when free.
   int? axis;
 
   Offset pointer = Offset.zero;
@@ -785,15 +1615,301 @@ class _AxisGuidePainter extends CustomPainter {
       color != oldDelegate.color;
 }
 
+/// Component-gizmo visibility menu: the master toggle plus one checkbox per
+/// component type that declares a gizmo. Preferences are shared across
+/// viewports and persisted with the editor settings.
+class _GizmoMenuButton extends StatelessWidget {
+  const _GizmoMenuButton({required this.controller, required this.preferences});
+
+  final EditorController controller;
+  final GizmoPreferences preferences;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: preferences,
+      builder: (context, _) {
+        final schemas = controller.gizmoComponentSchemas();
+        return PopupMenuButton<VoidCallback>(
+          tooltip: 'Gizmos',
+          padding: EdgeInsets.zero,
+          onSelected: (action) => action(),
+          itemBuilder: (_) => [
+            _checkedItem(
+              label: 'Show gizmos',
+              checked: preferences.enabled,
+              action: () => preferences.enabled = !preferences.enabled,
+            ),
+            const PopupMenuDivider(height: 8),
+            // The probe lattice is engine data rather than a component gizmo,
+            // so it sits outside the per-type list and past the master toggle.
+            _checkedItem(
+              label: 'Show GI probes',
+              checked: preferences.showGiProbes,
+              enabled: preferences.enabled,
+              action: () =>
+                  preferences.showGiProbes = !preferences.showGiProbes,
+            ),
+            if (schemas.isNotEmpty) const PopupMenuDivider(height: 8),
+            for (final schema in schemas)
+              _checkedItem(
+                label: schema.type,
+                checked: !preferences.hiddenTypes.contains(schema.type),
+                enabled: preferences.enabled,
+                action: () => preferences.setTypeHidden(
+                  schema.type,
+                  !preferences.hiddenTypes.contains(schema.type),
+                ),
+              ),
+          ],
+          child: Container(
+            width: 28,
+            height: 24,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.55),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Icon(
+              Icons.place_outlined,
+              size: 15,
+              color: preferences.enabled ? Colors.white : Colors.white38,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  PopupMenuItem<VoidCallback> _checkedItem({
+    required String label,
+    required bool checked,
+    required VoidCallback action,
+    bool enabled = true,
+  }) {
+    return PopupMenuItem<VoidCallback>(
+      value: action,
+      enabled: enabled,
+      height: editorMenuItemHeight,
+      child: Row(
+        children: [
+          editorMenuCheckmark(checked),
+          const SizedBox(width: 4),
+          Text(label),
+        ],
+      ),
+    );
+  }
+}
+
+/// Debug-output selector: renders one of the engine's intermediate buffers
+/// (depth, normals, AO, shadow atlas...) full-viewport instead of the final
+/// image. Mode state lives on the scene's shared debug pass, so every
+/// viewport of that scene shows the same output.
+class _DebugOutputButton extends StatefulWidget {
+  const _DebugOutputButton({
+    required this.controller,
+    required this.onChanged,
+    required this.surfaceViewNotice,
+  });
+
+  final EditorController controller;
+  final VoidCallback onChanged;
+
+  /// Runs an action that turns on a surface debug view behind the viewport's
+  /// compile notice.
+  final Future<void> Function(VoidCallback action) surfaceViewNotice;
+
+  @override
+  State<_DebugOutputButton> createState() => _DebugOutputButtonState();
+}
+
+class _DebugOutputButtonState extends State<_DebugOutputButton> {
+  @override
+  Widget build(BuildContext context) {
+    final scene = widget.controller.scene;
+    final pass = debugVisualizePassFor(scene);
+    final bufferActive = pass.mode.resolve != null;
+    final surfaceActive = scene.debug.view.isActive;
+    final active = bufferActive || surfaceActive;
+    return PopupMenuButton<VoidCallback>(
+      tooltip: 'Debug output',
+      padding: EdgeInsets.zero,
+      onSelected: (action) async {
+        await Future<void>.sync(action);
+        if (mounted) setState(() {});
+        widget.onChanged();
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<VoidCallback>(
+          enabled: false,
+          height: editorMenuItemHeight,
+          child: const Text('Buffers', style: TextStyle(fontSize: 11)),
+        ),
+        for (final mode in viewportDebugModes)
+          _checkedItem(
+            label: mode.label,
+            checked: !surfaceActive && pass.mode.id == mode.id,
+            action: () async {
+              // The remap shader loads lazily on the first non-passthrough
+              // use. A buffer view and a surface view are exclusive.
+              if (mode.resolve != null) await loadEditorDebugShaders();
+              scene.debug.view = DebugView.none;
+              pass.mode = mode;
+            },
+          ),
+        const PopupMenuDivider(),
+        PopupMenuItem<VoidCallback>(
+          enabled: false,
+          height: editorMenuItemHeight,
+          child: const Text('Surface', style: TextStyle(fontSize: 11)),
+        ),
+        for (final group in SurfaceDebugGroup.values)
+          if (group != SurfaceDebugGroup.none)
+            PopupMenuItem<VoidCallback>(
+              value: () {},
+              height: editorMenuItemHeight,
+              child: _SurfaceViewGroupMenu(
+                group: group,
+                scene: scene,
+                onSelected: (entry) => widget.surfaceViewNotice(() {
+                  pass.mode = viewportDebugModes.first;
+                  scene.debug.view = entry.view;
+                  if (mounted) setState(() {});
+                  widget.onChanged();
+                }),
+              ),
+            ),
+        const PopupMenuDivider(),
+        _checkedItem(
+          label: 'Split against lit',
+          checked: scene.debug.split != null,
+          action: () =>
+              scene.debug.split = scene.debug.split == null ? 0.5 : null,
+        ),
+        for (final (label, overlay) in const [
+          ('Wireframe overlay', DebugOverlay.wireframe),
+          ('Depth conflicts (z-fighting)', DebugOverlay.depthConflicts),
+        ])
+          _checkedItem(
+            label: label,
+            checked: scene.debug.overlays.contains(overlay),
+            action: () {
+              final overlays = scene.debug.overlays;
+              if (!overlays.remove(overlay)) overlays.add(overlay);
+            },
+          ),
+      ],
+      child: Container(
+        width: 28,
+        height: 24,
+        decoration: BoxDecoration(
+          color: active
+              ? Theme.of(context).colorScheme.primary
+              : Colors.black.withValues(alpha: 0.55),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Icon(
+          Icons.layers_outlined,
+          size: 15,
+          color: active ? Colors.black : Colors.white,
+        ),
+      ),
+    );
+  }
+
+  PopupMenuItem<VoidCallback> _checkedItem({
+    required String label,
+    required bool checked,
+    required VoidCallback action,
+  }) {
+    return PopupMenuItem<VoidCallback>(
+      value: action,
+      height: editorMenuItemHeight,
+      child: Row(
+        children: [
+          editorMenuCheckmark(checked),
+          const SizedBox(width: 4),
+          Text(label),
+        ],
+      ),
+    );
+  }
+}
+
+/// One surface-view group as a submenu row: the group name, opening the
+/// registry's entries for that group.
+class _SurfaceViewGroupMenu extends StatelessWidget {
+  const _SurfaceViewGroupMenu({
+    required this.group,
+    required this.scene,
+    required this.onSelected,
+  });
+
+  final SurfaceDebugGroup group;
+  final Scene scene;
+  final ValueChanged<DebugViewEntry> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = DebugViewRegistry.entries
+        .where((entry) => entry.group == group)
+        .toList();
+    final activeId = scene.debug.viewId;
+    final groupActive = entries.any((entry) => entry.id == activeId);
+    return PopupMenuButton<DebugViewEntry>(
+      tooltip: '',
+      padding: EdgeInsets.zero,
+      onSelected: onSelected,
+      itemBuilder: (_) => [
+        for (final entry in entries)
+          PopupMenuItem<DebugViewEntry>(
+            value: entry,
+            height: editorMenuItemHeight,
+            child: Row(
+              children: [
+                editorMenuCheckmark(entry.id == activeId),
+                const SizedBox(width: 4),
+                Text(entry.label),
+              ],
+            ),
+          ),
+      ],
+      child: Row(
+        children: [
+          editorMenuCheckmark(groupActive),
+          const SizedBox(width: 4),
+          Text(_groupLabel(group)),
+          const Spacer(),
+          const Icon(Icons.chevron_right, size: 14),
+        ],
+      ),
+    );
+  }
+
+  static String _groupLabel(SurfaceDebugGroup group) => switch (group) {
+    SurfaceDebugGroup.none => 'Off',
+    SurfaceDebugGroup.geometry => 'Geometry',
+    SurfaceDebugGroup.surface => 'Surface',
+    SurfaceDebugGroup.physical => 'Physical',
+    SurfaceDebugGroup.identity => 'Identity',
+    SurfaceDebugGroup.validation => 'Validation',
+    SurfaceDebugGroup.custom => 'Custom',
+  };
+}
+
 /// Per-viewport settings, popped from the gear button in the corner.
 class _ViewportSettingsButton extends StatelessWidget {
   const _ViewportSettingsButton({
     required this.showFps,
     required this.onToggleFps,
+    required this.transformSpace,
+    required this.onTransformSpaceChanged,
   });
 
   final bool showFps;
   final ValueChanged<bool> onToggleFps;
+  final TransformSpace transformSpace;
+  final ValueChanged<TransformSpace> onTransformSpaceChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -802,11 +1918,26 @@ class _ViewportSettingsButton extends StatelessWidget {
       padding: EdgeInsets.zero,
       onSelected: (action) => action(),
       itemBuilder: (_) => [
-        CheckedPopupMenuItem(
-          value: () => onToggleFps(!showFps),
+        PopupMenuItem<VoidCallback>(
+          enabled: false,
+          height: editorMenuItemHeight,
+          child: const Text('Transform space', style: TextStyle(fontSize: 11)),
+        ),
+        _checkedItem(
+          label: 'Global',
+          checked: transformSpace == TransformSpace.global,
+          action: () => onTransformSpaceChanged(TransformSpace.global),
+        ),
+        _checkedItem(
+          label: 'Local',
+          checked: transformSpace == TransformSpace.local,
+          action: () => onTransformSpaceChanged(TransformSpace.local),
+        ),
+        const PopupMenuDivider(height: 8),
+        _checkedItem(
+          label: 'Show FPS',
           checked: showFps,
-          height: 32,
-          child: const Text('Show FPS', style: TextStyle(fontSize: 12)),
+          action: () => onToggleFps(!showFps),
         ),
       ],
       child: Container(
@@ -820,4 +1951,48 @@ class _ViewportSettingsButton extends StatelessWidget {
       ),
     );
   }
+
+  PopupMenuItem<VoidCallback> _checkedItem({
+    required String label,
+    required bool checked,
+    required VoidCallback action,
+  }) {
+    return PopupMenuItem<VoidCallback>(
+      value: action,
+      height: editorMenuItemHeight,
+      child: Row(
+        children: [
+          editorMenuCheckmark(checked),
+          const SizedBox(width: 4),
+          Text(label),
+        ],
+      ),
+    );
+  }
+}
+
+/// Per-node start state captured when a transform drag begins.
+class _TransformTarget {
+  _TransformTarget(this.id, this.live)
+    : startLocal = live.localTransform.clone(),
+      startGlobal = live.globalTransform.clone(),
+      parentGlobalInverse = vm.Matrix4.identity(),
+      startT = vm.Vector3.zero(),
+      startR = vm.Quaternion.identity(),
+      startS = vm.Vector3(1, 1, 1) {
+    live.localTransform.decompose(startT, startR, startS);
+    final parent = live.parent;
+    if (parent != null) {
+      parentGlobalInverse.copyInverse(parent.globalTransform);
+    }
+  }
+
+  final LocalId id;
+  final Node live;
+  final vm.Matrix4 startLocal;
+  final vm.Matrix4 startGlobal;
+  final vm.Matrix4 parentGlobalInverse;
+  final vm.Vector3 startT;
+  final vm.Quaternion startR;
+  final vm.Vector3 startS;
 }

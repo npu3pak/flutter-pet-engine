@@ -29,9 +29,9 @@ class PrimitiveBatch {
   /// Builds and GPU-uploads the accumulated geometry.
   EngineGeometry build() => EngineGeometry.wrap(_builder.build());
 
-  /// Packs the accumulated vertices into the engine's interleaved layout
-  /// (48 bytes per vertex: position, normal, UV, color). Pure and GPU-free —
-  /// used by geometry tests.
+  /// Packs the accumulated vertices into the fork's interleaved layout
+  /// (72 bytes per vertex: position, normal, UV0, UV1, color, tangent). Pure
+  /// and GPU-free — used by geometry tests.
   Uint8List packVertices() => _builder.packVertices();
 
   // ── raw vertices ─────────────────────────────────────────────────────
@@ -40,8 +40,10 @@ class PrimitiveBatch {
   /// [texCoord] and [color]; returns its index.
   int addVertex(vm.Vector3 position) => _builder.addVertex(position);
 
-  /// Adds a triangle referencing three previously added vertex indices.
-  void addTriangle(int a, int b, int c) => _builder.addTriangle(a, b, c);
+  /// Adds a triangle referencing three previously added vertex indices. The
+  /// arguments follow the engine's legacy winding convention; the emitted
+  /// indices are reversed for the CCW front-face rule.
+  void addTriangle(int a, int b, int c) => _builder.addTriangle(a, c, b);
 
   /// Sets the normal applied to vertices added after this call.
   PrimitiveBatch normal(vm.Vector3 value) {
@@ -120,11 +122,13 @@ class PrimitiveBatch {
       _builder.normal(normal).texCoord(uv[i]).addVertex(corners[i]);
     }
     if (reverse) {
-      _builder.addTriangle(base, base + 2, base + 1);
-      _builder.addTriangle(base, base + 3, base + 2);
-    } else {
+      // Legacy 'reverse' meant the opposite cross-product side; under the
+      // CCW convention that is the non-reversed index order.
       _builder.addTriangle(base, base + 1, base + 2);
       _builder.addTriangle(base, base + 2, base + 3);
+    } else {
+      _builder.addTriangle(base, base + 2, base + 1);
+      _builder.addTriangle(base, base + 3, base + 2);
     }
   }
 
@@ -159,8 +163,8 @@ class PrimitiveBatch {
         ..texCoord(vm.Vector2(u1, v0)).addVertex(vm.Vector3(along1, y0, plane))
         ..texCoord(vm.Vector2(u1, v1)).addVertex(vm.Vector3(along1, y1, plane))
         ..texCoord(vm.Vector2(u0, v1)).addVertex(vm.Vector3(along0, y1, plane))
-        ..addTriangle(base, base + 1, base + 2)
-        ..addTriangle(base, base + 2, base + 3);
+        ..addTriangle(base, base + 2, base + 1)
+        ..addTriangle(base, base + 3, base + 2);
     } else {
       _builder
           .normal(vm.Vector3(1, 0, 0))
@@ -168,8 +172,8 @@ class PrimitiveBatch {
         ..texCoord(vm.Vector2(u1, v0)).addVertex(vm.Vector3(plane, y0, along1))
         ..texCoord(vm.Vector2(u1, v1)).addVertex(vm.Vector3(plane, y1, along1))
         ..texCoord(vm.Vector2(u0, v1)).addVertex(vm.Vector3(plane, y1, along0))
-        ..addTriangle(base, base + 1, base + 2)
-        ..addTriangle(base, base + 2, base + 3);
+        ..addTriangle(base, base + 2, base + 1)
+        ..addTriangle(base, base + 3, base + 2);
     }
   }
 
@@ -200,8 +204,8 @@ class PrimitiveBatch {
             .addVertex(vm.Vector3(lx + width / 2, ly + height / 2, lz))
         ..texCoord(vm.Vector2(uMin, vMin))
             .addVertex(vm.Vector3(lx - width / 2, ly + height / 2, lz))
-        ..addTriangle(base, base + 1, base + 2)
-        ..addTriangle(base, base + 2, base + 3);
+        ..addTriangle(base, base + 2, base + 1)
+        ..addTriangle(base, base + 3, base + 2);
     } else {
       _builder
           .normal(vm.Vector3(1, 0, 0))
@@ -213,8 +217,8 @@ class PrimitiveBatch {
             .addVertex(vm.Vector3(lx, ly + height / 2, lz + width / 2))
         ..texCoord(vm.Vector2(uMin, vMin))
             .addVertex(vm.Vector3(lx, ly + height / 2, lz - width / 2))
-        ..addTriangle(base, base + 1, base + 2)
-        ..addTriangle(base, base + 2, base + 3);
+        ..addTriangle(base, base + 2, base + 1)
+        ..addTriangle(base, base + 3, base + 2);
     }
   }
 
@@ -386,7 +390,7 @@ class PrimitiveBatch {
       ..texCoord(vm.Vector2(u1, v0)).addVertex(vm.Vector3(x + width, y, z))
       ..texCoord(vm.Vector2(u1, v1)).addVertex(vm.Vector3(x + width, y, z + depth))
       ..texCoord(vm.Vector2(u0, v1)).addVertex(vm.Vector3(x, y, z + depth))
-      ..addTriangle(base, base + 1, base + 2)
-      ..addTriangle(base, base + 2, base + 3);
+      ..addTriangle(base, base + 2, base + 1)
+      ..addTriangle(base, base + 3, base + 2);
   }
 }

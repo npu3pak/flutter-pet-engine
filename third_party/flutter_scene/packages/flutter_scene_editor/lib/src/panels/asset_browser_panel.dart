@@ -11,10 +11,15 @@ library;
 
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:forui/forui.dart';
 
 import '../assets/asset_index.dart';
 import '../controller/editor_controller.dart';
+import '../assets/environment_thumbnail.dart';
+import '../inspector/resource_origin.dart';
+import '../io/file_browser.dart';
 import '../io/scene_io.dart';
 
 /// The asset browser panel.
@@ -23,6 +28,8 @@ class AssetBrowserPanel extends StatefulWidget {
     super.key,
     required this.controller,
     required this.onImportModel,
+    this.projectRoot,
+    this.onOpenScene,
   });
 
   final EditorController controller;
@@ -31,13 +38,25 @@ class AssetBrowserPanel extends StatefulWidget {
   /// options dialog. `.fscene`/`.fsceneb` are instantiated directly as prefabs.
   final Future<void> Function(String path) onImportModel;
 
+  /// The open project's root. Set, the browser scans it (every scene and
+  /// resource in the project, regardless of which scene is open); unset, it
+  /// falls back to the open scene's directory.
+  final String? projectRoot;
+
+  /// Opens an `.fscene` file in the editor (the scene rows' open action);
+  /// tapping a scene row still instantiates it as a prefab.
+  final ValueChanged<String>? onOpenScene;
+
   @override
   State<AssetBrowserPanel> createState() => _AssetBrowserPanelState();
 }
 
 class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
   List<FileAsset> _files = const [];
+  final Set<String> _expandedDirectories = {};
+  _AssetViewMode _viewMode = _AssetViewMode.list;
   bool _scanning = false;
+  final TextEditingController _filter = TextEditingController();
   String _query = '';
   String? _scannedDir;
 
@@ -47,6 +66,7 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
   void initState() {
     super.initState();
     _ctrl.addListener(_onDocChanged);
+    _ctrl.history.addListener(_onHistoryChanged);
     _rescan();
   }
 
@@ -55,7 +75,11 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
     super.didUpdateWidget(old);
     if (old.controller != widget.controller) {
       old.controller.removeListener(_onDocChanged);
+      old.controller.history.removeListener(_onHistoryChanged);
       _ctrl.addListener(_onDocChanged);
+      _ctrl.history.addListener(_onHistoryChanged);
+      _rescan();
+    } else if (old.projectRoot != widget.projectRoot) {
       _rescan();
     }
   }
@@ -63,22 +87,27 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
   @override
   void dispose() {
     _ctrl.removeListener(_onDocChanged);
+    _ctrl.history.removeListener(_onHistoryChanged);
+    _filter.dispose();
     super.dispose();
   }
 
+  // A project open scans the project root (every scene and resource in the
+  // project); otherwise the open scene's directory.
+  String? get _scanRoot => widget.projectRoot ?? _ctrl.baseDirectory;
+
   void _onDocChanged() {
-    // The embedded-resource section reflects the document; rebuild it. Re-scan
-    // the filesystem only when the project directory itself changed (a new
-    // scene was opened), since a file walk per edit would be wasteful.
-    if (_ctrl.baseDirectory != _scannedDir) {
+    if (_scanRoot != _scannedDir) {
       _rescan();
-    } else if (mounted) {
-      setState(() {});
     }
   }
 
+  void _onHistoryChanged() {
+    if (mounted) setState(() {});
+  }
+
   Future<void> _rescan() async {
-    final dir = _ctrl.baseDirectory;
+    final dir = _scanRoot;
     _scannedDir = dir;
     if (dir == null) {
       setState(() => _files = const []);
@@ -89,6 +118,7 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
     if (!mounted) return;
     setState(() {
       _files = files;
+      _expandedDirectories.addAll(_directoryPaths(files));
       _scanning = false;
     });
   }
@@ -96,35 +126,41 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
   @override
   Widget build(BuildContext context) {
     final q = _query.trim().toLowerCase();
-    bool matches(String s) => q.isEmpty || s.toLowerCase().contains(q);
+    bool matches(FileAsset asset) =>
+        q.isEmpty || asset.relativePath.toLowerCase().contains(q);
 
-    final models = _files
-        .where((f) => f.kind == FileAssetKind.model && matches(f.name))
+    final visibleFiles = _files.where(matches).toList();
+
+    final models = visibleFiles
+        .where((f) => f.kind == FileAssetKind.model)
         .toList();
-    final scenes = _files
-        .where((f) => f.kind == FileAssetKind.scene && matches(f.name))
+    final scenes = visibleFiles
+        .where((f) => f.kind == FileAssetKind.scene)
         .toList();
-    final hdrs = _files
-        .where((f) => f.kind == FileAssetKind.hdr && matches(f.name))
+    final environmentImages = visibleFiles
+        .where((f) => f.kind == FileAssetKind.environmentImage)
         .toList();
-    final images = _files
-        .where((f) => f.kind == FileAssetKind.image && matches(f.name))
+    final images = visibleFiles
+        .where((f) => f.kind == FileAssetKind.image)
+        .toList();
+    final materials = visibleFiles
+        .where((f) => f.kind == FileAssetKind.material)
         .toList();
     final embedded = embeddedResources(
       _ctrl.document,
-    ).where((r) => matches(r.label)).toList();
+    ).where((r) => q.isEmpty || r.label.toLowerCase().contains(q)).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _toolbar(context),
-        if (_ctrl.baseDirectory == null)
+        if (_scanRoot == null)
           const Expanded(
             child: Center(
               child: Padding(
                 padding: EdgeInsets.all(16),
                 child: Text(
-                  'Save the scene to browse project assets.',
+                  'Open a project (or save the scene) to browse assets.',
                   style: TextStyle(fontSize: 12, color: Colors.grey),
                   textAlign: TextAlign.center,
                 ),
@@ -136,10 +172,19 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               children: [
-                _fileSection(context, 'Models', models),
-                _fileSection(context, 'Scenes', scenes),
-                _fileSection(context, 'Environments (HDR)', hdrs),
-                _fileSection(context, 'Images', images),
+                if (_viewMode == _AssetViewMode.list)
+                  _fileTree(context, visibleFiles, searching: q.isNotEmpty)
+                else ...[
+                  _fileSection(context, 'Models', models),
+                  _fileSection(context, 'Scenes', scenes),
+                  _fileSection(
+                    context,
+                    'Environment images',
+                    environmentImages,
+                  ),
+                  _fileSection(context, 'Images', images),
+                  _fileSection(context, 'Materials (.fmat)', materials),
+                ],
                 _embeddedSection(context, embedded),
               ],
             ),
@@ -159,21 +204,31 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
           const Text('Assets', style: TextStyle(fontSize: 12)),
           const SizedBox(width: 12),
           Expanded(
-            child: SizedBox(
-              height: 26,
-              child: TextField(
-                style: const TextStyle(fontSize: 12),
-                decoration: const InputDecoration(
-                  isDense: true,
-                  prefixIcon: Icon(Icons.search, size: 14),
-                  prefixIconConstraints: BoxConstraints(minWidth: 28),
-                  hintText: 'Filter',
-                  contentPadding: EdgeInsets.symmetric(vertical: 4),
-                  border: OutlineInputBorder(),
-                ),
-                onChanged: (v) => setState(() => _query = v),
+            child: FTextField(
+              control: FTextFieldControl.managed(
+                controller: _filter,
+                onChange: (value) => setState(() => _query = value.text),
+              ),
+              size: .sm,
+              hint: 'Filter',
+              prefixBuilder: (_, _, _) => const Padding(
+                padding: EdgeInsets.only(left: 8, right: 4),
+                child: Icon(Icons.search, size: 14),
               ),
             ),
+          ),
+          const SizedBox(width: 4),
+          _viewButton(
+            context,
+            mode: _AssetViewMode.list,
+            icon: Icons.view_list_outlined,
+            tooltip: 'List view',
+          ),
+          _viewButton(
+            context,
+            mode: _AssetViewMode.thumbnails,
+            icon: Icons.grid_view_outlined,
+            tooltip: 'Thumbnail view',
           ),
           IconButton(
             tooltip: 'Rescan',
@@ -192,6 +247,172 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
     );
   }
 
+  Widget _viewButton(
+    BuildContext context, {
+    required _AssetViewMode mode,
+    required IconData icon,
+    required String tooltip,
+  }) {
+    final selected = _viewMode == mode;
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: () => setState(() => _viewMode = mode),
+        borderRadius: BorderRadius.circular(3),
+        child: Container(
+          width: 26,
+          height: 24,
+          decoration: BoxDecoration(
+            color: selected
+                ? scheme.primary.withValues(alpha: 0.16)
+                : Colors.transparent,
+            border: Border.all(
+              color: selected ? scheme.primary : Colors.transparent,
+            ),
+            borderRadius: BorderRadius.circular(3),
+          ),
+          child: Icon(
+            icon,
+            size: 15,
+            color: selected ? scheme.primary : scheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _fileTree(
+    BuildContext context,
+    List<FileAsset> files, {
+    required bool searching,
+  }) {
+    if (files.isEmpty) return const SizedBox.shrink();
+    final root = _buildAssetTree(files);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(context, 'Project files  (${files.length})'),
+        for (final directory in root.sortedDirectories)
+          _directoryBranch(context, directory, depth: 0, searching: searching),
+        for (final file in root.sortedFiles)
+          _FileListRow(
+            asset: file,
+            depth: 0,
+            onAct: _actOn,
+            onOpenScene: _openSceneAction(file),
+            onContextMenu: _showFileMenu,
+          ),
+        const SizedBox(height: 8),
+      ],
+    );
+  }
+
+  // Text formats the source-editor action opens.
+  static const _textExtensions = {
+    '.fmat',
+    '.fscene',
+    '.fproject',
+    '.json',
+    '.glsl',
+    '.frag',
+    '.vert',
+    '.dart',
+    '.cube',
+    '.md',
+    '.txt',
+    '.yaml',
+  };
+
+  static bool _isTextAsset(FileAsset asset) {
+    final name = asset.name.toLowerCase();
+    return _textExtensions.any(name.endsWith);
+  }
+
+  // The per-file right-click menu: clipboard path, the platform file
+  // browser's reveal verb, and the source editor for text formats.
+  Future<void> _showFileMenu(FileAsset asset, Offset position) async {
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    const itemStyle = TextStyle(fontSize: 12);
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        position & const Size(1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        const PopupMenuItem(
+          value: 'copy',
+          height: 34,
+          child: Text('Copy path', style: itemStyle),
+        ),
+        PopupMenuItem(
+          value: 'reveal',
+          height: 34,
+          child: Text(revealInFileBrowserLabel, style: itemStyle),
+        ),
+        if (_isTextAsset(asset))
+          const PopupMenuItem(
+            value: 'open',
+            height: 34,
+            child: Text('Open source in editor', style: itemStyle),
+          ),
+      ],
+    );
+    switch (action) {
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: asset.path));
+      case 'reveal':
+        await revealInFileBrowser(asset.path);
+      case 'open':
+        await _ctrl.sourceFileOpener?.call(asset.path);
+    }
+  }
+
+  Widget _directoryBranch(
+    BuildContext context,
+    _AssetDirectory directory, {
+    required int depth,
+    required bool searching,
+  }) {
+    final expanded = searching || _expandedDirectories.contains(directory.path);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _DirectoryRow(
+          name: directory.name,
+          depth: depth,
+          expanded: expanded,
+          onPressed: () => setState(() {
+            if (expanded && !searching) {
+              _expandedDirectories.remove(directory.path);
+            } else {
+              _expandedDirectories.add(directory.path);
+            }
+          }),
+        ),
+        if (expanded) ...[
+          for (final child in directory.sortedDirectories)
+            _directoryBranch(
+              context,
+              child,
+              depth: depth + 1,
+              searching: searching,
+            ),
+          for (final file in directory.sortedFiles)
+            _FileListRow(
+              asset: file,
+              depth: depth + 1,
+              onAct: _actOn,
+              onOpenScene: _openSceneAction(file),
+              onContextMenu: _showFileMenu,
+            ),
+        ],
+      ],
+    );
+  }
+
   Widget _fileSection(
     BuildContext context,
     String title,
@@ -205,7 +426,14 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
         Wrap(
           spacing: 8,
           runSpacing: 8,
-          children: [for (final f in items) _FileTile(asset: f, onAct: _actOn)],
+          children: [
+            for (final f in items)
+              _FileThumbnailTile(
+                asset: f,
+                onAct: _actOn,
+                onContextMenu: _showFileMenu,
+              ),
+          ],
         ),
         const SizedBox(height: 8),
       ],
@@ -250,12 +478,29 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
         ? 'Unused'
         : 'Used by ${used.length}: ${used.take(3).join(', ')}'
               '${used.length > 3 ? '…' : ''}';
+    final spec = _ctrl.document.resource(r.id);
+    final (locality, path) = spec == null
+        ? (ResourceLocality.builtIn, null)
+        : resourceOriginOf(spec);
     return ListTile(
       dense: true,
       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
       visualDensity: VisualDensity.compact,
       leading: Icon(_embeddedIcon(r.kind), size: 18),
-      title: Text(r.label, style: const TextStyle(fontSize: 12)),
+      title: Row(
+        children: [
+          Flexible(
+            child: Text(
+              r.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          const SizedBox(width: 6),
+          OriginBadge(locality: locality, path: path, dense: true),
+        ],
+      ),
       subtitle: Text(
         subtitle,
         style: TextStyle(
@@ -282,6 +527,15 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
     ),
   );
 
+  // The open-in-editor action for `.fscene` rows (null hides the affordance).
+  VoidCallback? _openSceneAction(FileAsset asset) {
+    final onOpenScene = widget.onOpenScene;
+    if (onOpenScene == null) return null;
+    if (asset.kind != FileAssetKind.scene) return null;
+    if (!asset.name.toLowerCase().endsWith('.fscene')) return null;
+    return () => onOpenScene(asset.path);
+  }
+
   // Acts on a file tile, picking the natural default for its kind.
   Future<void> _actOn(FileAsset asset) async {
     switch (asset.kind) {
@@ -293,7 +547,7 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
         }
       case FileAssetKind.scene:
         await _instantiatePrefab(asset.path);
-      case FileAssetKind.hdr:
+      case FileAssetKind.environmentImage:
         await importEnvironmentMap(_ctrl, asset.path);
       case FileAssetKind.image:
         // Assigning an image to a material slot is done from the material
@@ -304,6 +558,25 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
             const SnackBar(
               content: Text(
                 'Assign images from a material slot in the inspector.',
+              ),
+              duration: Duration(seconds: 2),
+            ),
+          );
+        }
+      case FileAssetKind.material:
+        final selected = _ctrl.selection.primary;
+        if (selected != null &&
+            _ctrl
+                    .displayNode(selected)
+                    ?.components
+                    .any((c) => c.type == 'mesh') ==
+                true) {
+          await assignFmatMaterial(_ctrl, selected, asset.path);
+        } else if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Select a mesh node to assign this .fmat material to.',
               ),
               duration: Duration(seconds: 2),
             ),
@@ -326,7 +599,7 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
         'prefabAsset': source,
         'name': name,
       });
-      _ctrl.selection.selectOnly(tx.records.first.targetId);
+      _ctrl.selectAfterEdit([tx.records.first.targetId]);
     } catch (e) {
       if (_ctrl.history.canUndo) await _ctrl.undo();
       if (mounted) {
@@ -350,6 +623,60 @@ class _AssetBrowserPanelState extends State<AssetBrowserPanel> {
   }
 }
 
+enum _AssetViewMode { list, thumbnails }
+
+class _AssetDirectory {
+  _AssetDirectory({required this.name, required this.path});
+
+  final String name;
+  final String path;
+  final Map<String, _AssetDirectory> directories = {};
+  final List<FileAsset> files = [];
+
+  List<_AssetDirectory> get sortedDirectories {
+    final result = directories.values.toList();
+    result.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return result;
+  }
+
+  List<FileAsset> get sortedFiles {
+    final result = files.toList();
+    result.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return result;
+  }
+}
+
+_AssetDirectory _buildAssetTree(List<FileAsset> files) {
+  final root = _AssetDirectory(name: '', path: '');
+  for (final asset in files) {
+    final parts = asset.relativePath.split(RegExp(r'[/\\]'));
+    var directory = root;
+    var path = '';
+    for (final part in parts.take(parts.length - 1)) {
+      path = path.isEmpty ? part : '$path/$part';
+      directory = directory.directories.putIfAbsent(
+        part,
+        () => _AssetDirectory(name: part, path: path),
+      );
+    }
+    directory.files.add(asset);
+  }
+  return root;
+}
+
+Set<String> _directoryPaths(List<FileAsset> files) {
+  final result = <String>{};
+  for (final asset in files) {
+    final parts = asset.relativePath.split(RegExp(r'[/\\]'));
+    var path = '';
+    for (final part in parts.take(parts.length - 1)) {
+      path = path.isEmpty ? part : '$path/$part';
+      result.add(path);
+    }
+  }
+  return result;
+}
+
 IconData _embeddedIcon(EmbeddedResourceKind kind) => switch (kind) {
   EmbeddedResourceKind.material => Icons.brush_outlined,
   EmbeddedResourceKind.geometry => Icons.category_outlined,
@@ -361,17 +688,81 @@ IconData _embeddedIcon(EmbeddedResourceKind kind) => switch (kind) {
 IconData _fileIcon(FileAssetKind kind) => switch (kind) {
   FileAssetKind.model => Icons.view_in_ar_outlined,
   FileAssetKind.scene => Icons.account_tree_outlined,
-  FileAssetKind.hdr => Icons.light_mode_outlined,
+  FileAssetKind.environmentImage => Icons.light_mode_outlined,
   FileAssetKind.image => Icons.image_outlined,
+  FileAssetKind.material => Icons.brush_outlined,
 };
 
-/// A single project-file tile: a thumbnail (a real preview for images, an icon
-/// otherwise) plus the file name, acting on tap.
-class _FileTile extends StatelessWidget {
-  const _FileTile({required this.asset, required this.onAct});
+/// A collapsible project directory row.
+class _DirectoryRow extends StatelessWidget {
+  const _DirectoryRow({
+    required this.name,
+    required this.depth,
+    required this.expanded,
+    required this.onPressed,
+  });
+
+  final String name;
+  final int depth;
+  final bool expanded;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onPressed,
+      child: SizedBox(
+        height: 26,
+        child: Padding(
+          padding: EdgeInsets.only(left: depth * 14.0 + 2, right: 4),
+          child: Row(
+            children: [
+              Icon(
+                expanded ? Icons.expand_more : Icons.chevron_right,
+                size: 15,
+                color: scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                expanded ? Icons.folder_open_outlined : Icons.folder_outlined,
+                size: 16,
+                color: scheme.primary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  name,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FileListRow extends StatelessWidget {
+  const _FileListRow({
+    required this.asset,
+    required this.depth,
+    required this.onAct,
+    required this.onContextMenu,
+    this.onOpenScene,
+  });
 
   final FileAsset asset;
+  final int depth;
   final Future<void> Function(FileAsset) onAct;
+  final void Function(FileAsset, Offset) onContextMenu;
+
+  /// Opens this `.fscene` in the editor (tap still instantiates as a prefab).
+  final VoidCallback? onOpenScene;
 
   @override
   Widget build(BuildContext context) {
@@ -379,42 +770,108 @@ class _FileTile extends StatelessWidget {
     return Tooltip(
       message: asset.relativePath,
       waitDuration: const Duration(milliseconds: 600),
-      child: InkWell(
-        onTap: () => onAct(asset),
-        borderRadius: BorderRadius.circular(4),
-        child: SizedBox(
-          width: 80,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 72,
-                height: 72,
-                decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: scheme.outlineVariant),
+      child: GestureDetector(
+        onSecondaryTapUp: (d) => onContextMenu(asset, d.globalPosition),
+        child: InkWell(
+          onTap: () => onAct(asset),
+          child: SizedBox(
+            height: 26,
+            child: Padding(
+              padding: EdgeInsets.only(left: depth * 14.0 + 19, right: 4),
+              child: Row(
+                children: [
+                  Icon(_fileIcon(asset.kind), size: 15, color: scheme.primary),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      asset.name,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  if (onOpenScene != null)
+                    Tooltip(
+                      message: 'Open scene',
+                      waitDuration: const Duration(milliseconds: 400),
+                      child: InkWell(
+                        onTap: onOpenScene,
+                        borderRadius: BorderRadius.circular(3),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(Icons.open_in_new, size: 13),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FileThumbnailTile extends StatelessWidget {
+  const _FileThumbnailTile({
+    required this.asset,
+    required this.onAct,
+    required this.onContextMenu,
+  });
+
+  final FileAsset asset;
+  final Future<void> Function(FileAsset) onAct;
+  final void Function(FileAsset, Offset) onContextMenu;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: asset.relativePath,
+      waitDuration: const Duration(milliseconds: 600),
+      child: GestureDetector(
+        onSecondaryTapUp: (d) => onContextMenu(asset, d.globalPosition),
+        child: InkWell(
+          onTap: () => onAct(asset),
+          borderRadius: BorderRadius.circular(4),
+          child: SizedBox(
+            width: 80,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 72,
+                  height: 72,
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: scheme.outlineVariant),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: asset.kind == FileAssetKind.environmentImage
+                      ? EnvironmentThumbnail(path: asset.path)
+                      : asset.kind == FileAssetKind.image
+                      ? Image.file(
+                          File(asset.path),
+                          fit: BoxFit.cover,
+                          cacheWidth: 144,
+                          errorBuilder: (_, _, _) =>
+                              Icon(_fileIcon(asset.kind), size: 28),
+                        )
+                      : Icon(_fileIcon(asset.kind), size: 28),
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: asset.kind == FileAssetKind.image
-                    ? Image.file(
-                        File(asset.path),
-                        fit: BoxFit.cover,
-                        cacheWidth: 144,
-                        errorBuilder: (_, _, _) =>
-                            Icon(_fileIcon(asset.kind), size: 28),
-                      )
-                    : Icon(_fileIcon(asset.kind), size: 28),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                asset.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 10),
-              ),
-            ],
+                const SizedBox(height: 2),
+                Text(
+                  asset.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 10),
+                ),
+              ],
+            ),
           ),
         ),
       ),

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:pet_engine/pet_engine.dart';
 
@@ -12,7 +14,10 @@ import 'src/stress_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await initializeEngine();
+  // Start static GPU resource loading without blocking the first Flutter
+  // frame; SceneViewport shows its loading indicator until the scene can
+  // render. Blocking runApp here froze the UI on slow Windows shader warm-ups.
+  unawaited(initializeEngine());
   FrameStatsLogger.start();
   final paths = AppPaths.resolve();
   runApp(

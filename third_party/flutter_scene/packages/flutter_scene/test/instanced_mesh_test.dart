@@ -2,6 +2,7 @@
 // run without a Flutter GPU context.
 
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
+import 'package:flutter_scene/src/render/render_scene.dart';
 import 'package:flutter_scene/scene.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vector_math/vector_math.dart';
@@ -29,6 +30,7 @@ class _StubGeometry extends Geometry {
     Matrix4 cameraTransform,
     Vector3 cameraPosition, {
     gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
   }) {
     throw UnsupportedError('Stub geometry is not renderable');
   }
@@ -45,15 +47,27 @@ class _StubMaterial extends Material {
   }
 }
 
-InstancedMesh _instancedMesh({Aabb3? aabb}) => InstancedMesh(
+InstancedMesh _instancedMesh({
+  Aabb3? aabb,
+  bool sortTransparentInstances = true,
+}) => InstancedMesh(
   geometry: _StubGeometry(aabb: aabb),
   material: _StubMaterial(),
+  sortTransparentInstances: sortTransparentInstances,
 );
 
 void main() {
   group('InstancedMesh instances', () {
     test('a new instanced mesh has no instances', () {
-      expect(_instancedMesh().instanceCount, 0);
+      final mesh = _instancedMesh();
+      expect(mesh.instanceCount, 0);
+      expect(mesh.sortTransparentInstances, isTrue);
+      expect(
+        _instancedMesh(
+          sortTransparentInstances: false,
+        ).sortTransparentInstances,
+        isFalse,
+      );
     });
 
     test('addInstance appends and returns the new index', () {
@@ -72,6 +86,23 @@ void main() {
       expect(mesh.instances[0], Matrix4.identity());
     });
 
+    test('stores white by default and copies explicit colors', () {
+      final mesh = _instancedMesh();
+      mesh.addInstance(Matrix4.identity());
+      final color = Vector4(0.2, 0.4, 0.6, 0.8);
+      mesh.addInstance(Matrix4.identity(), color: color);
+      color.setZero();
+
+      expect(mesh.colors[0], Vector4(1, 1, 1, 1));
+      expect(mesh.colors[1], Vector4(0.2, 0.4, 0.6, 0.8));
+    });
+
+    test('updates an instance color', () {
+      final mesh = _instancedMesh()..addInstance(Matrix4.identity());
+      mesh.setInstanceColor(0, Vector4(0.1, 0.2, 0.3, 1));
+      expect(mesh.colors[0], Vector4(0.1, 0.2, 0.3, 1));
+    });
+
     test('setInstanceTransform replaces an instance transform', () {
       final mesh = _instancedMesh();
       mesh.addInstance(Matrix4.identity());
@@ -79,6 +110,54 @@ void main() {
       mesh.setInstanceTransform(0, moved);
 
       expect(mesh.instances[0], moved);
+    });
+
+    test('retains winding parity when transforms change', () {
+      final mesh = _instancedMesh();
+      final mirrored = Matrix4.identity()..scaleByVector3(Vector3(-1, 1, 1));
+      mesh.addInstance(mirrored);
+      expect(mesh.windingFlipped, [true]);
+
+      mesh.setInstanceTransform(0, Matrix4.identity());
+      expect(mesh.windingFlipped, [false]);
+    });
+
+    test('updates a transform batch with one revision', () {
+      final mesh = _instancedMesh()
+        ..addInstance(Matrix4.identity())
+        ..addInstance(Matrix4.identity());
+      final revision = mesh.revision;
+
+      mesh.updateInstanceTransforms((transforms) {
+        transforms[0].setTranslationRaw(2, 0, 0);
+        transforms[1]
+          ..setIdentity()
+          ..scaleByVector3(Vector3(-1, 1, 1));
+      });
+
+      expect(mesh.instances[0].getTranslation().x, 2);
+      expect(mesh.windingFlipped, [false, true]);
+      expect(mesh.revision, revision + 1);
+    });
+
+    test('bulk transform view has a fixed structure', () {
+      final mesh = _instancedMesh()..addInstance(Matrix4.identity());
+      expect(
+        () => mesh.updateInstanceTransforms((transforms) {
+          transforms.add(Matrix4.identity());
+        }),
+        throwsUnsupportedError,
+      );
+      expect(mesh.instanceCount, 1);
+    });
+
+    test('bulk transform update can retain known winding parity', () {
+      final mesh = _instancedMesh()..addInstance(Matrix4.identity());
+      mesh.updateInstanceTransforms(
+        (transforms) => transforms[0].scaleByVector3(Vector3(-1, 1, 1)),
+        recomputeWinding: false,
+      );
+      expect(mesh.windingFlipped, [false]);
     });
 
     test('removeInstanceAt removes and shifts later instances', () {
@@ -93,6 +172,7 @@ void main() {
       mesh.removeInstanceAt(0);
       expect(mesh.instanceCount, 2);
       expect(mesh.instances[0], b);
+      expect(mesh.colors, hasLength(2));
       expect(mesh.instances[1], c);
     });
 
@@ -103,6 +183,7 @@ void main() {
       mesh.clearInstances();
 
       expect(mesh.instanceCount, 0);
+      expect(mesh.colors, isEmpty);
     });
   });
 
@@ -133,6 +214,86 @@ void main() {
 
       mesh.clearInstances();
       expect(mesh.aggregateBounds, isNull);
+    });
+
+    test('bounds update when the geometry bounds change', () {
+      final geometry = _StubGeometry(
+        aabb: Aabb3.minMax(Vector3.all(-0.5), Vector3.all(0.5)),
+      );
+      final mesh = InstancedMesh(geometry: geometry, material: _StubMaterial())
+        ..addInstance(Matrix4.identity());
+      expect(mesh.aggregateBounds!.max.x, 0.5);
+
+      geometry.setLocalBounds(
+        Aabb3.minMax(Vector3.all(-2), Vector3.all(2)),
+        Sphere.centerRadius(Vector3.zero(), 4),
+      );
+      expect(mesh.aggregateBounds!.max.x, 2);
+    });
+  });
+
+  group('InstancedMesh culling', () {
+    test('selects individual instances through frustum and custom planes', () {
+      final geometry = _StubGeometry(
+        aabb: Aabb3.minMax(Vector3.all(-0.5), Vector3.all(0.5)),
+      );
+      final item = RenderItem(geometry: geometry, material: _StubMaterial())
+        ..cullInstances = true
+        ..instanceTransforms = [
+          Matrix4.translation(Vector3(0, 0, 0)),
+          Matrix4.translation(Vector3(4, 0, 0)),
+          Matrix4.translation(Vector3(8, 0, 0)),
+        ]
+        ..worldBounds = Aabb3.minMax(
+          Vector3(-0.5, -0.5, -0.5),
+          Vector3(8.5, 0.5, 0.5),
+        );
+      final frustum = Frustum.matrix(
+        makeOrthographicMatrix(-5, 5, -5, 5, -5, 5),
+      );
+
+      expect(
+        item.cullVisibleInstances(frustum, [Plane.components(1, 0, 0, -2)]),
+        isTrue,
+      );
+      expect(item.visibleInstanceIndices, [1]);
+    });
+
+    test('uses null selection when every instance passes', () {
+      final geometry = _StubGeometry(
+        aabb: Aabb3.minMax(Vector3.all(-0.5), Vector3.all(0.5)),
+      );
+      final item = RenderItem(geometry: geometry, material: _StubMaterial())
+        ..cullInstances = true
+        ..instanceTransforms = [Matrix4.identity()]
+        ..worldBounds = Aabb3.minMax(Vector3.all(-0.5), Vector3.all(0.5));
+
+      expect(
+        item.cullVisibleInstances(
+          Frustum.matrix(makeOrthographicMatrix(-5, 5, -5, 5, -5, 5)),
+          const [],
+        ),
+        isTrue,
+      );
+      expect(item.visibleInstanceIndices, isNull);
+    });
+
+    test('refreshes cached world bounds after a transform change', () {
+      final geometry = _StubGeometry(
+        aabb: Aabb3.minMax(Vector3.all(-0.5), Vector3.all(0.5)),
+      );
+      final item = RenderItem(geometry: geometry, material: _StubMaterial())
+        ..cullInstances = true
+        ..instanceTransforms = [Matrix4.identity()];
+      final frustum = Frustum.matrix(
+        makeOrthographicMatrix(-5, 5, -5, 5, -5, 5),
+      );
+
+      item.refreshInstanceData();
+      expect(item.cullVisibleInstances(frustum, const []), isTrue);
+      item.worldTransform.setTranslationRaw(20, 0, 0);
+      item.refreshInstanceData();
+      expect(item.cullVisibleInstances(frustum, const []), isFalse);
     });
   });
 }

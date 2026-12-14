@@ -1,11 +1,17 @@
+import 'package:flutter/foundation.dart' show internal;
 import 'package:flutter/services.dart';
 
 import 'package:scene/scene.dart';
+
+import '../fscene/fsceneb_async.dart';
 import '../fscene/realize/component_codec.dart';
+import '../generated_assets/generated_asset_lookup.dart';
+import '../generated_assets/generated_assets.dart';
 import '../fscene/realize/realize.dart';
 import '../fscene/realize/resource_realizer.dart';
 import '../fscene/realize/stage.dart';
 import '../fscene/reload/reload.dart';
+import '../fscene/source/source_scene_loader.dart';
 import '../fscene/stream/stream.dart' as stream;
 import '../hot_reload/hot_reload_coordinator.dart';
 import '../node.dart';
@@ -13,6 +19,7 @@ import '../scene.dart';
 
 const String _sceneAssetMarker = 'flutter_scene/scene/';
 const String _sceneAssetSuffix = '.fsceneb';
+const String _sceneSourceSuffix = '.fscene';
 
 /// Called after a hot-reloaded scene has been patched in place (see
 /// [loadScene]), so the app can re-apply per-instance customizations the
@@ -27,6 +34,25 @@ typedef SceneReloadCallback = void Function(Node root);
 /// call realizes its own node graph from it. An entry is dropped when the
 /// scene's assets hot reload, so the next load re-reads them.
 final Map<String, Future<_SceneTemplate>> _sceneTemplates = {};
+
+/// Outstanding [loadScene] claims per template key, so releasing one caller's
+/// claim cannot drop a template another caller is still loading instances
+/// from.
+final Map<String, int> _sceneTemplateHolders = {};
+
+/// One manifest-backed registry per asset bundle for the top-level helpers.
+/// Bundle identity is the cache boundary, and [Expando] lets a discarded
+/// test or application bundle release its registry with it.
+Expando<Future<SceneRegistry>> _sceneRegistries = Expando(
+  'flutter_scene scene registries',
+);
+
+/// Evicts every cached manifest-backed scene registry so a subsequent load
+/// re-reads the bundle manifest.
+@internal
+void clearSceneRegistryCache() {
+  _sceneRegistries = Expando('flutter_scene scene registries');
+}
 
 /// Tracked dependency sets of streamed lazy subtrees, keyed by placeholder
 /// node, so repeated loads refresh the registration instead of duplicating it.
@@ -52,8 +78,8 @@ class _SceneTemplate {
   final Set<String> dependencies;
 }
 
-/// Resolves and loads `.fsceneb` scene packages registered through DataAssets
-/// by the [buildScenes] build hook.
+/// Resolves and loads the `.fsceneb` scene packages the [buildScenes] build hook
+/// produced.
 ///
 /// Scenes are keyed by their source path relative to the owning package's root
 /// (for example `assets/levels/forest.glb`), so two scenes that share a file
@@ -93,29 +119,52 @@ final class SceneEntry {
   }
 }
 
-/// Resolves DataAssets-backed `.fsceneb` files by source path, the `.fscene`
-/// counterpart of `ModelRegistry`.
+/// Resolves generated `.fsceneb` files by source path, the `.fscene` counterpart
+/// of `ModelRegistry`.
 /// {@category Assets and loading}
 final class SceneRegistry {
   SceneRegistry._(this._entries);
 
   final List<SceneEntry> _entries;
 
-  /// Loads the registry by scanning the asset manifest for `.fsceneb`
-  /// DataAssets.
+  /// Loads the registry by scanning the asset manifest for `.fsceneb` data
+  /// assets, then the generated tree's manifest for everything else.
   static Future<SceneRegistry> load({
     AssetBundle? bundle,
     Iterable<String>? assetKeys,
   }) async {
     final assetBundle = bundle ?? rootBundle;
     final keys = assetKeys ?? await _loadAssetManifestKeys(assetBundle);
-    final entries =
-        keys.map(SceneEntry.tryParse).whereType<SceneEntry>().toList()
-          ..sort((a, b) => a.assetKey.compareTo(b.assetKey));
+    final entries = keys
+        .map(SceneEntry.tryParse)
+        .whereType<SceneEntry>()
+        .toList();
+    if (assetKeys == null) {
+      final generated = await loadGeneratedAssetIndex(bundle);
+      for (final match in generated.entriesOf(GeneratedAssetFamily.scene)) {
+        // A data asset wins over a tree entry for the same scene, so a project
+        // switching modes without a clean asset bundle still resolves once.
+        if (entries.any(
+          (entry) =>
+              entry.sceneId == match.entry.id &&
+              entry.package == match.entry.owner,
+        )) {
+          continue;
+        }
+        entries.add(
+          SceneEntry(
+            assetKey: match.key,
+            package: match.entry.owner,
+            sceneId: match.entry.id,
+          ),
+        );
+      }
+    }
+    entries.sort((a, b) => a.assetKey.compareTo(b.assetKey));
     return SceneRegistry._(entries);
   }
 
-  /// Returns true when [assetKey] is a generated `.fsceneb` DataAsset.
+  /// Returns true when [assetKey] is a generated `.fsceneb` data asset.
   static bool isSceneAssetKey(String assetKey) =>
       assetKey.startsWith('packages/') &&
       assetKey.contains('/$_sceneAssetMarker') &&
@@ -134,17 +183,15 @@ final class SceneRegistry {
         .toList();
     if (matches.isEmpty) {
       throw StateError(
-        'No DataAssets-backed .fsceneb for source "$sourcePath" was found. '
-        'Make sure the build hook calls buildScenes in a DataAssets mode, that '
-        'Dart data assets are enabled (flutter config '
-        '--enable-dart-data-assets), and that the app has been rebuilt.',
+        'No generated .fsceneb for source "$sourcePath" was found. '
+        '${generatedAssetFixHint('scenes')}',
       );
     }
     if (matches.length > 1) {
       final choices = matches.map((match) => match.package).join(', ');
       throw StateError(
-        'Multiple DataAssets-backed .fsceneb files for source "$sourcePath" '
-        'were found in packages: $choices. Pass package to disambiguate.',
+        'Multiple generated .fsceneb files for source "$sourcePath" were found '
+        'in packages: $choices. Pass package to disambiguate.',
       );
     }
     return matches.single.assetKey;
@@ -189,6 +236,39 @@ final class SceneRegistry {
     SceneReloadCallback? onReload,
     Scene? applyStageTo,
   }) async {
+    // Debug source-direct mode: when the app was launched with a scene
+    // source root and this scene's source exists there, read it (and its
+    // prefabs) straight from the project so saves are visible without a
+    // rebuild. Anything without a source file falls back to its DataAsset.
+    final source = bundle == null ? activeSceneSourceLoader() : null;
+    final sourceKey = source?.resolveScene(sourcePath);
+    if (source != null && sourceKey != null) {
+      try {
+        return await _loadRealized(
+          key: sourceKey,
+          bundle: source.bundle,
+          readComposed: (seen) => _readComposedSource(source, sourceKey, seen),
+          registry: registry,
+          onReload: onReload,
+          applyStageTo: applyStageTo,
+        );
+      } catch (e) {
+        // An unreadable source (sandboxed app) turns source loading off and
+        // falls through to the bundled DataAsset below.
+        if (!source.deactivateOnAccessError(e, sourceKey)) rethrow;
+        if (activeSceneSourceLoader() == null) {
+          // Deactivated. Templates cached under source keys are unreachable
+          // by releaseScene now (it resolves DataAsset keys); drop them so
+          // their claims cannot strand.
+          for (final key
+              in _sceneTemplates.keys.where(source.isSourceKey).toList()) {
+            _sceneTemplates.remove(key);
+            _sceneTemplateHolders.remove(key);
+          }
+        }
+      }
+    }
+
     final key = resolveKey(sourcePath, package: package);
     final assetBundle = bundle ?? rootBundle;
 
@@ -197,18 +277,78 @@ final class SceneRegistry {
     // collecting the asset keys touched into [seen]. (Lazily streamed
     // subtrees register their own assets when loaded; see [loadSubtree].)
     Future<SceneDocument> readComposed(Set<String> seen) async {
-      final document = await _readDocument(key, assetBundle);
+      final document = _resolveRefs(await _readDocument(key, assetBundle), key);
       return document.nodes.values.any((n) => n.instance != null)
           ? await composeSceneAsync(
               document,
               load: (ref) {
-                final refKey = resolveRefKey(sourcePath, ref.key, package);
+                final refKey = ref.key;
                 seen.add(refKey);
-                return _readDocument(refKey, assetBundle);
+                return _readDocument(
+                  refKey,
+                  assetBundle,
+                ).then((document) => _resolveRefs(document, refKey));
               },
             )
           : document;
     }
+
+    return _loadRealized(
+      key: key,
+      bundle: assetBundle,
+      readComposed: readComposed,
+      registry: registry,
+      onReload: onReload,
+      applyStageTo: applyStageTo,
+    );
+  }
+
+  /// Reads and composes the scene at project-relative [sourceKey] from
+  /// source files, recording every file and asset consumed into [seen].
+  Future<SceneDocument> _readComposedSource(
+    SceneSourceLoader source,
+    String sourceKey,
+    Set<String> seen,
+  ) async {
+    final document = await source.readDocument(sourceKey, seen);
+    if (!document.nodes.values.any((n) => n.instance != null)) {
+      return document;
+    }
+    return composeSceneAsync(
+      document,
+      load: (ref) {
+        final refKey = ref.key;
+        if (source.isSourceKey(refKey)) {
+          return source.readDocument(refKey, seen);
+        }
+        // No source file (a .glb import, or a prefab from another package):
+        // fall back to the built asset. A relative reference resolves
+        // against the host scene's directory; nested source prefabs already
+        // rebased their references, so the host approximation only matters
+        // for references that are missing from the project anyway.
+        final assetKey = isSceneAssetKey(refKey)
+            ? refKey
+            : resolveRefKey(sourceKey, refKey, null);
+        seen.add(assetKey);
+        return _readDocument(
+          assetKey,
+          source.bundle,
+        ).then((document) => _resolveRefs(document, assetKey));
+      },
+    );
+  }
+
+  /// The shared template-cache + realize + hot-reload-registration tail of
+  /// [loadScene], over any document composition path.
+  Future<Node> _loadRealized({
+    required String key,
+    required AssetBundle bundle,
+    required Future<SceneDocument> Function(Set<String> seen) readComposed,
+    FsceneComponentRegistry? registry,
+    SceneReloadCallback? onReload,
+    Scene? applyStageTo,
+  }) async {
+    final assetBundle = bundle;
 
     Future<_SceneTemplate> loadTemplate() async {
       final seen = <String>{key};
@@ -219,71 +359,104 @@ final class SceneRegistry {
     }
 
     final pending = _sceneTemplates[key] ??= loadTemplate();
-    _SceneTemplate template;
+    // Claimed before the await so a concurrent release cannot evict the
+    // shared pending template while this caller is still realizing.
+    _sceneTemplateHolders.update(key, (n) => n + 1, ifAbsent: () => 1);
+
+    final _SceneTemplate template;
     try {
       template = await pending;
     } catch (_) {
-      // Don't cache a failed load; the next call retries.
-      _sceneTemplates.remove(key);
+      // Don't leave a failed load cached; the next call retries. A later
+      // load may already have replaced it, so only drop this one.
+      if (identical(_sceneTemplates[key], pending)) _sceneTemplates.remove(key);
+      _releaseSceneTemplateClaim(key);
       rethrow;
     }
 
-    final root = await realizeSceneAsync(
-      template.document,
-      registry: registry,
-      bundle: assetBundle,
-      resources: template.resources,
-    );
-    if (applyStageTo != null) {
-      await realizeStage(template.document, applyStageTo, bundle: assetBundle);
-    }
-
-    // Patch the live graph in place when the scene's `.fsceneb` (or one of
-    // the prefab `.fsceneb`s it is composed from) changes (debug only; a
-    // no-op registration in release). The dependency set is shared with the
-    // coordinator and refreshed on each reload. The closure must hold the
-    // root (and the stage scene) weakly: the registration owns the closure,
-    // so a strong capture would keep every discarded instance alive forever,
-    // accumulating registrations that re-patch dead graphs on each reload.
-    var current = template.document;
-    final dependencies = {...template.dependencies};
-    final weakRoot = WeakReference(root);
-    final weakStageScene = applyStageTo == null
-        ? null
-        : WeakReference(applyStageTo);
-    if (onReload != null) _reloadCallbacks[root] = onReload;
-    HotReloadCoordinator.instance.registerScene(
-      root,
-      assetKey: key,
-      dependencies: dependencies,
-      bundle: assetBundle,
-      onReload: () async {
-        final liveRoot = weakRoot.target;
-        if (liveRoot == null) return;
-        // The cached template no longer matches the edited assets; drop it
-        // so future loads re-read them.
-        _sceneTemplates.remove(key);
-        final seen = <String>{key};
-        final next = await readComposed(seen);
-        dependencies
-          ..clear()
-          ..addAll(seen);
-        final diff = await reloadScene(
-          liveRoot,
-          current,
-          next,
-          registry: registry,
+    try {
+      final root = await realizeSceneAsync(
+        template.document,
+        registry: registry,
+        bundle: assetBundle,
+        resources: template.resources,
+      );
+      if (applyStageTo != null) {
+        await realizeStage(
+          template.document,
+          applyStageTo,
           bundle: assetBundle,
         );
-        current = next;
-        final stageScene = weakStageScene?.target;
-        if (diff.stageChanged && stageScene != null) {
-          await realizeStage(next, stageScene, bundle: assetBundle);
-        }
-        _reloadCallbacks[liveRoot]?.call(liveRoot);
-      },
-    );
-    return root;
+      }
+
+      // Patch the live graph in place when the scene's `.fsceneb` (or one of
+      // the prefab `.fsceneb`s it is composed from) changes (debug only; a
+      // no-op registration in release). The dependency set is shared with the
+      // coordinator and refreshed on each reload. The closure must hold the
+      // root (and the stage scene) weakly: the registration owns the closure,
+      // so a strong capture would keep every discarded instance alive forever,
+      // accumulating registrations that re-patch dead graphs on each reload.
+      var current = template.document;
+      var currentResources = template.resources;
+      final dependencies = {...template.dependencies};
+      final weakRoot = WeakReference(root);
+      final weakStageScene = applyStageTo == null
+          ? null
+          : WeakReference(applyStageTo);
+      if (onReload != null) _reloadCallbacks[root] = onReload;
+      HotReloadCoordinator.instance.registerScene(
+        root,
+        assetKey: key,
+        dependencies: dependencies,
+        bundle: assetBundle,
+        onReload: () async {
+          final liveRoot = weakRoot.target;
+          if (liveRoot == null) return;
+          // The cached template no longer matches the edited assets; drop it
+          // so future loads re-read them.
+          _sceneTemplates.remove(key);
+          final seen = <String>{key};
+          final next = await readComposed(seen);
+          dependencies
+            ..clear()
+            ..addAll(seen);
+          // Seed the new realizer from the live one so only changed
+          // resources rebuild (a full re-realize costs seconds at scale),
+          // and cache the result as the template for future instance loads.
+          final nextResources = ResourceRealizer(next, bundle: assetBundle)
+            ..adoptUnchanged(currentResources);
+          final diff = await reloadScene(
+            liveRoot,
+            current,
+            next,
+            registry: registry,
+            bundle: assetBundle,
+            resources: nextResources,
+          );
+          current = next;
+          currentResources = nextResources;
+          // Re-cache only while a claim exists; a template released
+          // mid-reload would otherwise be re-inserted with no holder left
+          // to ever evict it.
+          if (_sceneTemplateHolders.containsKey(key)) {
+            _sceneTemplates[key] = Future.value(
+              _SceneTemplate(next, nextResources, {...seen}),
+            );
+          }
+          final stageScene = weakStageScene?.target;
+          if (diff.stageChanged && stageScene != null) {
+            await realizeStage(next, stageScene, bundle: assetBundle);
+          }
+          _reloadCallbacks[liveRoot]?.call(liveRoot);
+        },
+      );
+      return root;
+    } catch (_) {
+      // The caller has no Node to pair with releaseScene after a failed
+      // realization, stage application, or registration.
+      _releaseSceneTemplateClaim(key);
+      rethrow;
+    }
   }
 
   /// Streams a lazy placeholder [node]'s prefab content under it, resolving
@@ -301,7 +474,10 @@ final class SceneRegistry {
     AssetBundle? bundle,
     FsceneComponentRegistry? registry,
   }) async {
-    final assetBundle = bundle ?? rootBundle;
+    // Debug source-direct mode: stream subtree content from project sources
+    // the way loadScene reads whole scenes from them.
+    final source = bundle == null ? activeSceneSourceLoader() : null;
+    final assetBundle = source?.bundle ?? bundle ?? rootBundle;
 
     Future<Set<String>> streamIn(Node target) async {
       final seen = <String>{};
@@ -310,12 +486,17 @@ final class SceneRegistry {
         registry: registry,
         bundle: assetBundle,
         load: (ref) {
-          // TODO(lazy-relative-refs): resolve relative to the streamed scene's
-          // directory (like resolveRefKey) once the placeholder carries it;
-          // lazy instances currently take package-root-relative refs.
-          final key = resolveKey(ref.key, package: package);
+          if (source != null && source.isSourceKey(ref.key)) {
+            return source.readDocument(ref.key, seen);
+          }
+          final key = isSceneAssetKey(ref.key)
+              ? ref.key
+              : resolveKey(ref.key, package: package);
           seen.add(key);
-          return _readDocument(key, assetBundle);
+          return _readDocument(
+            key,
+            assetBundle,
+          ).then((document) => _resolveRefs(document, key));
         },
       );
       return seen;
@@ -362,9 +543,38 @@ final class SceneRegistry {
     // Evict so a hot reload re-reads the changed asset.
     bundle.evict(key);
     final data = await bundle.load(key);
-    return readFsceneb(
+    // Inflating a texture-heavy container takes hundreds of milliseconds, so
+    // keep it off the frames on screen.
+    return readFscenebAsync(
       data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
     );
+  }
+
+  SceneDocument _resolveRefs(SceneDocument document, String hostKey) {
+    SceneEntry? host;
+    for (final entry in _entries) {
+      if (entry.assetKey == hostKey) {
+        host = entry;
+        break;
+      }
+    }
+    if (host == null) {
+      throw StateError(
+        'Scene asset "$hostKey" is not registered. Rebuild the app so every '
+        'referenced scene is generated.',
+      );
+    }
+    for (final node in document.nodes.values) {
+      final instance = node.instance;
+      if (instance == null) continue;
+      final source = resolveRefKey(
+        host.sceneId,
+        instance.source.key,
+        host.package,
+      );
+      node.instance = instance.copyWith(source: AssetRef(source));
+    }
+    return document;
   }
 
   static Future<List<String>> _loadAssetManifestKeys(AssetBundle bundle) async {
@@ -398,6 +608,12 @@ String _sceneId(String sourcePath) {
   if (sourcePath.endsWith('.glb')) {
     return sourcePath.substring(0, sourcePath.length - '.glb'.length);
   }
+  if (sourcePath.endsWith(_sceneSourceSuffix)) {
+    return sourcePath.substring(
+      0,
+      sourcePath.length - _sceneSourceSuffix.length,
+    );
+  }
   if (sourcePath.endsWith(_sceneAssetSuffix)) {
     return sourcePath.substring(
       0,
@@ -407,8 +623,8 @@ String _sceneId(String sourcePath) {
   return sourcePath;
 }
 
-/// Loads a DataAssets-backed `.fsceneb` scene by its source path relative to
-/// the owning package's root (for example `assets/levels/forest.glb`).
+/// Loads a generated `.fsceneb` scene by its source path relative to the owning
+/// package's root (for example `assets/levels/forest.glb`).
 ///
 /// Loading the same scene again instantiates a fresh node graph that shares
 /// the first load's GPU resources, so per-instance loads are cheap.
@@ -428,7 +644,7 @@ Future<Node> loadScene(
   SceneReloadCallback? onReload,
   Scene? applyStageTo,
 }) async {
-  final sceneRegistry = await SceneRegistry.load(bundle: bundle);
+  final sceneRegistry = await _sharedSceneRegistry(bundle);
   return sceneRegistry.loadScene(
     sourcePath,
     package: package,
@@ -452,7 +668,7 @@ Future<void> loadSceneSubtree(
   AssetBundle? bundle,
   FsceneComponentRegistry? registry,
 }) async {
-  final sceneRegistry = await SceneRegistry.load(bundle: bundle);
+  final sceneRegistry = await _sharedSceneRegistry(bundle);
   return sceneRegistry.loadSubtree(
     node,
     package: package,
@@ -460,3 +676,69 @@ Future<void> loadSceneSubtree(
     registry: registry,
   );
 }
+
+// Releases one claim, dropping the cached template only when it was the last.
+bool _releaseSceneTemplateClaim(String key) {
+  final holders = _sceneTemplateHolders[key];
+  if (holders == null) return false;
+  if (holders > 1) {
+    _sceneTemplateHolders[key] = holders - 1;
+    return false;
+  }
+  _sceneTemplateHolders.remove(key);
+  return _sceneTemplates.remove(key) != null;
+}
+
+/// Releases one claim on the template [loadScene] built for [sourcePath],
+/// dropping it from the shared cache when no claims remain.
+///
+/// Returns whether the template was dropped. A template holds the scene's
+/// realized geometry, materials, and textures, shared by every instance loaded
+/// from it, so this is the lever for unloading a level.
+///
+/// Dropping the template releases the engine's reference, not the memory.
+/// Nodes already realized from it keep their own references and stay resident
+/// until they are removed from the scene and collected. See
+/// `Scene.memoryReport` for what is actually resident.
+/// {@category Assets and loading}
+Future<bool> releaseScene(
+  String sourcePath, {
+  String? package,
+  AssetBundle? bundle,
+}) async {
+  // Source-direct templates cache under their project-relative source key.
+  final sourceKey = bundle == null
+      ? activeSceneSourceLoader()?.resolveScene(sourcePath)
+      : null;
+  if (sourceKey != null) return _releaseSceneTemplateClaim(sourceKey);
+  final registry = await _sharedSceneRegistry(bundle);
+  final key = registry.resolveKey(sourcePath, package: package);
+  return _releaseSceneTemplateClaim(key);
+}
+
+Future<SceneRegistry> _sharedSceneRegistry(AssetBundle? bundle) {
+  final assetBundle = bundle ?? rootBundle;
+  return _sceneRegistries[assetBundle] ??=
+      SceneRegistry.load(bundle: assetBundle).onError((
+        Object error,
+        StackTrace stackTrace,
+      ) {
+        _sceneRegistries[assetBundle] = null;
+        Error.throwWithStackTrace(error, stackTrace);
+      });
+}
+
+/// Drops every cached scene template, whatever their outstanding claims.
+///
+/// Prefer [releaseScene] where the caller knows what it loaded. Nodes already
+/// realized keep their own references and stay resident until collected.
+/// {@category Assets and loading}
+void clearSceneTemplateCache() {
+  _sceneTemplates.clear();
+  _sceneTemplateHolders.clear();
+  clearSceneRegistryCache();
+}
+
+/// The number of scene templates the shared cache is holding.
+@internal
+int sceneTemplateCacheCount() => _sceneTemplates.length;

@@ -99,11 +99,46 @@ engine.Animation? buildAnimation(
           times,
           _vec3List(values),
         );
+      case AnimationProperty.weights:
+        // The keyframes payload is the flattened glTF shape, one weight per
+        // target per keyframe. Trailing floats past a whole keyframe are
+        // dropped rather than trusted.
+        final targetCount = times.isEmpty ? 0 : values.length ~/ times.length;
+        property = engine.AnimationProperty.weights;
+        resolver = engine.PropertyResolver.makeMorphWeightsTimeline(
+          times,
+          Float32List.sublistView(values, 0, times.length * targetCount),
+          targetCount: targetCount,
+        );
     }
     channels.add(
       engine.AnimationChannel(
         bindTarget: engine.BindKey(nodeName: name, property: property),
         resolver: resolver,
+      ),
+    );
+  }
+  for (final channel in spec.pathChannels) {
+    final times = _floats(document.payload(channel.timeline)).toList();
+    final values = _floats(document.payload(channel.keyframes));
+    final name = nodes[channel.target]?.name ?? channel.targetName ?? '';
+    // Same trailing-float rule as weights.
+    final componentCount = times.isEmpty ? 0 : values.length ~/ times.length;
+    if (componentCount == 0) continue;
+    channels.add(
+      engine.AnimationChannel(
+        bindTarget: engine.BindKey(
+          nodeName: name,
+          property: engine.AnimationProperty.path,
+          path: channel.path,
+        ),
+        resolver: engine.PropertyResolver.makePathTimeline(
+          channel.path,
+          times,
+          Float32List.sublistView(values, 0, times.length * componentCount),
+          componentCount: componentCount,
+          step: channel.step,
+        ),
       ),
     );
   }

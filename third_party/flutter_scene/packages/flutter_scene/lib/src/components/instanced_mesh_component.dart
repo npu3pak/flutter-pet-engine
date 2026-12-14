@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter_scene/src/node.dart';
 import 'package:flutter_scene/src/components/component.dart';
+import 'package:flutter_scene/src/light.dart' show ShadowCastingMode;
 import 'package:flutter_scene/src/instanced_mesh.dart';
 import 'package:flutter_scene/src/render/render_scene.dart';
 
@@ -18,15 +20,21 @@ class InstancedMeshComponent extends Component {
   final InstancedMesh instancedMesh;
 
   RenderItem? _renderItem;
+  int _worldTransformVersion = -1;
+  int _instanceRevision = -1;
+  int _geometryBoundsVersion = -1;
 
   @override
   void onMount() {
     final renderScene = node.internalRenderScene;
     if (renderScene == null) return;
-    final item = RenderItem(
-      geometry: instancedMesh.geometry,
-      material: instancedMesh.material,
-    )..sourceNode = node;
+    final item =
+        RenderItem(
+            geometry: instancedMesh.geometry,
+            material: instancedMesh.material,
+          )
+          ..sourceNode = node
+          ..drawSource = instancedMesh;
     _renderItem = item;
     renderScene.add(item);
   }
@@ -37,6 +45,9 @@ class InstancedMeshComponent extends Component {
     if (item != null) {
       node.internalRenderScene?.remove(item);
       _renderItem = null;
+      _worldTransformVersion = -1;
+      _instanceRevision = -1;
+      _geometryBoundsVersion = -1;
     }
   }
 
@@ -47,19 +58,76 @@ class InstancedMeshComponent extends Component {
   void refreshRenderItem() {
     final item = _renderItem;
     if (item == null) return;
-    item.visible = true;
+    item.debugView = Node.debugViewOverrideCount == 0
+        ? null
+        : node.effectiveDebugView;
+    // A material can declare itself draw-less for the frame (the shadow
+    // catcher at zero intensity); its item then joins no pass at all.
+    final visible = !item.material.drawsNothing;
     final frustumCulled = node.frustumCulled;
+    final lightChannelMask = node.lightChannelMask;
+    final worldTransformVersion = node.worldTransformVersion;
+    final instanceRevision = instancedMesh.revision;
+    final geometryBoundsVersion = instancedMesh.geometry.localBoundsVersion;
+    if (node.shadowStatic &&
+        worldTransformVersion == _worldTransformVersion &&
+        instanceRevision == _instanceRevision &&
+        geometryBoundsVersion == _geometryBoundsVersion &&
+        item.visible == visible &&
+        item.frustumCulled == frustumCulled &&
+        item.layers == node.layers &&
+        item.shadowStatic == node.shadowStatic &&
+        item.shadowCastingMode == node.shadowCastingMode &&
+        item.lightChannelMask == lightChannelMask) {
+      return;
+    }
     final frustumCulledChanged = item.frustumCulled != frustumCulled;
     item.frustumCulled = frustumCulled;
     item.layers = node.layers;
-    item.worldTransform.setFrom(node.globalTransform);
-    item.windingFlipped = node.windingFlipped;
+    item.renderOrder = node.renderOrder;
+    final worldTransform = node.globalTransform;
+    final boundsChangedByInput =
+        worldTransformVersion != _worldTransformVersion ||
+        instanceRevision != _instanceRevision ||
+        geometryBoundsVersion != _geometryBoundsVersion;
+    final staticShadowChanged =
+        (item.visible != visible ||
+            item.shadowStatic != node.shadowStatic ||
+            item.shadowCastingMode != node.shadowCastingMode ||
+            item.lightChannelMask != lightChannelMask ||
+            boundsChangedByInput) &&
+        (item.shadowStatic || node.shadowStatic) &&
+        (item.castsShadows || node.shadowCastingMode != ShadowCastingMode.off);
+    item.visible = visible;
+    if (worldTransformVersion != _worldTransformVersion) {
+      item.worldTransform.setFrom(worldTransform);
+    }
+    item.refreshWinding(node.windingFlipped);
     item.shadowStatic = node.shadowStatic;
+    item.shadowCastingMode = node.shadowCastingMode;
+    item.lightChannelMask = lightChannelMask;
     item.instanceTransforms = instancedMesh.instances;
-    item.instanceBounds = instancedMesh.aggregateBounds;
+    item.instanceColors = instancedMesh.colors;
+    item.instanceAttributeData = instancedMesh.instanceAttributeData;
+    item.instanceAttributeFloats = instancedMesh.instanceAttributeFloats;
+    item.instanceWindingFlipped = instancedMesh.windingFlipped;
+    item.cullInstances = instancedMesh.cullInstances;
+    item.sortTransparentInstances = instancedMesh.sortTransparentInstances;
+    if (staticShadowChanged) {
+      node.internalRenderScene?.markStaticShadowDirty();
+    }
+    if (instanceRevision != _instanceRevision ||
+        geometryBoundsVersion != _geometryBoundsVersion) {
+      item.instanceBounds = instancedMesh.aggregateBounds;
+    }
+    if (boundsChangedByInput) {
+      item.refreshInstanceData();
+    }
 
     final wasBounded = item.worldBounds != null;
-    final boundsChanged = item.refreshWorldBounds();
+    final boundsChanged = boundsChangedByInput
+        ? item.refreshWorldBounds()
+        : false;
     final isBounded = item.worldBounds != null;
 
     // A toggled cull flag or a bounded/unbounded transition changes the
@@ -71,12 +139,20 @@ class InstancedMeshComponent extends Component {
     } else if (boundsChanged && item.frustumCulled) {
       renderScene?.markBvhBoundsDirty();
     }
+    _worldTransformVersion = worldTransformVersion;
+    _instanceRevision = instanceRevision;
+    _geometryBoundsVersion = geometryBoundsVersion;
   }
 
   /// Keeps this component's render item out of the render passes. Called
   /// by the scene pre-pass while the owning node is hidden.
   @internal
   void hideRenderItem() {
-    _renderItem?.visible = false;
+    final item = _renderItem;
+    if (item == null) return;
+    if (item.visible && item.shadowStatic && item.castsShadows) {
+      node.internalRenderScene?.markStaticShadowDirty();
+    }
+    item.visible = false;
   }
 }

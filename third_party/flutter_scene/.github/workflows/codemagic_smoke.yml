@@ -1,0 +1,353 @@
+name: codemagic smoke render
+
+# Drives the macOS and iOS smoke shards, which run on Codemagic because GitHub's
+# macOS runners give the harness no virtual display. Codemagic only renders and
+# publishes frames; every credential and the decision to run at all stay here.
+#
+# Why workflow_run: starting a Codemagic build needs an API token, and GitHub
+# withholds secrets from fork pull_request runs. A workflow_run job executes in
+# this repository's context with secrets available, which is only safe because
+# nothing below runs contributor code. It moves refs, calls an API, and
+# downloads images. Contributor source runs on Codemagic, where the
+# `Assert the build holds no credentials` step fails the build if a secret
+# appears.
+#
+# Hanging off Flutter CI rather than triggering directly is what keeps this to a
+# single gate. Flutter CI is a pull_request workflow, so on a fork it does not
+# begin executing until the Actions approval button is pressed, and this starts
+# the moment it does. Approving once covers every shard, and these run beside
+# the other five rather than behind them.
+
+on:
+  push:
+    branches: [master]
+  workflow_run:
+    workflows: ["Flutter CI"]
+    types: [in_progress]
+  # A release check renders the Apple shards against a stable Flutter. Dispatch
+  # needs write access, so it carries its own gate; the fork approval below is
+  # only about pull requests.
+  workflow_dispatch:
+    inputs:
+      flutter_channel:
+        description: "Flutter channel for the Apple shards"
+        required: false
+        default: master
+      argos_prefix:
+        description: "Argos name prefix, keeps a non-master run off the baseline"
+        required: false
+        default: ""
+      flutter_revision:
+        description: "Pin the Apple shards to one Flutter framework commit (bisecting)"
+        required: false
+        default: ""
+
+concurrency:
+  group: >-
+    codemagic-smoke-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: read
+
+env:
+  ARGOS_PROJECT: scene/flutter_scene
+
+jobs:
+  prepare:
+    name: Prepare the build ref
+    runs-on: ubuntu-latest
+    # Firing on `in_progress` rather than `completed` is what keeps these
+    # shards parallel with the other five instead of queued behind them. A run
+    # held for approval sits at `action_required` and is not executing, so it
+    # still cannot start anything here before the button is pressed. The status
+    # is re-checked because the trigger alone is not the gate.
+    if: >
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.status == 'in_progress')
+    outputs:
+      branch: ${{ steps.ref.outputs.branch }}
+      temp_branch: ${{ steps.ref.outputs.temp_branch }}
+      argos_branch: ${{ steps.ref.outputs.argos_branch }}
+      argos_commit: ${{ steps.ref.outputs.argos_commit }}
+      pr_number: ${{ steps.ref.outputs.pr_number }}
+      base_ref: ${{ steps.ref.outputs.base_ref }}
+    steps:
+      # Always the base repository's code. Never the pull request's.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the ref to build
+        id: ref
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # The pushed branch already exists on the remote, so Codemagic can
+            # resolve it and no mirror is needed.
+            echo "branch=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "temp_branch=" >> "$GITHUB_OUTPUT"
+            echo "argos_branch=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "argos_commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # workflow_run carries the head commit but not the pull request, and
+          # its `pull_requests` array is empty for forks, so the number is
+          # looked up from the commit.
+          num=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" \
+            --jq 'map(select(.state=="open"))[0].number // empty' || true)
+          if [ -z "$num" ]; then
+            num=$(gh pr list --state open --json number,headRefOid \
+              --jq "map(select(.headRefOid==\"$HEAD_SHA\"))[0].number // empty" || true)
+          fi
+          # A pull request merged or closed before this fired has nothing left
+          # to render. Leaving `branch` unset skips the render job.
+          if [ -z "$num" ]; then
+            echo "No open pull request for $HEAD_SHA; nothing to render."
+            exit 0
+          fi
+          base=$(gh pr view "$num" --json baseRefName --jq .baseRefName)
+          echo "Resolved pull request #$num into $base"
+
+          # Codemagic's API starts a build from a branch name in the connected
+          # repository, and it cannot see a fork's branch. Mirror the pull
+          # request head to a short-lived branch here so it has something to
+          # resolve, and force codemagic.yaml back to the base version so the
+          # build script is always ours.
+          temp="codemagic-pr-${num}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "pull/${num}/head:${temp}"
+          git checkout "$temp"
+          git checkout "$GITHUB_SHA" -- codemagic.yaml
+          git commit -q -m "Pin the build config to the base revision" \
+            -- codemagic.yaml || true
+          git push -f origin "$temp"
+
+          echo "branch=$temp" >> "$GITHUB_OUTPUT"
+          echo "temp_branch=$temp" >> "$GITHUB_OUTPUT"
+          echo "argos_branch=$HEAD_REF" >> "$GITHUB_OUTPUT"
+          echo "argos_commit=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "pr_number=$num" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$base" >> "$GITHUB_OUTPUT"
+
+  render:
+    name: ${{ inputs.argos_prefix || '' }}${{ matrix.build_name }} (Flutter ${{ inputs.flutter_revision || inputs.flutter_channel || 'master' }})
+    needs: prepare
+    if: needs.prepare.outputs.branch != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - workflow_id: smoke-macos
+            build_name: macos
+          - workflow_id: smoke-ios
+            build_name: ios
+    steps:
+      - name: Start the Codemagic build
+        id: start
+        env:
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+          CODEMAGIC_APP_ID: ${{ secrets.CODEMAGIC_APP_ID }}
+        run: |
+          set -euo pipefail
+          # The usual master render sends the payload it always sent. Only a
+          # channel override adds the environment block, so a wrong guess about
+          # that field cannot take the whole matrix down with it.
+          channel="${{ inputs.flutter_channel || 'master' }}"
+          revision="${{ inputs.flutter_revision || '' }}"
+          body=$(jq -nc \
+            --arg appId "$CODEMAGIC_APP_ID" \
+            --arg workflowId "${{ matrix.workflow_id }}" \
+            --arg branch "${{ needs.prepare.outputs.branch }}" \
+            '{appId: $appId, workflowId: $workflowId, branch: $branch}')
+          if [ -n "$revision" ]; then
+            body=$(printf '%s' "$body" | jq -c \
+              --arg revision "$revision" \
+              '. + {environment: {variables: {FLUTTER_REVISION: $revision}}}')
+          elif [ "$channel" != "master" ]; then
+            body=$(printf '%s' "$body" | jq -c \
+              --arg channel "$channel" \
+              '. + {environment: {variables: {FLUTTER_CHANNEL: $channel}}}')
+          fi
+          out=$(curl -sS -X POST https://api.codemagic.io/builds \
+            -H "Content-Type: application/json" \
+            -H "x-auth-token: $CODEMAGIC_API_TOKEN" \
+            --data "$body")
+          echo "$out"
+          id=$(printf '%s' "$out" | jq -r '.buildId // empty')
+          if [ -z "$id" ]; then
+            echo "Codemagic did not return a build id."
+            exit 1
+          fi
+          echo "build_id=$id" >> "$GITHUB_OUTPUT"
+          echo "Started https://codemagic.io/app/$CODEMAGIC_APP_ID/build/$id"
+
+      - name: Wait for the build
+        id: wait
+        env:
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+          BUILD_ID: ${{ steps.start.outputs.build_id }}
+        run: |
+          set -euo pipefail
+          # The job timeout is the real deadline; this cap only stops an
+          # unbounded poll if Codemagic stops answering.
+          for _ in $(seq 1 180); do
+            sleep 20
+            out=$(curl -sS "https://api.codemagic.io/builds/$BUILD_ID" \
+              -H "x-auth-token: $CODEMAGIC_API_TOKEN") || continue
+            # finishedAt is the terminal signal. The status vocabulary is not
+            # documented, so it is compared only after the build has ended.
+            finished=$(printf '%s' "$out" | jq -r '.build.finishedAt // empty')
+            status=$(printf '%s' "$out" | jq -r '.build.status // "unknown"')
+            if [ -n "$finished" ]; then
+              echo "Codemagic build $BUILD_ID ended with status $status"
+              printf '%s' "$out" > build.json
+              # The per-step timeline, so a build that ran to its cap says
+              # which step it was sitting in. The array name is checked
+              # loosely and the object's keys are listed when none matches,
+              # since the response shape is not documented.
+              printf '%s' "$out" | jq -r '
+                .build as $b
+                | ($b.buildActions // $b.actions // $b.steps // [])
+                | if length == 0 then "no step list; build keys: " + ($b | keys | tostring)
+                  else .[] | "\(.name // .type // "?")\t\(.status // "?")\t\(.startedAt // "")\t\(.finishedAt // "")" end' \
+                2>/dev/null || true
+              echo "status=$status" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "status $status, still waiting"
+          done
+          echo "Codemagic build $BUILD_ID never reported a finish."
+          exit 1
+
+      - name: Download the frames
+        id: frames
+        env:
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p smoke staging
+          # The response spells it "artefacts"; keep both spellings so a rename
+          # upstream does not silently yield zero frames.
+          jq -r '(.build.artefacts // .build.artifacts // [])[] | "\(.name)\t\(.url)"' \
+            build.json > artefacts.tsv
+          cat artefacts.tsv
+
+          # Codemagic collects every artifact path into one zip per build rather
+          # than exposing the files individually, so unpack whatever arrives and
+          # find the frames by name instead of trusting the layout.
+          i=0
+          while IFS=$'\t' read -r name url; do
+            [ -z "${url:-}" ] && continue
+            i=$((i + 1))
+            curl -sSL -H "x-auth-token: $CODEMAGIC_API_TOKEN" \
+              -o "staging/$i-$name" "$url"
+            case "$name" in
+              *.zip) unzip -q -o "staging/$i-$name" -d staging ;;
+            esac
+          done < artefacts.tsv
+
+          find staging -type f -name '*.png' -exec cp {} smoke/ \;
+          status_file=$(find staging -type f -name 'smoke-status.txt' | head -1)
+          [ -n "$status_file" ] && cp "$status_file" smoke-status.txt
+          version_file=$(find staging -type f -name 'flutter-version.txt' | head -1)
+          if [ -n "$version_file" ]; then
+            echo "Rendered with:"
+            cat "$version_file"
+          else
+            echo "The build published no Flutter version file."
+          fi
+
+          count=$(find smoke -type f -name '*.png' | wc -l | tr -d ' ')
+          echo "frames: $count"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          # The drive's own log, published by the iOS workflow; its tail is
+          # the first thing to read when a render died.
+          drive_log=$(find staging -type f -name 'smoke-drive.log' | head -1)
+          if [ -n "$drive_log" ]; then
+            echo "::group::flutter drive output (last 400 lines)"
+            tail -n 400 "$drive_log"
+            echo "::endgroup::"
+          fi
+
+      - name: Upload to Argos
+        id: argos
+        env:
+          ARGOS_TOKEN: ${{ secrets.ARGOS_TOKEN }}
+          ARGOS_BRANCH: ${{ needs.prepare.outputs.argos_branch }}
+          ARGOS_COMMIT: ${{ needs.prepare.outputs.argos_commit }}
+          ARGOS_PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          ARGOS_PR_BASE_BRANCH: ${{ needs.prepare.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          # Never upload an empty or partial build; a failed render must not
+          # overwrite the baseline. See notes/ci/argos_visual_baseline_tracking.md.
+          if [ "${{ steps.frames.outputs.count }}" -eq 0 ]; then
+            echo "No frames came back; skipping Argos upload."
+            exit 0
+          fi
+          # On a push there is no pull request, and an empty value reads
+          # differently from an absent one.
+          if [ -z "$ARGOS_PR_NUMBER" ]; then unset ARGOS_PR_NUMBER; fi
+          if [ -z "$ARGOS_PR_BASE_BRANCH" ]; then unset ARGOS_PR_BASE_BRANCH; fi
+          status=0
+          npx --yes @argos-ci/cli upload smoke \
+            --project "$ARGOS_PROJECT" \
+            --build-name "${{ inputs.argos_prefix || '' }}${{ matrix.build_name }}" > argos.log 2>&1 || status=$?
+          cat argos.log
+          grep -oE 'https://app\.argos-ci\.com/[^[:space:]]+' argos.log \
+            | head -1 >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$status"
+
+      - name: Report the render result
+        # Last so the frames reach Argos first. A failed render is exactly when
+        # they are wanted for visual triage.
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.wait.outputs.status }}" != "finished" ] \
+             && [ "${{ steps.wait.outputs.status }}" != "success" ]; then
+            echo "Codemagic build ended as ${{ steps.wait.outputs.status }}"
+            exit 1
+          fi
+          if [ ! -f smoke-status.txt ]; then
+            echo "The build produced no status file, so it died before rendering."
+            exit 1
+          fi
+          render=$(cat smoke-status.txt)
+          if [ "$render" -ne 0 ]; then
+            echo "flutter drive exited $render"
+            exit 1
+          fi
+          echo "Rendered ${{ steps.frames.outputs.count }} frames."
+
+      - name: Cancel the Codemagic build
+        # Superseding this run cancels the job but not the build it started,
+        # which would otherwise hold a mac mini until it finished on its own.
+        if: cancelled() && steps.start.outputs.build_id != ''
+        env:
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+          BUILD_ID: ${{ steps.start.outputs.build_id }}
+        run: |
+          curl -sS -X POST "https://api.codemagic.io/builds/$BUILD_ID/cancel" \
+            -H "x-auth-token: $CODEMAGIC_API_TOKEN" || true
+          echo "Requested cancellation of Codemagic build $BUILD_ID"
+
+  cleanup:
+    name: Delete the temporary ref
+    needs: [prepare, render]
+    if: always() && needs.prepare.outputs.temp_branch != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: git push origin --delete "${{ needs.prepare.outputs.temp_branch }}" || true

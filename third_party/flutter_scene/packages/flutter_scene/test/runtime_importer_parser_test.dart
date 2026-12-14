@@ -1,3 +1,7 @@
+@TestOn('vm')
+library;
+
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -70,10 +74,9 @@ void main() {
       () {
         final primitive = doc.meshes.first.primitives.first;
         final accessor = doc.accessors[primitive.attributes['POSITION']!];
-        final view = doc.bufferViews[accessor.bufferView!];
         final positions = readAccessorAsFloat32(
           accessor,
-          view,
+          doc.bufferViews,
           container.binaryChunk,
         );
         expect(accessor.type, GltfAccessorType.vec3);
@@ -91,10 +94,9 @@ void main() {
         final primitive = doc.meshes.first.primitives.first;
         if (primitive.indices == null) return;
         final accessor = doc.accessors[primitive.indices!];
-        final view = doc.bufferViews[accessor.bufferView!];
         final indices = readAccessorAsUint32(
           accessor,
-          view,
+          doc.bufferViews,
           container.binaryChunk,
         );
         expect(accessor.type, GltfAccessorType.scalar);
@@ -119,6 +121,83 @@ void main() {
         expect(doc.nodes, isNotEmpty);
       });
     }
+  });
+
+  test('texture parses a KHR_texture_basisu source', () {
+    final doc = parseGltfJson(
+      jsonDecode('''
+{
+  "asset": {"version": "2.0"},
+  "textures": [
+    {"source": 0, "extensions": {"KHR_texture_basisu": {"source": 1}}},
+    {"source": 0}
+  ],
+  "images": [{"uri": "a.png"}, {"uri": "a.ktx2", "mimeType": "image/ktx2"}]
+}
+''')
+          as Map<String, Object?>,
+    );
+    expect(doc.textures[0].source, 0);
+    expect(doc.textures[0].basisuSource, 1);
+    expect(doc.textures[1].basisuSource, isNull);
+    expect(doc.images[1].mimeType, 'image/ktx2');
+  });
+
+  test('primitive packing preserves TEXCOORD_0 and TEXCOORD_1', () {
+    final source = Float32List.fromList([
+      // Positions.
+      0, 0, 0, 0, 1, 0, 1, 0, 0,
+      // Normals.
+      0, 0, 1, 0, 0, 1, 0, 0, 1,
+      // UV0.
+      0, 0, 0.5, 0.5, 1, 1,
+      // UV1.
+      0.25, 0.75, 0.5, 0.25, 0.75, 0.5,
+      // Tangents.
+      1, 0, 0, 1, 0, 1, 0, -1, -1, 0, 0, 1,
+    ]);
+    final views = <GltfBufferView>[
+      GltfBufferView(buffer: 0, byteOffset: 0, byteLength: 36),
+      GltfBufferView(buffer: 0, byteOffset: 36, byteLength: 36),
+      GltfBufferView(buffer: 0, byteOffset: 72, byteLength: 24),
+      GltfBufferView(buffer: 0, byteOffset: 96, byteLength: 24),
+      GltfBufferView(buffer: 0, byteOffset: 120, byteLength: 48),
+    ];
+    GltfAccessor accessor(int view, GltfAccessorType type) => GltfAccessor(
+      componentType: GltfComponentType.float,
+      count: 3,
+      type: type,
+      bufferView: view,
+    );
+    final packed = packGltfPrimitive(
+      primitive: GltfMeshPrimitive(
+        attributes: const {
+          'POSITION': 0,
+          'NORMAL': 1,
+          'TEXCOORD_0': 2,
+          'TEXCOORD_1': 3,
+          'TANGENT': 4,
+        },
+      ),
+      accessors: [
+        accessor(0, GltfAccessorType.vec3),
+        accessor(1, GltfAccessorType.vec3),
+        accessor(2, GltfAccessorType.vec2),
+        accessor(3, GltfAccessorType.vec2),
+        accessor(4, GltfAccessorType.vec4),
+      ],
+      bufferViews: views,
+      bufferData: source.buffer.asUint8List(),
+      coordinatePolicy: GltfCoordinatePolicy.runtimeBoundary,
+    );
+
+    final vertices = Float32List.sublistView(packed.vertexBytes);
+    expect(vertices.sublist(6, 10), [0, 0, 0.25, 0.75]);
+    expect(vertices.sublist(18 + 6, 18 + 10), [0.5, 0.5, 0.5, 0.25]);
+    expect(vertices.sublist(36 + 6, 36 + 10), [1, 1, 0.75, 0.5]);
+    expect(vertices.sublist(14, 18), [1, 0, 0, 1]);
+    expect(vertices.sublist(18 + 14, 18 + 18), [0, 1, 0, -1]);
+    expect(vertices.sublist(36 + 14, 36 + 18), [-1, 0, 0, 1]);
   });
 }
 

@@ -95,7 +95,8 @@ void main() {
       expect(geometry.data.normals![0], 0);
       expect(geometry.data.normals![1], 1);
       expect(geometry.data.texCoords![0], 0.5);
-      expect(geometry.data.indices, [0, 1, 2]);
+      // addTriangle accepts legacy winding and emits CCW.
+      expect(geometry.data.indices, [0, 2, 1]);
     });
 
     test('deduplicate reuses identical vertices', () {
@@ -175,7 +176,7 @@ void main() {
       expect(side.build().data.normals![0], closeTo(1, 1e-9));
     });
 
-    test('addQuad winds inward with an outward normal', () {
+    test('addQuad winds CCW with an outward normal', () {
       final builder = GeometryBuilder()
         ..addQuad(
           a: vm.Vector3(0, 0, 0),
@@ -185,7 +186,7 @@ void main() {
         );
       final data = builder.build().data;
       expect(data.normals![2], closeTo(1, 1e-9));
-      expect(data.indices, [0, 2, 1, 0, 3, 2]);
+      expect(data.indices, [0, 1, 2, 0, 2, 3]);
     });
   });
 

@@ -1,17 +1,21 @@
 import 'dart:math' show sqrt;
 import 'dart:typed_data';
 
+import 'package:scene/scene.dart' show sceneLog;
+
 import '../../constants.dart';
 import 'accessor.dart';
+import 'coordinate_policy.dart';
+import 'draco/gltf_draco.dart';
 import 'types.dart';
 
 /// Pure-data result of packing a glTF mesh primitive into
 /// flutter_scene's vertex layout.
 ///
-/// Shared by the runtime GLB importer and the offline scene emitter
-/// so a model packs identically whichever path imported it. Backend-
-/// neutral: [indices32Bit] is reported as a flag, and each caller maps
-/// it to its own index-type representation.
+/// Shared by the runtime GLB importer and the offline scene emitter so layout,
+/// attribute defaults, and index handling stay identical. The selected
+/// coordinate policy controls whether spatial values remain in source space
+/// or are baked into native scene space.
 class PackedPrimitive {
   PackedPrimitive({
     required this.vertexBytes,
@@ -20,10 +24,12 @@ class PackedPrimitive {
     required this.indexCount,
     required this.indices32Bit,
     required this.isSkinned,
+    required this.sourceWindingFlipped,
+    this.morphTargets,
   });
 
-  /// Packed vertex buffer in the engine's vertex layout (48 bytes per
-  /// unskinned vertex, 80 per skinned).
+  /// Packed vertex buffer in the engine's vertex layout (72 bytes per
+  /// unskinned vertex, 104 per skinned).
   final Uint8List vertexBytes;
 
   /// Number of vertices in [vertexBytes].
@@ -40,15 +46,55 @@ class PackedPrimitive {
 
   /// Whether the vertex layout includes joints and weights.
   final bool isSkinned;
+
+  /// Whether the packed source convention reverses native winding.
+  final bool sourceWindingFlipped;
+
+  /// The primitive's morph target deltas, remapped to the packed vertex
+  /// order and coordinate-converted like the base vertices, or null when
+  /// the primitive declares no targets.
+  final PackedMorphTargets? morphTargets;
+}
+
+/// Morph target deltas packed alongside a [PackedPrimitive], target-major
+/// (`[target][vertex][component]`), aligned with the packed vertex order.
+class PackedMorphTargets {
+  PackedMorphTargets({
+    required this.targetCount,
+    required this.vertexCount,
+    required this.positionDeltas,
+    this.normalDeltas,
+    this.tangentDeltas,
+  });
+
+  /// The number of morph targets.
+  final int targetCount;
+
+  /// The packed primitive's vertex count each target's deltas cover.
+  final int vertexCount;
+
+  /// Position deltas, `targetCount * vertexCount * 3` floats.
+  final Float32List positionDeltas;
+
+  /// Normal deltas (same shape as [positionDeltas]), or null when no target
+  /// carries them or the base primitive has no authored normals.
+  final Float32List? normalDeltas;
+
+  /// Tangent deltas, xyz only (the bitangent sign always comes from the
+  /// base tangent), or null when absent. Stored for later use; blending
+  /// does not apply them yet. TODO(morph-tangent-deltas): apply tangent
+  /// deltas in the CPU and GPU blend paths.
+  final Float32List? tangentDeltas;
 }
 
 /// Packs a glTF mesh primitive into the engine's vertex/index layout.
 ///
 /// The vertex layout matches `shaders/flutter_scene_(un)skinned.vert`:
 ///
-/// - Unskinned (48 bytes/vertex): position(3 f32), normal(3 f32),
-///   texture_coords(2 f32), color(4 f32).
-/// - Skinned (80 bytes/vertex): unskinned + joints(4 f32) +
+/// - Unskinned (72 bytes/vertex): position(3 f32), normal(3 f32),
+///   texture_coords(2 f32), texture_coords_1(2 f32), color(4 f32),
+///   tangent(4 f32).
+/// - Skinned (104 bytes/vertex): unskinned + joints(4 f32) +
 ///   weights(4 f32).
 ///
 /// When the primitive omits the NORMAL attribute, glTF requires the
@@ -57,12 +103,30 @@ class PackedPrimitive {
 /// de-indexed (every triangle expanded to three unique vertices, each
 /// carrying that triangle's face normal) with a sequential index
 /// buffer. Primitives that author normals are kept as-is.
+///
+/// Set [includeSkinning] to false when the owning node has no skin. Some
+/// exporters leave joint attributes on otherwise static primitives.
 PackedPrimitive packGltfPrimitive({
   required GltfMeshPrimitive primitive,
   required List<GltfAccessor> accessors,
   required List<GltfBufferView> bufferViews,
   required Uint8List bufferData,
+  required GltfCoordinatePolicy coordinatePolicy,
+  bool includeSkinning = true,
 }) {
+  // KHR_draco_mesh_compression: decode the payload and swap in synthesized
+  // accessor tables, so the packing below reads decoded data unchanged.
+  if (primitive.draco != null) {
+    final resolved = decodeDracoPrimitive(
+      primitive: primitive,
+      accessors: accessors,
+      bufferViews: bufferViews,
+      bufferData: bufferData,
+    );
+    accessors = resolved.accessors;
+    bufferViews = resolved.bufferViews;
+    bufferData = resolved.bufferData;
+  }
   final positionIdx = primitive.attributes['POSITION'];
   if (positionIdx == null) {
     throw const FormatException('Mesh primitive is missing POSITION attribute');
@@ -77,11 +141,7 @@ PackedPrimitive packGltfPrimitive({
   final bool indices32Bit;
   if (primitive.indices != null) {
     final accessor = accessors[primitive.indices!];
-    indexList = readAccessorAsUint32(
-      accessor,
-      bufferViews[accessor.bufferView!],
-      bufferData,
-    );
+    indexList = readAccessorAsUint32(accessor, bufferViews, bufferData);
     indices32Bit = accessor.componentType == GltfComponentType.unsignedInt;
   } else {
     // No indices: a sequential triangle list.
@@ -101,6 +161,14 @@ PackedPrimitive packGltfPrimitive({
     bufferData,
     vertexCount,
   );
+  final texCoords1 = _readOptionalVec2(
+    'TEXCOORD_1',
+    primitive,
+    accessors,
+    bufferViews,
+    bufferData,
+    vertexCount,
+  );
   final colors = _readOptionalColor(
     'COLOR_0',
     primitive,
@@ -109,7 +177,16 @@ PackedPrimitive packGltfPrimitive({
     bufferData,
     vertexCount,
   );
+  final tangents = _readOptionalVec4(
+    'TANGENT',
+    primitive,
+    accessors,
+    bufferViews,
+    bufferData,
+    vertexCount,
+  );
   final hasJoints =
+      includeSkinning &&
       primitive.attributes.containsKey('JOINTS_0') &&
       primitive.attributes.containsKey('WEIGHTS_0');
   final joints = hasJoints
@@ -211,12 +288,18 @@ PackedPrimitive packGltfPrimitive({
     out[o + 5] = normals[k * 3 + 2];
     out[o + 6] = texCoords[s * 2 + 0];
     out[o + 7] = texCoords[s * 2 + 1];
-    out[o + 8] = colors[s * 4 + 0];
-    out[o + 9] = colors[s * 4 + 1];
-    out[o + 10] = colors[s * 4 + 2];
-    out[o + 11] = colors[s * 4 + 3];
+    out[o + 8] = texCoords1[s * 2 + 0];
+    out[o + 9] = texCoords1[s * 2 + 1];
+    out[o + 10] = colors[s * 4 + 0];
+    out[o + 11] = colors[s * 4 + 1];
+    out[o + 12] = colors[s * 4 + 2];
+    out[o + 13] = colors[s * 4 + 3];
+    out[o + 14] = tangents[s * 4 + 0];
+    out[o + 15] = tangents[s * 4 + 1];
+    out[o + 16] = tangents[s * 4 + 2];
+    out[o + 17] = tangents[s * 4 + 3];
     if (hasJoints) {
-      final j = o + 12;
+      final j = o + 18;
       out[j + 0] = joints![s * 4 + 0];
       out[j + 1] = joints[s * 4 + 1];
       out[j + 2] = joints[s * 4 + 2];
@@ -225,6 +308,24 @@ PackedPrimitive packGltfPrimitive({
       out[j + 5] = weights[s * 4 + 1];
       out[j + 6] = weights[s * 4 + 2];
       out[j + 7] = weights[s * 4 + 3];
+    }
+  }
+
+  // Runtime import stops above with an exact source copy. Offline import pays
+  // for a separate conversion pass so serialized geometry is native.
+  if (coordinatePolicy.bakesNative) {
+    for (var o = 0; o < out.length; o += stride) {
+      out[o + 2] = -out[o + 2];
+      out[o + 5] = -out[o + 5];
+      out[o + 16] = -out[o + 16];
+      out[o + 17] = -out[o + 17];
+    }
+    // Negating Z mirrors triangle winding; swap indices (a, b, c) -> (a, c, b)
+    // so baked native geometry retains Counter-Clockwise (CCW) front faces.
+    for (var i = 0; i + 2 < outIndexList.length; i += 3) {
+      final tmp = outIndexList[i + 1];
+      outIndexList[i + 1] = outIndexList[i + 2];
+      outIndexList[i + 2] = tmp;
     }
   }
 
@@ -254,6 +355,118 @@ PackedPrimitive packGltfPrimitive({
     indexCount: outIndexList.length,
     indices32Bit: outIndices32Bit,
     isSkinned: hasJoints,
+    sourceWindingFlipped: coordinatePolicy.sourceWindingFlipped,
+    morphTargets: _packMorphTargets(
+      primitive,
+      accessors,
+      bufferViews,
+      bufferData,
+      srcOf: srcOf,
+      sourceVertexCount: vertexCount,
+      coordinatePolicy: coordinatePolicy,
+    ),
+  );
+}
+
+/// Reads a primitive's morph targets into packed, target-major delta slabs
+/// aligned with the packed vertex order ([srcOf] maps output vertex to
+/// source vertex, identity unless the primitive was de-indexed for flat
+/// normals). Deltas are additive per spec; a native-baking policy negates
+/// each delta's Z like the base attributes.
+PackedMorphTargets? _packMorphTargets(
+  GltfMeshPrimitive primitive,
+  List<GltfAccessor> accessors,
+  List<GltfBufferView> bufferViews,
+  Uint8List bufferData, {
+  required List<int> srcOf,
+  required int sourceVertexCount,
+  required GltfCoordinatePolicy coordinatePolicy,
+}) {
+  final targets = primitive.targets;
+  if (targets.isEmpty) return null;
+
+  final hasBaseNormals = primitive.attributes.containsKey('NORMAL');
+  final hasBaseTangents = primitive.attributes.containsKey('TANGENT');
+  final anyNormals = targets.any((t) => t.containsKey('NORMAL'));
+  final anyTangents = targets.any((t) => t.containsKey('TANGENT'));
+  // Without authored base normals the primitive was de-indexed to flat
+  // normals; deltas relative to normals the asset never authored have no
+  // meaning, so they are dropped. TODO(morph-flat-normals): regenerate flat
+  // normals from morphed positions instead of keeping the rest normals.
+  if (anyNormals && !hasBaseNormals) {
+    sceneLog(
+      'glTF morph targets carry NORMAL deltas but the base primitive has no '
+      'authored normals; morphing keeps the generated flat normals',
+    );
+  }
+  // Tangent deltas without base normals cannot produce a valid frame; with
+  // base normals but no base tangent there is nothing to offset.
+  if (anyTangents && !hasBaseTangents) {
+    sceneLog(
+      'glTF morph targets carry TANGENT deltas but the base primitive has no '
+      'authored tangents; ignoring them',
+    );
+  }
+  final includeNormals = anyNormals && hasBaseNormals;
+  final includeTangents = anyTangents && hasBaseTangents && hasBaseNormals;
+
+  final outVertexCount = srcOf.length;
+  final targetCount = targets.length;
+  final positionDeltas = Float32List(targetCount * outVertexCount * 3);
+  final normalDeltas = includeNormals
+      ? Float32List(targetCount * outVertexCount * 3)
+      : null;
+  final tangentDeltas = includeTangents
+      ? Float32List(targetCount * outVertexCount * 3)
+      : null;
+
+  void fill(Float32List slab, int targetIndex, int accessorIndex) {
+    final accessor = accessors[accessorIndex];
+    if (accessor.count != sourceVertexCount) {
+      throw FormatException(
+        'glTF morph target accessor has ${accessor.count} elements; the '
+        'primitive has $sourceVertexCount vertices',
+      );
+    }
+    final source = readAccessorAsFloat32(accessor, bufferViews, bufferData);
+    // POSITION/NORMAL deltas are VEC3; TANGENT deltas are VEC3 per spec but
+    // a VEC4-authored one is tolerated (its w is ignored, the bitangent sign
+    // always comes from the base tangent).
+    final comps = accessor.type.componentCount;
+    if (comps < 3) {
+      throw FormatException(
+        'glTF morph target accessor has $comps components; expected 3',
+      );
+    }
+    final base = targetIndex * outVertexCount * 3;
+    final flipZ = coordinatePolicy.bakesNative;
+    for (var k = 0; k < outVertexCount; k++) {
+      final s = srcOf[k] * comps;
+      slab[base + k * 3] = source[s];
+      slab[base + k * 3 + 1] = source[s + 1];
+      slab[base + k * 3 + 2] = flipZ ? -source[s + 2] : source[s + 2];
+    }
+  }
+
+  for (var t = 0; t < targetCount; t++) {
+    final target = targets[t];
+    // A target may omit any attribute; omitted deltas stay zero.
+    final position = target['POSITION'];
+    if (position != null) fill(positionDeltas, t, position);
+    final normal = target['NORMAL'];
+    if (normalDeltas != null && normal != null) fill(normalDeltas, t, normal);
+    final tangent = target['TANGENT'];
+    if (tangentDeltas != null && tangent != null) {
+      fill(tangentDeltas, t, tangent);
+    }
+  }
+
+  return PackedMorphTargets(
+    targetCount: targetCount,
+    vertexCount: outVertexCount,
+    positionDeltas: positionDeltas,
+    normalDeltas: normalDeltas,
+    tangentDeltas: tangentDeltas,
   );
 }
 
@@ -264,11 +477,7 @@ Float32List _readVec3(
   Uint8List bufferData,
 ) {
   final accessor = accessors[idx];
-  return readAccessorAsFloat32(
-    accessor,
-    bufferViews[accessor.bufferView!],
-    bufferData,
-  );
+  return readAccessorAsFloat32(accessor, bufferViews, bufferData);
 }
 
 Float32List _readVec4(
@@ -278,11 +487,20 @@ Float32List _readVec4(
   Uint8List bufferData,
 ) {
   final accessor = accessors[idx];
-  return readAccessorAsFloat32(
-    accessor,
-    bufferViews[accessor.bufferView!],
-    bufferData,
-  );
+  return readAccessorAsFloat32(accessor, bufferViews, bufferData);
+}
+
+Float32List _readOptionalVec4(
+  String name,
+  GltfMeshPrimitive primitive,
+  List<GltfAccessor> accessors,
+  List<GltfBufferView> bufferViews,
+  Uint8List bufferData,
+  int vertexCount,
+) {
+  final idx = primitive.attributes[name];
+  if (idx == null) return Float32List(vertexCount * 4);
+  return _readVec4(idx, accessors, bufferViews, bufferData);
 }
 
 Float32List _readOptionalVec2(
@@ -296,11 +514,7 @@ Float32List _readOptionalVec2(
   final idx = primitive.attributes[name];
   if (idx == null) return Float32List(vertexCount * 2);
   final accessor = accessors[idx];
-  return readAccessorAsFloat32(
-    accessor,
-    bufferViews[accessor.bufferView!],
-    bufferData,
-  );
+  return readAccessorAsFloat32(accessor, bufferViews, bufferData);
 }
 
 Float32List _readOptionalColor(
@@ -324,11 +538,7 @@ Float32List _readOptionalColor(
     return out;
   }
   final accessor = accessors[idx];
-  final raw = readAccessorAsFloat32(
-    accessor,
-    bufferViews[accessor.bufferView!],
-    bufferData,
-  );
+  final raw = readAccessorAsFloat32(accessor, bufferViews, bufferData);
   if (accessor.type == GltfAccessorType.vec4) return raw;
   // Promote vec3 colors to vec4 with alpha=1.
   final out = Float32List(vertexCount * 4);

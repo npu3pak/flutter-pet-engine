@@ -2,22 +2,31 @@
 /// serializes them back.
 ///
 /// The stage carries the scene-wide, non-spatial settings: the image-based
-/// lighting environment, environment intensity, exposure, tone mapping, the
-/// skybox, and sky-driven lighting. `realizeScene` builds only the node
-/// graph; apply the stage to the scene that hosts it with [realizeStage]
-/// (`loadScene` does this when given a scene). [serializeStage] reads a
-/// scene's settings back into a document, the editor-save direction.
+/// lighting environment, environment intensity, exposure, tone mapping,
+/// post-processing effects, the skybox, and sky-driven lighting.
+/// `realizeScene` builds only the node graph; apply the stage to the scene
+/// that hosts it with [realizeStage] (`loadScene` does this when given a
+/// scene). [serializeStage] reads a scene's settings back into a document,
+/// the editor-save direction.
 library;
 
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show AssetBundle;
+import 'package:flutter/services.dart' show AssetBundle, rootBundle;
+import 'package:flutter_scene/src/post_process/color_lut.dart';
+import 'package:vector_math/vector_math.dart' show Matrix3;
 
+import 'package:flutter_scene/src/ambient_occlusion.dart';
+import 'package:flutter_scene/src/depth_of_field.dart';
 import 'package:flutter_scene/src/fmat/material_registry.dart';
 import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/fmat_overrides.dart';
 import 'package:flutter_scene/src/environment_settings.dart';
+import 'package:flutter_scene/src/fog.dart';
+import 'package:flutter_scene/src/global_illumination.dart';
+import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/material/environment.dart';
 import 'package:flutter_scene/src/material/preprocessed_sky.dart';
 import 'package:flutter_scene/src/scene.dart';
@@ -33,6 +42,11 @@ import 'package:flutter_scene/src/tone_mapping.dart';
 /// [EnvironmentMap.radianceCubeSize], set around the build by the realizer.
 typedef EnvironmentAssetLoader =
     Future<EnvironmentMap?> Function(AssetRef asset);
+
+/// Builds the live sky for an `fmat` [FmatSkySpec] from outside the asset
+/// bundle (the editor compiles the referenced `.fmat` source from disk and
+/// loads the bytes). Returns null to fall back to the DataAssets registry.
+typedef FmatSkyLoader = Future<PreprocessedSky?> Function(AssetRef asset);
 
 /// Resolves a [PayloadEnvironment]'s embedded image chunk to its descriptor (the
 /// bytes plus `format`), so a self-contained build (which inlines an environment
@@ -52,8 +66,8 @@ final Expando<EnvironmentSpec> _environmentSpec = Expando(
   'fscene environment spec',
 );
 
-/// Applies [document]'s stage render settings to [scene]: environment,
-/// environment intensity, exposure, tone mapping, skybox, and sky lighting.
+/// Applies [document]'s stage render settings to [scene], including the
+/// environment look, post-processing effects, skybox, and sky lighting.
 ///
 /// When the stage binds sky lighting (`skyEnvironment`), the binding owns
 /// `Scene.environment` and the stage's environment is not applied. A skybox
@@ -73,6 +87,7 @@ Future<void> realizeStage(
   Scene scene, {
   AssetBundle? bundle,
   EnvironmentAssetLoader? environmentLoader,
+  FmatSkyLoader? fmatSkyLoader,
 }) async {
   final stage = document.stage;
   // A self-contained build inlines environment images into payload chunks; the
@@ -95,18 +110,28 @@ Future<void> realizeStage(
   final envRef = stage.environmentRef;
   final resource = envRef == null ? null : document.resource(envRef);
   final look = resource is EnvironmentResource ? resource : null;
-  (await realizeEnvironmentSettings(
+  final settings = await realizeEnvironmentSettings(
     environment: look?.environment ?? const StudioEnvironment(),
     environmentIntensity: look?.environmentIntensity ?? 1.0,
     exposure: look?.exposure ?? 1.0,
     toneMapping: look?.toneMapping ?? 'pbrNeutral',
+    agxWhite: look?.agxWhite ?? 16.29,
+    agxContrast: look?.agxContrast ?? 1.25,
+    environmentRotationY: look?.environmentRotationY ?? 0.0,
     radianceCubeSize: look?.radianceCubeSize,
     skybox: look?.skybox,
     skyEnvironment: look?.skyEnvironment,
+    effects: look?.overridesEffects == true ? look!.effects : null,
     bundle: bundle,
     environmentLoader: environmentLoader,
     payloadLookup: payloadLookup,
-  )).applyTo(scene);
+    fmatSkyLoader: fmatSkyLoader,
+  );
+  if (look?.overridesEffects == true) {
+    settings.applyTo(scene);
+  } else {
+    settings.applyLookTo(scene);
+  }
 
   // Spatial environment-volume components blend over the stage as the global
   // base. Capture the just-applied stage look as that base so the components
@@ -132,24 +157,35 @@ Future<EnvironmentSettings> realizeEnvironmentSettings({
   required double environmentIntensity,
   required double exposure,
   required String toneMapping,
+  double agxWhite = 16.29,
+  double agxContrast = 1.25,
+  double environmentRotationY = 0.0,
   int? radianceCubeSize,
   SkyboxSpec? skybox,
   SkyEnvironmentSpec? skyEnvironment,
+  EnvironmentEffectsSpec? effects,
   AssetBundle? bundle,
   EnvironmentAssetLoader? environmentLoader,
   EnvironmentPayloadLookup? payloadLookup,
+  FmatSkyLoader? fmatSkyLoader,
 }) async {
   final settings = EnvironmentSettings(
     environmentIntensity: environmentIntensity,
     exposure: exposure,
     toneMapping: _toneMapping(toneMapping),
+    agxWhite: agxWhite,
+    agxContrast: agxContrast,
+    environmentTransform: Matrix3.rotationY(environmentRotationY),
   );
+  _applyEffectSpec(settings, effects ?? EnvironmentEffectsSpec());
+  await _applyColorGradingLut(settings, effects, bundle);
 
   final realized = <String, SkySource?>{};
   Future<SkySource?> sourceFor(SkySourceSpec s) async =>
       realized[canonicalJson(encodeSkySource(s))] ??= await _realizeSkySource(
         s,
         bundle,
+        fmatSkyLoader,
       );
 
   Future<void> applyEnvironment() async {
@@ -177,8 +213,9 @@ Future<EnvironmentSettings> realizeEnvironmentSettings({
         faceResolution: skyEnvironment.faceResolution,
         equirectWidth: skyEnvironment.equirectWidth,
       );
-      if (skyEnvironment.castShadows && source is SunSky) {
-        settings.sunLight = SunLight(source as SunSky);
+      final sunSpec = skyEnvironment.sunLight;
+      if (sunSpec != null && source is SunSky) {
+        settings.sunLight = _realizeSunLight(source as SunSky, sunSpec);
       }
     } else {
       if (source != null) {
@@ -200,6 +237,204 @@ Future<EnvironmentSettings> realizeEnvironmentSettings({
   return settings;
 }
 
+/// Loads the effect spec's `.cube` LUT into [settings] through [bundle],
+/// reusing the live table when the reference is unchanged. A failed load
+/// keeps the scene rendering without the look.
+Future<void> _applyColorGradingLut(
+  EnvironmentSettings settings,
+  EnvironmentEffectsSpec? effects,
+  AssetBundle? bundle,
+) async {
+  final ref = effects?.colorGradingLut;
+  if (ref == null) {
+    settings.colorGradingLut = null;
+    return;
+  }
+  if (settings.colorGradingLut?.sourceAsset == ref.key) return;
+  try {
+    final content = await (bundle ?? rootBundle).loadString(ref.key);
+    settings.colorGradingLut = tagColorLutSource(
+      ColorLut.fromCubeString(content),
+      ref.key,
+    );
+  } catch (e) {
+    debugPrint(
+      'flutter_scene: color grading LUT "${ref.key}" failed to load: $e',
+    );
+  }
+}
+
+void _applyEffectSpec(
+  EnvironmentSettings settings,
+  EnvironmentEffectsSpec effects,
+) {
+  settings
+    ..colorGradingEnabled = effects.colorGradingEnabled
+    ..brightness = effects.brightness
+    ..contrast = effects.contrast
+    ..saturation = effects.saturation
+    ..temperature = effects.temperature
+    ..tint = effects.tint
+    ..lift.setFrom(effects.lift)
+    ..gamma.setFrom(effects.gamma)
+    ..gain.setFrom(effects.gain)
+    // The LUT itself loads asynchronously (_applyColorGradingLut); the
+    // in-place path reports not-reusable when the reference changed.
+    ..colorGradingLutBlend = effects.colorGradingLutBlend
+    ..bloomEnabled = effects.bloomEnabled
+    ..bloomThreshold = effects.bloomThreshold
+    ..bloomIntensity = effects.bloomIntensity
+    ..bloomScatter = effects.bloomScatter
+    ..lensFlareEnabled = effects.lensFlareEnabled
+    ..lensFlareIntensity = effects.lensFlareIntensity
+    ..lensFlareGhostCount = effects.lensFlareGhostCount
+    ..lensFlareGhostSpacing = effects.lensFlareGhostSpacing
+    ..lensFlareHaloRadius = effects.lensFlareHaloRadius
+    ..lensFlareHaloIntensity = effects.lensFlareHaloIntensity
+    ..lensFlareChromaticAberration = effects.lensFlareChromaticAberration
+    ..vignetteEnabled = effects.vignetteEnabled
+    ..vignetteIntensity = effects.vignetteIntensity
+    ..vignetteRadius = effects.vignetteRadius
+    ..vignetteSmoothness = effects.vignetteSmoothness
+    ..chromaticAberrationEnabled = effects.chromaticAberrationEnabled
+    ..chromaticAberrationIntensity = effects.chromaticAberrationIntensity
+    ..filmGrainEnabled = effects.filmGrainEnabled
+    ..filmGrainIntensity = effects.filmGrainIntensity
+    ..ambientOcclusionEnabled = effects.ambientOcclusionEnabled
+    ..ambientOcclusionMethod = _byName(
+      AmbientOcclusionMethod.values,
+      effects.ambientOcclusionMethod,
+      AmbientOcclusionMethod.obscurance,
+    )
+    ..ambientOcclusionRadius = effects.ambientOcclusionRadius
+    ..ambientOcclusionIntensity = effects.ambientOcclusionIntensity
+    ..ambientOcclusionBias = effects.ambientOcclusionBias
+    ..ambientOcclusionPower = effects.ambientOcclusionPower
+    ..ambientOcclusionDetail = effects.ambientOcclusionDetail
+    ..ambientOcclusionHorizonAngle = effects.ambientOcclusionHorizonAngle
+    ..ambientOcclusionDirectLightAffect =
+        effects.ambientOcclusionDirectLightAffect
+    ..ambientOcclusionMultiBounce = effects.ambientOcclusionMultiBounce
+    ..ambientOcclusionSampleCount = effects.ambientOcclusionSampleCount
+    ..ambientOcclusionSliceCount = effects.ambientOcclusionSliceCount
+    ..ambientOcclusionStepsPerSlice = effects.ambientOcclusionStepsPerSlice
+    ..ambientOcclusionVisibilityBitmask =
+        effects.ambientOcclusionVisibilityBitmask
+    ..ambientOcclusionThickness = effects.ambientOcclusionThickness
+    ..ambientOcclusionThicknessHeuristic =
+        effects.ambientOcclusionThicknessHeuristic
+    ..ambientOcclusionBentNormals = effects.ambientOcclusionBentNormals
+    ..ambientOcclusionIndirectLight = effects.ambientOcclusionIndirectLight
+    ..ambientOcclusionHalfResolution = effects.ambientOcclusionHalfResolution
+    ..ambientOcclusionDepthMipChain = effects.ambientOcclusionDepthMipChain
+    ..ambientOcclusionSpecularMode = _byName(
+      SpecularAmbientOcclusionMode.values,
+      effects.ambientOcclusionSpecularMode,
+      SpecularAmbientOcclusionMode.none,
+    )
+    ..screenSpaceReflectionsEnabled = effects.screenSpaceReflectionsEnabled
+    ..screenSpaceReflectionsIntensity = effects.screenSpaceReflectionsIntensity
+    ..screenSpaceReflectionsMaxDistance =
+        effects.screenSpaceReflectionsMaxDistance
+    ..screenSpaceReflectionsThickness = effects.screenSpaceReflectionsThickness
+    ..screenSpaceReflectionsStride = effects.screenSpaceReflectionsStride
+    ..screenSpaceReflectionsMaxSteps = effects.screenSpaceReflectionsMaxSteps
+    ..screenSpaceReflectionsBlur = effects.screenSpaceReflectionsBlur
+    ..screenSpaceReflectionsDistanceFadeStart =
+        effects.screenSpaceReflectionsDistanceFadeStart
+    ..screenSpaceReflectionsResolutionScale =
+        effects.screenSpaceReflectionsResolutionScale
+    ..globalIlluminationEnabled = effects.globalIlluminationEnabled
+    ..globalIlluminationVolumeMode = _byName(
+      IrradianceVolumeMode.values,
+      effects.globalIlluminationVolumeMode,
+      IrradianceVolumeMode.followCamera,
+    )
+    ..globalIlluminationResolution.setFrom(effects.globalIlluminationResolution)
+    ..globalIlluminationExtents.setFrom(effects.globalIlluminationExtents)
+    ..globalIlluminationIntensity = effects.globalIlluminationIntensity
+    ..globalIlluminationHysteresis = effects.globalIlluminationHysteresis
+    ..globalIlluminationShadowBias = effects.globalIlluminationShadowBias
+    ..globalIlluminationVisibility = effects.globalIlluminationVisibility
+    ..globalIlluminationVisibilityBias =
+        effects.globalIlluminationVisibilityBias
+    ..globalIlluminationProbeUpdateBudget =
+        effects.globalIlluminationProbeUpdateBudget
+    ..globalIlluminationInjectionResolution = _byName(
+      IrradianceInjectionResolution.values,
+      effects.globalIlluminationInjectionResolution,
+      IrradianceInjectionResolution.eighth,
+    )
+    ..globalIlluminationFireflyClamp = effects.globalIlluminationFireflyClamp
+    ..globalIlluminationEmissiveBoost = effects.globalIlluminationEmissiveBoost
+    ..globalIlluminationUpdateWhenIdleOnly =
+        effects.globalIlluminationUpdateWhenIdleOnly
+    ..globalIlluminationBakeOnly = effects.globalIlluminationBakeOnly
+    ..fogEnabled = effects.fogEnabled
+    ..fogMode = _byName(FogMode.values, effects.fogMode, FogMode.exponential)
+    ..fogColor.setFrom(effects.fogColor)
+    ..fogSkyColorInfluence = effects.fogSkyColorInfluence
+    ..fogDensity = effects.fogDensity
+    ..fogStart = effects.fogStart
+    ..fogEnd = effects.fogEnd
+    ..fogMaxOpacity = effects.fogMaxOpacity
+    ..fogCutoffDistance = effects.fogCutoffDistance
+    ..fogHeight = effects.fogHeight
+    ..fogHeightFalloff = effects.fogHeightFalloff
+    ..fogSunInScatter = effects.fogSunInScatter
+    ..fogSunInScatterExponent = effects.fogSunInScatterExponent
+    ..godRaysEnabled = effects.godRaysEnabled
+    ..godRaysIntensity = effects.godRaysIntensity
+    ..godRaysDensity = effects.godRaysDensity
+    ..godRaysAnisotropy = effects.godRaysAnisotropy
+    ..godRaysStepCount = effects.godRaysStepCount
+    ..godRaysMaxDistance = effects.godRaysMaxDistance
+    ..godRaysJitter = effects.godRaysJitter
+    ..godRaysColor.setFrom(effects.godRaysColor)
+    ..depthOfFieldEnabled = effects.depthOfFieldEnabled
+    ..depthOfFieldFocusDistance = effects.depthOfFieldFocusDistance
+    ..depthOfFieldFStop = effects.depthOfFieldFStop
+    ..depthOfFieldFocalLength = effects.depthOfFieldFocalLength
+    ..depthOfFieldSensorHeight = effects.depthOfFieldSensorHeight
+    ..depthOfFieldBlurScale = effects.depthOfFieldBlurScale
+    ..depthOfFieldMaxForegroundBlur = effects.depthOfFieldMaxForegroundBlur
+    ..depthOfFieldMaxBackgroundBlur = effects.depthOfFieldMaxBackgroundBlur
+    ..depthOfFieldBladeCount = effects.depthOfFieldBladeCount
+    ..depthOfFieldBladeRotation = effects.depthOfFieldBladeRotation
+    ..depthOfFieldBladeCurvature = effects.depthOfFieldBladeCurvature
+    ..depthOfFieldQuality = _byName(
+      DepthOfFieldQuality.values,
+      effects.depthOfFieldQuality,
+      DepthOfFieldQuality.medium,
+    )
+    ..autoExposureEnabled = effects.autoExposureEnabled
+    ..autoExposureStrength = effects.autoExposureStrength
+    ..autoExposureCompensation = effects.autoExposureCompensation
+    ..autoExposureMinEv = effects.autoExposureMinEv
+    ..autoExposureMaxEv = effects.autoExposureMaxEv
+    ..autoExposureSpeedUp = effects.autoExposureSpeedUp
+    ..autoExposureSpeedDown = effects.autoExposureSpeedDown
+    // Anti-aliasing tuning. Which technique runs rides the stage's
+    // antiAliasingMode, so the spec's temporalAntiAliasingEnabled flag is
+    // ignored here (serializeStage keeps it in step for outside readers).
+    ..temporalAntiAliasingMinimumCurrentWeight =
+        effects.temporalAntiAliasingMinimumCurrentWeight
+    ..temporalAntiAliasingVarianceGamma =
+        effects.temporalAntiAliasingVarianceGamma
+    ..temporalAntiAliasingSharpness = effects.temporalAntiAliasingSharpness
+    ..temporalAntiAliasingJitterSequenceLength =
+        effects.temporalAntiAliasingJitterSequenceLength
+    ..temporalAntiAliasingJitterScale = effects.temporalAntiAliasingJitterScale
+    ..temporalAntiAliasingObjectMotion =
+        effects.temporalAntiAliasingObjectMotion
+    ..temporalAntiAliasingSkinnedMotion =
+        effects.temporalAntiAliasingSkinnedMotion
+    ..smaaThreshold = effects.smaaThreshold
+    ..smaaMaxSearchSteps = effects.smaaMaxSearchSteps
+    ..smaaMaxDiagonalSearchSteps = effects.smaaMaxDiagonalSearchSteps
+    ..smaaCornerRounding = effects.smaaCornerRounding;
+}
+
 /// Re-applies a resource look onto live [target] settings in place, reusing the
 /// live sky bindings and the static environment (so their baked image-based
 /// lighting is kept and re-bakes smoothly instead of from zero) when the look's
@@ -219,6 +454,10 @@ bool reapplyEnvironmentSettingsInPlace({
   required double environmentIntensity,
   required double exposure,
   required String toneMapping,
+  required double agxWhite,
+  required double agxContrast,
+  required double environmentRotationY,
+  required EnvironmentEffectsSpec? effects,
   SkyboxSpec? skybox,
   SkyEnvironmentSpec? skyEnvironment,
 }) {
@@ -226,6 +465,12 @@ bool reapplyEnvironmentSettingsInPlace({
     return false;
   }
   if (!_skyboxReusable(target.skybox, skybox)) return false;
+  // A changed LUT reference needs an asynchronous load; only scalar edits
+  // (blend included) reuse the live settings.
+  if (effects != null &&
+      effects.colorGradingLut?.key != target.colorGradingLut?.sourceAsset) {
+    return false;
+  }
   // The static environment is only live when no sky binding owns it.
   if (skyEnvironment == null &&
       !_environmentReusable(target.environment, environment)) {
@@ -235,17 +480,24 @@ bool reapplyEnvironmentSettingsInPlace({
   target
     ..environmentIntensity = environmentIntensity
     ..exposure = exposure
-    ..toneMapping = _toneMapping(toneMapping);
+    ..toneMapping = _toneMapping(toneMapping)
+    ..agxWhite = agxWhite
+    ..agxContrast = agxContrast
+    ..environmentTransform = Matrix3.rotationY(environmentRotationY);
+  if (effects != null) _applyEffectSpec(target, effects);
 
   final liveSkyEnvironment = target.skyEnvironment;
   if (liveSkyEnvironment != null && skyEnvironment != null) {
     _applySkySourceInPlace(liveSkyEnvironment.source, skyEnvironment.source);
     liveSkyEnvironment.invalidate();
     final source = liveSkyEnvironment.source;
-    final wantsSun = skyEnvironment.castShadows && source is SunSky;
+    final sunSpec = skyEnvironment.sunLight;
+    final wantsSun = sunSpec != null && source is SunSky;
     final hasSun = identical(target.sunLight?.source, source);
     if (wantsSun && !hasSun) {
-      target.sunLight = SunLight(source as SunSky);
+      target.sunLight = _realizeSunLight(source as SunSky, sunSpec);
+    } else if (wantsSun) {
+      _applySunLightSpec(target.sunLight!, sunSpec);
     } else if (!wantsSun && target.sunLight != null) {
       target.sunLight = null;
     }
@@ -380,6 +632,20 @@ void serializeStage(Scene scene, SceneDocument document) {
   resource.environmentIntensity = scene.environmentIntensity;
   resource.exposure = scene.exposure;
   resource.toneMapping = scene.toneMapping.name;
+  resource.agxWhite = scene.agxWhite;
+  resource.agxContrast = scene.agxContrast;
+  final transform = scene.environmentTransform.storage;
+  // TODO(environment-transform): store a full orientation in the document so
+  // serialization does not discard rotations outside world Y.
+  resource.environmentRotationY = math.atan2(transform[6], transform[0]);
+  resource.effects = _effectSpecFromSettings(
+    EnvironmentSettings.fromScene(scene),
+  );
+  // Derived from the stage's antiAliasingMode (the authority on which
+  // technique runs); kept in step so outside readers see a coherent spec.
+  resource.effects.temporalAntiAliasingEnabled =
+      scene.antiAliasingMode == AntiAliasingMode.taa;
+  resource.overridesEffects = true;
 
   final skyEnvironment = scene.skyEnvironment;
   if (skyEnvironment == null) {
@@ -406,12 +672,10 @@ void serializeStage(Scene scene, SceneDocument document) {
     }
   } else {
     final source = _serializeSkySource(skyEnvironment.source);
-    // A sun light counts as "the sky casts shadows" only when it is driven by
-    // the same sky source the lighting is, the binding this realizer produces.
-    final castsSkyShadows = identical(
-      scene.sunLight?.source,
-      skyEnvironment.source,
-    );
+    // Only serialize a sun driven by this sky source.
+    final skySun = identical(scene.sunLight?.source, skyEnvironment.source)
+        ? scene.sunLight
+        : null;
     resource.skyEnvironment = source == null
         ? null
         : SkyEnvironmentSpec(
@@ -420,7 +684,7 @@ void serializeStage(Scene scene, SceneDocument document) {
             intervalSeconds: skyEnvironment.interval.inMicroseconds / 1e6,
             faceResolution: skyEnvironment.faceResolution,
             equirectWidth: skyEnvironment.equirectWidth,
-            castShadows: castsSkyShadows,
+            sunLight: skySun == null ? null : _serializeSunLight(skySun),
           );
   }
 
@@ -434,6 +698,146 @@ void serializeStage(Scene scene, SceneDocument document) {
         : SkyboxSpec(source, intensity: skybox.intensity);
   }
 }
+
+EnvironmentEffectsSpec _effectSpecFromSettings(
+  EnvironmentSettings s,
+) => EnvironmentEffectsSpec(
+  colorGradingEnabled: s.colorGradingEnabled,
+  brightness: s.brightness,
+  contrast: s.contrast,
+  saturation: s.saturation,
+  temperature: s.temperature,
+  tint: s.tint,
+  lift: s.lift.clone(),
+  gamma: s.gamma.clone(),
+  gain: s.gain.clone(),
+  // A LUT built from a string has no asset to reference; the look stays
+  // live but does not persist.
+  colorGradingLut: s.colorGradingLut?.sourceAsset == null
+      ? null
+      : AssetRef(s.colorGradingLut!.sourceAsset!),
+  colorGradingLutBlend: s.colorGradingLutBlend,
+  bloomEnabled: s.bloomEnabled,
+  bloomThreshold: s.bloomThreshold,
+  bloomIntensity: s.bloomIntensity,
+  bloomScatter: s.bloomScatter,
+  lensFlareEnabled: s.lensFlareEnabled,
+  lensFlareIntensity: s.lensFlareIntensity,
+  lensFlareGhostCount: s.lensFlareGhostCount,
+  lensFlareGhostSpacing: s.lensFlareGhostSpacing,
+  lensFlareHaloRadius: s.lensFlareHaloRadius,
+  lensFlareHaloIntensity: s.lensFlareHaloIntensity,
+  lensFlareChromaticAberration: s.lensFlareChromaticAberration,
+  vignetteEnabled: s.vignetteEnabled,
+  vignetteIntensity: s.vignetteIntensity,
+  vignetteRadius: s.vignetteRadius,
+  vignetteSmoothness: s.vignetteSmoothness,
+  chromaticAberrationEnabled: s.chromaticAberrationEnabled,
+  chromaticAberrationIntensity: s.chromaticAberrationIntensity,
+  filmGrainEnabled: s.filmGrainEnabled,
+  filmGrainIntensity: s.filmGrainIntensity,
+  ambientOcclusionEnabled: s.ambientOcclusionEnabled,
+  ambientOcclusionMethod: s.ambientOcclusionMethod.name,
+  ambientOcclusionRadius: s.ambientOcclusionRadius,
+  ambientOcclusionIntensity: s.ambientOcclusionIntensity,
+  ambientOcclusionBias: s.ambientOcclusionBias,
+  ambientOcclusionPower: s.ambientOcclusionPower,
+  ambientOcclusionDetail: s.ambientOcclusionDetail,
+  ambientOcclusionHorizonAngle: s.ambientOcclusionHorizonAngle,
+  ambientOcclusionDirectLightAffect: s.ambientOcclusionDirectLightAffect,
+  ambientOcclusionMultiBounce: s.ambientOcclusionMultiBounce,
+  ambientOcclusionSampleCount: s.ambientOcclusionSampleCount,
+  ambientOcclusionSliceCount: s.ambientOcclusionSliceCount,
+  ambientOcclusionStepsPerSlice: s.ambientOcclusionStepsPerSlice,
+  ambientOcclusionVisibilityBitmask: s.ambientOcclusionVisibilityBitmask,
+  ambientOcclusionThickness: s.ambientOcclusionThickness,
+  ambientOcclusionThicknessHeuristic: s.ambientOcclusionThicknessHeuristic,
+  ambientOcclusionBentNormals: s.ambientOcclusionBentNormals,
+  ambientOcclusionIndirectLight: s.ambientOcclusionIndirectLight,
+  ambientOcclusionHalfResolution: s.ambientOcclusionHalfResolution,
+  ambientOcclusionDepthMipChain: s.ambientOcclusionDepthMipChain,
+  ambientOcclusionSpecularMode: s.ambientOcclusionSpecularMode.name,
+  screenSpaceReflectionsEnabled: s.screenSpaceReflectionsEnabled,
+  screenSpaceReflectionsIntensity: s.screenSpaceReflectionsIntensity,
+  screenSpaceReflectionsMaxDistance: s.screenSpaceReflectionsMaxDistance,
+  screenSpaceReflectionsThickness: s.screenSpaceReflectionsThickness,
+  screenSpaceReflectionsStride: s.screenSpaceReflectionsStride,
+  screenSpaceReflectionsMaxSteps: s.screenSpaceReflectionsMaxSteps,
+  screenSpaceReflectionsBlur: s.screenSpaceReflectionsBlur,
+  screenSpaceReflectionsDistanceFadeStart:
+      s.screenSpaceReflectionsDistanceFadeStart,
+  screenSpaceReflectionsResolutionScale:
+      s.screenSpaceReflectionsResolutionScale,
+  globalIlluminationEnabled: s.globalIlluminationEnabled,
+  globalIlluminationVolumeMode: s.globalIlluminationVolumeMode.name,
+  globalIlluminationResolution: s.globalIlluminationResolution.clone(),
+  globalIlluminationExtents: s.globalIlluminationExtents.clone(),
+  globalIlluminationIntensity: s.globalIlluminationIntensity,
+  globalIlluminationHysteresis: s.globalIlluminationHysteresis,
+  globalIlluminationShadowBias: s.globalIlluminationShadowBias,
+  globalIlluminationVisibility: s.globalIlluminationVisibility,
+  globalIlluminationVisibilityBias: s.globalIlluminationVisibilityBias,
+  globalIlluminationProbeUpdateBudget: s.globalIlluminationProbeUpdateBudget,
+  globalIlluminationInjectionResolution:
+      s.globalIlluminationInjectionResolution.name,
+  globalIlluminationFireflyClamp: s.globalIlluminationFireflyClamp,
+  globalIlluminationEmissiveBoost: s.globalIlluminationEmissiveBoost,
+  globalIlluminationUpdateWhenIdleOnly: s.globalIlluminationUpdateWhenIdleOnly,
+  globalIlluminationBakeOnly: s.globalIlluminationBakeOnly,
+  fogEnabled: s.fogEnabled,
+  fogMode: s.fogMode.name,
+  fogColor: s.fogColor.clone(),
+  fogSkyColorInfluence: s.fogSkyColorInfluence,
+  fogDensity: s.fogDensity,
+  fogStart: s.fogStart,
+  fogEnd: s.fogEnd,
+  fogMaxOpacity: s.fogMaxOpacity,
+  fogCutoffDistance: s.fogCutoffDistance,
+  fogHeight: s.fogHeight,
+  fogHeightFalloff: s.fogHeightFalloff,
+  fogSunInScatter: s.fogSunInScatter,
+  fogSunInScatterExponent: s.fogSunInScatterExponent,
+  godRaysEnabled: s.godRaysEnabled,
+  godRaysIntensity: s.godRaysIntensity,
+  godRaysDensity: s.godRaysDensity,
+  godRaysAnisotropy: s.godRaysAnisotropy,
+  godRaysStepCount: s.godRaysStepCount,
+  godRaysMaxDistance: s.godRaysMaxDistance,
+  godRaysJitter: s.godRaysJitter,
+  godRaysColor: s.godRaysColor.clone(),
+  depthOfFieldEnabled: s.depthOfFieldEnabled,
+  depthOfFieldFocusDistance: s.depthOfFieldFocusDistance,
+  depthOfFieldFStop: s.depthOfFieldFStop,
+  depthOfFieldFocalLength: s.depthOfFieldFocalLength,
+  depthOfFieldSensorHeight: s.depthOfFieldSensorHeight,
+  depthOfFieldBlurScale: s.depthOfFieldBlurScale,
+  depthOfFieldMaxForegroundBlur: s.depthOfFieldMaxForegroundBlur,
+  depthOfFieldMaxBackgroundBlur: s.depthOfFieldMaxBackgroundBlur,
+  depthOfFieldBladeCount: s.depthOfFieldBladeCount,
+  depthOfFieldBladeRotation: s.depthOfFieldBladeRotation,
+  depthOfFieldBladeCurvature: s.depthOfFieldBladeCurvature,
+  depthOfFieldQuality: s.depthOfFieldQuality.name,
+  autoExposureEnabled: s.autoExposureEnabled,
+  autoExposureStrength: s.autoExposureStrength,
+  autoExposureCompensation: s.autoExposureCompensation,
+  autoExposureMinEv: s.autoExposureMinEv,
+  autoExposureMaxEv: s.autoExposureMaxEv,
+  autoExposureSpeedUp: s.autoExposureSpeedUp,
+  autoExposureSpeedDown: s.autoExposureSpeedDown,
+  temporalAntiAliasingMinimumCurrentWeight:
+      s.temporalAntiAliasingMinimumCurrentWeight,
+  temporalAntiAliasingVarianceGamma: s.temporalAntiAliasingVarianceGamma,
+  temporalAntiAliasingSharpness: s.temporalAntiAliasingSharpness,
+  temporalAntiAliasingJitterSequenceLength:
+      s.temporalAntiAliasingJitterSequenceLength,
+  temporalAntiAliasingJitterScale: s.temporalAntiAliasingJitterScale,
+  temporalAntiAliasingObjectMotion: s.temporalAntiAliasingObjectMotion,
+  temporalAntiAliasingSkinnedMotion: s.temporalAntiAliasingSkinnedMotion,
+  smaaThreshold: s.smaaThreshold,
+  smaaMaxSearchSteps: s.smaaMaxSearchSteps,
+  smaaMaxDiagonalSearchSteps: s.smaaMaxDiagonalSearchSteps,
+  smaaCornerRounding: s.smaaCornerRounding,
+);
 
 /// The stage's global environment resource, creating and linking a studio
 /// default when the stage references none, so the look always has a resource
@@ -470,6 +874,8 @@ Future<EnvironmentMap?> _buildEnvironment(
       environment = EnvironmentMap.studio();
     case EmptyEnvironment():
       environment = EnvironmentMap.empty();
+    case ConstantEnvironment(:final color):
+      environment = EnvironmentMap.constantDiffuse(color);
     case PayloadEnvironment(:final payload):
       final chunk = payloadLookup?.call(payload);
       final bytes = chunk?.bytes;
@@ -529,12 +935,17 @@ Map<String, Object> _encodeEnvironment(EnvironmentSpec spec) => switch (spec) {
     'type': 'payload',
     'payload': payload.toToken(),
   },
+  ConstantEnvironment(:final color) => {
+    'type': 'constant',
+    'color': [color.x, color.y, color.z],
+  },
   EmptyEnvironment() => {'type': 'empty'},
 };
 
 Future<SkySource?> _realizeSkySource(
   SkySourceSpec spec,
   AssetBundle? bundle,
+  FmatSkyLoader? fmatSkyLoader,
 ) async {
   switch (spec) {
     case EnvironmentSkySpec(:final blurriness):
@@ -563,7 +974,11 @@ Future<SkySource?> _realizeSkySource(
       );
     case FmatSkySpec s:
       try {
-        final sky = await loadFmatSky(s.asset.key, bundle: bundle);
+        // Prefer the disk loader (the editor compiles the source on demand);
+        // fall back to the DataAssets registry for in-bundle skies.
+        final sky =
+            await fmatSkyLoader?.call(s.asset) ??
+            await loadFmatSky(s.asset.key, bundle: bundle);
         applyFmatParameterOverrides(sky.parameters, s.properties);
         return sky;
       } catch (e) {
@@ -590,9 +1005,7 @@ SkySourceSpec? _serializeSkySource(SkySource source) {
     // resource pool to reference and are skipped with a warning.
     return FmatSkySpec(
       AssetRef(sourcePath),
-      properties: serializeFmatParameterOverrides(
-        source.parameters.assignedValues,
-      ),
+      properties: serializeFmatParameterOverrides(source.parameters),
     );
   }
   if (source is GradientSkySource) {
@@ -628,6 +1041,63 @@ SkySourceSpec? _serializeSkySource(SkySource source) {
   );
   return null;
 }
+
+SunLight _realizeSunLight(SunSky source, SunLightSpec spec) {
+  final sun = SunLight(source);
+  _applySunLightSpec(sun, spec);
+  return sun;
+}
+
+void _applySunLightSpec(SunLight sun, SunLightSpec spec) {
+  sun
+    ..castsShadow = spec.castsShadow
+    ..intensityScale = spec.intensityScale
+    ..priority = spec.priority
+    ..cacheStaticShadows = spec.cacheStaticShadows
+    ..shadowSoftness = spec.shadowSoftness
+    ..shadowMaxDistance = spec.shadowMaxDistance
+    ..shadowCascadeCount = spec.shadowCascadeCount
+    ..shadowMapResolution = spec.shadowMapResolution
+    ..shadowDepthBias = spec.shadowDepthBias
+    ..shadowNormalBias = spec.shadowNormalBias
+    ..shadowFadeRange = spec.shadowFadeRange
+    ..shadowCascadeSplitLambda = spec.shadowCascadeSplitLambda
+    ..shadowAmbientStrength = spec.shadowAmbientStrength
+    ..contactShadows = spec.contactShadows
+    ..contactShadowDistance = spec.contactShadowDistance
+    ..angularRadius = spec.angularRadius
+    ..shadowFilter = _byName(
+      DirectionalShadowFilter.values,
+      spec.shadowFilter,
+      DirectionalShadowFilter.rotatedPoisson,
+    )
+    ..shadowCasterFaces = _byName(
+      ShadowCasterFaces.values,
+      spec.shadowCasterFaces,
+      ShadowCasterFaces.front,
+    );
+}
+
+SunLightSpec _serializeSunLight(SunLight sun) => SunLightSpec(
+  castsShadow: sun.castsShadow,
+  intensityScale: sun.intensityScale,
+  priority: sun.priority,
+  cacheStaticShadows: sun.cacheStaticShadows,
+  shadowSoftness: sun.shadowSoftness,
+  shadowMaxDistance: sun.shadowMaxDistance,
+  shadowCascadeCount: sun.shadowCascadeCount,
+  shadowMapResolution: sun.shadowMapResolution,
+  shadowDepthBias: sun.shadowDepthBias,
+  shadowNormalBias: sun.shadowNormalBias,
+  shadowFadeRange: sun.shadowFadeRange,
+  shadowCascadeSplitLambda: sun.shadowCascadeSplitLambda,
+  shadowAmbientStrength: sun.shadowAmbientStrength,
+  shadowFilter: sun.shadowFilter.name,
+  contactShadows: sun.contactShadows,
+  contactShadowDistance: sun.contactShadowDistance,
+  angularRadius: sun.angularRadius,
+  shadowCasterFaces: sun.shadowCasterFaces.name,
+);
 
 ToneMappingMode _toneMapping(String name) {
   try {

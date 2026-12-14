@@ -16,21 +16,27 @@ import 'package:flutter_scene/src/components/camera_component.dart';
 import 'package:flutter_scene/src/components/component.dart';
 import 'package:flutter_scene/src/components/directional_light_component.dart';
 import 'package:flutter_scene/src/components/environment_volume_component.dart';
+import 'package:flutter_scene/src/components/irradiance_volume_component.dart';
 import 'package:flutter_scene/src/components/materials_variants_component.dart';
 import 'package:flutter_scene/src/components/mesh_component.dart';
 import 'package:flutter_scene/src/fscene/realize/node_identity.dart';
 import 'package:flutter_scene/src/components/point_light_component.dart';
+import 'package:flutter_scene/src/components/rect_area_light_component.dart';
+import 'package:flutter_scene/src/components/reflection_probe_component.dart';
 import 'package:flutter_scene/src/components/spot_light_component.dart';
 import 'package:flutter_scene/src/environment_settings.dart';
 import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/views.dart';
 import 'package:flutter_scene/src/render_texture.dart';
 import 'package:flutter_scene/src/fscene/realize/audio_codecs.dart';
+import 'package:flutter_scene/src/fscene/realize/physics_codecs.dart';
 import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
 import 'package:flutter_scene/src/fscene/realize/component_schema.dart';
+import 'package:flutter_scene/src/fscene/realize/declarative_codec.dart';
 import 'package:flutter_scene/src/fscene/realize/particle_emitter_codec.dart';
-import 'package:flutter_scene/src/fscene/realize/property_read.dart';
+import 'package:flutter_scene/src/fscene/realize/render_extras_codecs.dart';
 import 'package:flutter_scene/src/fscene/realize/resource_copy.dart';
+import 'package:flutter_scene/src/fscene/realize/ui_codecs.dart';
 import 'package:flutter_scene/src/fscene/realize/resource_origin.dart';
 import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/mesh.dart';
@@ -39,134 +45,157 @@ import 'package:flutter_scene/src/mesh.dart';
 /// light, camera) into [registry].
 void registerBuiltinComponentCodecs(FsceneComponentRegistry registry) {
   registry
-    // Registered before the mesh codec so serialize claims a particle emitter
-    // (which subclasses the mesh component) before the mesh codec sees it.
+    // Registered before the mesh codec so serialize claims a particle
+    // emitter, trail, LOD, or splat component (all subclass the mesh
+    // component) before the mesh codec sees it.
     ..register(ParticleEmitterCodec())
+    ..register(MeshParticleEmitterCodec())
+    ..register(TrailCodec())
+    ..register(LodCodec())
+    ..register(SplatCodec())
+    // TODO(instanced-mesh-codec): InstancedMeshComponent stays code-driven
+    // (its bulk instance arrays have no document form yet); add a codec once
+    // instance data can ride payloads.
     ..register(MeshCodec())
     ..register(MaterialsVariantsCodec())
     ..register(DirectionalLightCodec())
     ..register(PointLightCodec())
+    ..register(RectAreaLightCodec())
+    ..register(ReflectionProbeCodec())
     ..register(SpotLightCodec())
     ..register(CameraCodec())
     ..register(EnvironmentVolumeCodec())
+    ..register(IrradianceVolumeCodec())
+    ..register(WidgetCodec())
+    ..register(SemanticsCodec())
     ..register(AudioSourceCodec())
-    ..register(AudioListenerCodec());
+    ..register(AudioListenerCodec())
+    ..register(AudioEngineCodec());
+  registerPhysicsComponentCodecs(registry);
 }
 
-// The environment resource each realized volume came from, so serialize can
-// recover the reference (the live component holds only the realized settings).
-final Expando<LocalId> _volumeEnvironmentId = Expando(
-  'environment volume source resource',
-);
-
 /// Codec for [EnvironmentVolumeComponent]. Realizes the look from a referenced
-/// [EnvironmentResource] (preloaded by the resource realizer) and the region
-/// from the local-space shape fields; the node transform places it.
-class EnvironmentVolumeCodec extends ComponentCodec {
+/// [EnvironmentResource] (preloaded by the resource realizer, which stamps the
+/// realized settings with their origin so serialize can recover the
+/// reference) and the region from the local-space shape fields; the node
+/// transform places it.
+class EnvironmentVolumeCodec
+    extends DeclarativeComponentCodec<EnvironmentVolumeComponent> {
   @override
   String get type => 'environmentVolume';
 
-  static final List<ComponentPropertyDef> _schema = [
-    ComponentPropertyDef(
+  // The teal the editor's old hard-coded volume overlay used, solid for the
+  // region and faint for the blend shell.
+  static const _regionColor = GizmoColor(0.204, 0.839, 0.784);
+  static const _blendColor = GizmoColor(0.204, 0.839, 0.784, 0.33);
+
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'environment',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(),
+      GizmoWireBox(
+        halfExtentsBind: 'extents',
+        color: _regionColor,
+        when: GizmoCondition('shape', 'box'),
+      ),
+      GizmoWireBox(
+        halfExtentsBind: 'extents',
+        inflate: GizmoScalar.bind('blendDistance'),
+        color: _blendColor,
+        when: GizmoCondition('shape', 'box'),
+      ),
+      GizmoWireSphere(
+        radius: GizmoScalar.bind('radius'),
+        color: _regionColor,
+        when: GizmoCondition('shape', 'sphere'),
+      ),
+      GizmoWireSphere(
+        radius: GizmoScalar.bind('radius'),
+        inflate: GizmoScalar.bind('blendDistance'),
+        color: _blendColor,
+        when: GizmoCondition('shape', 'sphere'),
+      ),
+    ]),
+  );
+
+  @override
+  List<ComponentField<EnvironmentVolumeComponent>> get fields => [
+    ComponentField.resourceRef(
       'environment',
-      ComponentPropertyKind.resourceRef,
-      null,
-      doc: 'The environment resource this volume blends toward.',
       resourceKind: 'environment',
+      doc: 'The environment resource this volume blends toward.',
+      get: (c, _) => resourceOrigin(c.settings)?.resourceId,
+      set: (c, id, context) {
+        final settings = context.resources?.environment(id);
+        if (settings != null) c.settings = settings;
+      },
     ),
-    ComponentPropertyDef(
+    ComponentField.enumString(
       'shape',
-      ComponentPropertyKind.string,
-      const StringValue('box'),
+      values: EnvironmentVolumeShape.values,
+      defaultValue: EnvironmentVolumeShape.box,
       doc: 'Region shape.',
-      options: const ['box', 'sphere'],
+      get: (c) => c.shape,
+      set: (c, v) => c.shape = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.vec3(
       'extents',
-      ComponentPropertyKind.vec3,
-      Vec3Value(Vector3.all(5)),
+      defaultValue: () => Vector3.all(5),
       doc: 'Box half-size in the node\'s local space.',
+      get: (c) => c.extents,
+      set: (c, v) => c.extents = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'radius',
-      ComponentPropertyKind.number,
-      const DoubleValue(5.0),
+      defaultValue: 5.0,
       doc: 'Sphere radius in the node\'s local space.',
-      min: 0,
+      constraints: const [Range.nonNegative()],
+      get: (c) => c.radius,
+      set: (c, v) => c.radius = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'blendDistance',
-      ComponentPropertyKind.number,
-      const DoubleValue(1.0),
+      defaultValue: 1.0,
       doc: 'Local-space fade band outside the region.',
-      min: 0,
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.blendDistance,
+      set: (c, v) => c.blendDistance = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'priority',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.0),
+      defaultValue: 0.0,
       doc: 'Blend order; higher applies on top.',
+      get: (c) => c.priority,
+      set: (c, v) => c.priority = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'weight',
-      ComponentPropertyKind.number,
-      const DoubleValue(1.0),
+      defaultValue: 1.0,
       doc: 'Master contribution scale.',
-      min: 0,
-      max: 1,
+      constraints: const [Range(0, 1), SoftRange(0, 1)],
+      get: (c) => c.weight,
+      set: (c, v) => c.weight = v,
     ),
   ];
 
   @override
-  List<ComponentPropertyDef> get propertySchema => _schema;
-
-  @override
-  bool claims(Component component) => component is EnvironmentVolumeComponent;
-
-  @override
-  Component realize(ComponentSpec spec, RealizeContext context) {
-    final p = spec.properties;
-    final envProp = p['environment'];
-    final envId = envProp is ResourceRefValue ? envProp.id : null;
-    final settings =
-        (envId == null ? null : context.resources?.environment(envId)) ??
-        EnvironmentSettings();
-    final shape = readString(p, 'shape', stringDefault('shape')) == 'sphere'
-        ? EnvironmentVolumeShape.sphere
-        : EnvironmentVolumeShape.box;
-    final component = EnvironmentVolumeComponent(
-      settings: settings,
-      shape: shape,
-      extents: readVec3(p, 'extents', vec3Default('extents')),
-      radius: readDouble(p, 'radius', numberDefault('radius')),
-      blendDistance: readDouble(
-        p,
-        'blendDistance',
-        numberDefault('blendDistance'),
-      ),
-      priority: readDouble(p, 'priority', numberDefault('priority')),
-      weight: readDouble(p, 'weight', numberDefault('weight')),
-    );
-    if (envId != null) _volumeEnvironmentId[component] = envId;
-    return component;
-  }
-
-  @override
-  ComponentSpec? serialize(Component component, SerializeContext context) {
-    if (component is! EnvironmentVolumeComponent) return null;
-    final envId = _volumeEnvironmentId[component];
-    return ComponentSpec(
-      type,
-      properties: {
-        if (envId != null) 'environment': ResourceRefValue(envId),
-        'shape': StringValue(component.shape.name),
-        'extents': Vec3Value(component.extents.clone()),
-        'radius': DoubleValue(component.radius),
-        'blendDistance': DoubleValue(component.blendDistance),
-        'priority': DoubleValue(component.priority),
-        'weight': DoubleValue(component.weight),
-      },
-    );
+  EnvironmentVolumeComponent create(PropertyReader props) {
+    final envId = props.resourceId('environment');
+    var settings = envId == null
+        ? null
+        : props.context.resources?.environment(envId);
+    if (settings == null) {
+      settings = EnvironmentSettings();
+      if (envId != null) {
+        // Keep the authored reference on the fallback so a save made while
+        // the resource is unavailable does not drop it.
+        tagResourceOrigin(settings, props.context.document, envId);
+      }
+    }
+    return EnvironmentVolumeComponent(settings: settings);
   }
 }
 
@@ -181,25 +210,57 @@ class MeshCodec extends ComponentCodec {
   @override
   String get type => 'mesh';
 
-  // The single-primitive form. The multi-primitive `primitives` list is not yet
-  // schema-described; editing it stays a TODO(mesh-multiprimitive).
+  // The single-primitive form, plus the multi-primitive `primitives` list
+  // described as a list of {geometry, material} pairs.
   @override
   List<ComponentPropertyDef> get propertySchema => const [
     ComponentPropertyDef(
       'geometry',
       ComponentPropertyKind.resourceRef,
-      null,
       doc: 'The geometry resource this mesh draws.',
       resourceKind: 'geometry',
     ),
     ComponentPropertyDef(
       'material',
       ComponentPropertyKind.resourceRef,
-      null,
       doc: 'The material the geometry is drawn with.',
       resourceKind: 'material',
     ),
+    ComponentPropertyDef(
+      'primitives',
+      ComponentPropertyKind.list,
+      doc:
+          'Geometry/material pairs for a multi-primitive mesh (replaces the '
+          'single geometry/material form when present).',
+      itemDef: ComponentPropertyDef(
+        'primitive',
+        ComponentPropertyKind.object,
+        objectFields: [
+          ComponentPropertyDef(
+            'geometry',
+            ComponentPropertyKind.resourceRef,
+            resourceKind: 'geometry',
+          ),
+          ComponentPropertyDef(
+            'material',
+            ComponentPropertyKind.resourceRef,
+            resourceKind: 'material',
+          ),
+        ],
+      ),
+    ),
+    ComponentPropertyDef(
+      'morphWeights',
+      ComponentPropertyKind.list,
+      doc:
+          'Per-instance morph target weights overriding the geometry '
+          'defaults, in target order.',
+      itemDef: ComponentPropertyDef('weight', ComponentPropertyKind.number),
+    ),
   ];
+
+  @override
+  Type get componentType => MeshComponent;
 
   @override
   bool claims(Component component) => component is MeshComponent;
@@ -216,7 +277,10 @@ class MeshCodec extends ComponentCodec {
       debugPrint('fscene: mesh component has no geometry/material references');
       return null;
     }
-    return MeshComponent(
+    // TODO(fscene): serialize MeshPrimitive.visible/castsShadow (property
+    // defs above, plus the write side in serialize()). Every realized
+    // primitive keeps the field defaults for now.
+    final component = MeshComponent(
       Mesh.primitives(
         primitives: [
           for (final (geometryId, materialId) in pairs)
@@ -227,6 +291,14 @@ class MeshCodec extends ComponentCodec {
         ],
       ),
     );
+    final weights = spec.properties['morphWeights'];
+    if (weights is ListValue) {
+      component.initialMorphWeights = [
+        for (final value in weights.values)
+          if (value is DoubleValue) value.value,
+      ];
+    }
+    return component;
   }
 
   @override
@@ -246,12 +318,14 @@ class MeshCodec extends ComponentCodec {
       pairs.add((geometryId, materialId));
     }
     if (pairs.isEmpty) return null;
+    final weights = _serializedMorphWeights(component);
     if (pairs.length == 1) {
       return ComponentSpec(
         type,
         properties: {
           'geometry': ResourceRefValue(pairs.first.$1),
           'material': ResourceRefValue(pairs.first.$2),
+          if (weights != null) 'morphWeights': weights,
         },
       );
     }
@@ -265,6 +339,7 @@ class MeshCodec extends ComponentCodec {
               'material': ResourceRefValue(materialId),
             }),
         ]),
+        if (weights != null) 'morphWeights': weights,
       },
     );
   }
@@ -294,6 +369,22 @@ class MeshCodec extends ComponentCodec {
       return (geometry.id, material.id);
     }
     return null;
+  }
+
+  // The owning node's live morph weights, when they differ from the
+  // geometry's defaults; null keeps the component free of the property.
+  ListValue? _serializedMorphWeights(MeshComponent component) {
+    if (!component.isAttached) return null;
+    final node = component.node;
+    final live = node.internalMorphWeights;
+    final defaults = node.mesh?.morphTargets?.defaultWeights;
+    if (live == null || defaults == null) return null;
+    var differs = live.length != defaults.length;
+    for (var i = 0; !differs && i < live.length; i++) {
+      differs = live[i] != defaults[i];
+    }
+    if (!differs) return null;
+    return ListValue([for (final w in live) DoubleValue(w)]);
   }
 
   // Serializes a live geometry or material into the destination document.
@@ -383,19 +474,27 @@ class MeshCodec extends ComponentCodec {
             context.document.newId(),
             type: 'fmat',
             asset: AssetRef(sourcePath),
-            properties: serializeFmatParameterOverrides(
-              m.parameters.assignedValues,
-              resolveTexture: (texture) => _serializeTexture(texture, context),
-            ),
+            properties: {
+              ...serializeFmatParameterOverrides(
+                m.parameters,
+                resolveTexture: (texture) =>
+                    _serializeTexture(texture, context),
+              ),
+              if (m.depthBias != 0) 'depthBias': DoubleValue(m.depthBias),
+              if (m.depthLayer != m.declaredDepthLayer)
+                'depthLayer': IntValue(m.depthLayer),
+            },
           ),
         )
         .id;
   }
 
   LocalId? _serializePbr(PhysicallyBasedMaterial m, SerializeContext context) {
+    final physical = m.hasPhysicalConfiguration;
     final properties = <String, PropertyValue>{
       'baseColor': _color(m.baseColorFactor),
       'emissive': _color(m.emissiveFactor),
+      'emissiveStrength': DoubleValue(m.emissiveStrength),
       'metallic': DoubleValue(m.metallicFactor),
       'roughness': DoubleValue(m.roughnessFactor),
       'occlusionStrength': DoubleValue(m.occlusionStrength),
@@ -403,12 +502,49 @@ class MeshCodec extends ComponentCodec {
       'doubleSided': BoolValue(m.doubleSided),
       'alphaMode': StringValue(m.alphaMode.name),
       'alphaCutoff': DoubleValue(m.alphaCutoff),
+      if (m.depthBias != 0) 'depthBias': DoubleValue(m.depthBias),
+      if (m.depthLayer != 0) 'depthLayer': IntValue(m.depthLayer),
+      if (physical) ...{
+        'specular': DoubleValue(m.specular),
+        'specularColor': _color(m.specularColor),
+        'ior': DoubleValue(m.ior),
+        'clearcoat': DoubleValue(m.clearcoat),
+        'clearcoatRoughness': DoubleValue(m.clearcoatRoughness),
+        'clearcoatNormalScale': Vec2Value(m.clearcoatNormalScale.clone()),
+        'sheenColor': _color(m.sheenColor),
+        'sheenRoughness': DoubleValue(m.sheenRoughness),
+        'transmission': DoubleValue(m.transmission),
+        'diffuseTransmission': DoubleValue(m.diffuseTransmission),
+        'diffuseTransmissionColor': _color(m.diffuseTransmissionColor),
+        'thickness': DoubleValue(m.thickness),
+        // Infinity (no attenuation) cannot encode; absent means infinity.
+        if (m.attenuationDistance.isFinite)
+          'attenuationDistance': DoubleValue(m.attenuationDistance),
+        'attenuationColor': _color(m.attenuationColor),
+        'dispersion': DoubleValue(m.dispersion),
+        'iridescence': DoubleValue(m.iridescence),
+        'iridescenceIor': DoubleValue(m.iridescenceIor),
+        'iridescenceThicknessMinimum': DoubleValue(
+          m.iridescenceThicknessMinimum,
+        ),
+        'iridescenceThicknessMaximum': DoubleValue(
+          m.iridescenceThicknessMaximum,
+        ),
+        'anisotropy': DoubleValue(m.anisotropy),
+        'anisotropyRotation': DoubleValue(m.anisotropyRotation),
+      },
     };
     _textureProperty(
       properties,
       'baseColorTexture',
       m.baseColorTextureSource,
       context,
+    );
+    _textureTransformProperty(
+      properties,
+      'baseColorTextureTransform',
+      m.baseColorTextureTransform,
+      m.baseColorTextureTexCoord,
     );
     _textureProperty(
       properties,
@@ -416,11 +552,23 @@ class MeshCodec extends ComponentCodec {
       m.metallicRoughnessTextureSource,
       context,
     );
+    _textureTransformProperty(
+      properties,
+      'metallicRoughnessTextureTransform',
+      m.metallicRoughnessTextureTransform,
+      m.metallicRoughnessTextureTexCoord,
+    );
     _textureProperty(
       properties,
       'normalTexture',
       m.normalTextureSource,
       context,
+    );
+    _textureTransformProperty(
+      properties,
+      'normalTextureTransform',
+      m.normalTextureTransform,
+      m.normalTextureTexCoord,
     );
     _textureProperty(
       properties,
@@ -428,33 +576,186 @@ class MeshCodec extends ComponentCodec {
       m.occlusionTextureSource,
       context,
     );
+    _textureTransformProperty(
+      properties,
+      'occlusionTextureTransform',
+      m.occlusionTextureTransform,
+      m.occlusionTextureTexCoord,
+    );
     _textureProperty(
       properties,
       'emissiveTexture',
       m.emissiveTextureSource,
       context,
     );
+    _textureTransformProperty(
+      properties,
+      'emissiveTextureTransform',
+      m.emissiveTextureTransform,
+      m.emissiveTextureTexCoord,
+    );
+    if (physical) {
+      _physicalTextureProperty(
+        properties,
+        'specularTexture',
+        m.specularTexture,
+        m.specularTextureTransform,
+        m.specularTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'specularColorTexture',
+        m.specularColorTexture,
+        m.specularColorTextureTransform,
+        m.specularColorTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'clearcoatTexture',
+        m.clearcoatTexture,
+        m.clearcoatTextureTransform,
+        m.clearcoatTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'clearcoatRoughnessTexture',
+        m.clearcoatRoughnessTexture,
+        m.clearcoatRoughnessTextureTransform,
+        m.clearcoatRoughnessTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'clearcoatNormalTexture',
+        m.clearcoatNormalTexture,
+        m.clearcoatNormalTextureTransform,
+        m.clearcoatNormalTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'sheenColorTexture',
+        m.sheenColorTexture,
+        m.sheenColorTextureTransform,
+        m.sheenColorTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'sheenRoughnessTexture',
+        m.sheenRoughnessTexture,
+        m.sheenRoughnessTextureTransform,
+        m.sheenRoughnessTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'transmissionTexture',
+        m.transmissionTexture,
+        m.transmissionTextureTransform,
+        m.transmissionTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'diffuseTransmissionTexture',
+        m.diffuseTransmissionTexture,
+        m.diffuseTransmissionTextureTransform,
+        m.diffuseTransmissionTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'diffuseTransmissionColorTexture',
+        m.diffuseTransmissionColorTexture,
+        m.diffuseTransmissionColorTextureTransform,
+        m.diffuseTransmissionColorTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'thicknessTexture',
+        m.thicknessTexture,
+        m.thicknessTextureTransform,
+        m.thicknessTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'iridescenceTexture',
+        m.iridescenceTexture,
+        m.iridescenceTextureTransform,
+        m.iridescenceTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'iridescenceThicknessTexture',
+        m.iridescenceThicknessTexture,
+        m.iridescenceThicknessTextureTransform,
+        m.iridescenceThicknessTextureTexCoord,
+        context,
+      );
+      _physicalTextureProperty(
+        properties,
+        'anisotropyTexture',
+        m.anisotropyTexture,
+        m.anisotropyTextureTransform,
+        m.anisotropyTextureTexCoord,
+        context,
+      );
+    }
     return context.document
         .addResource(
           MaterialResource(
             context.document.newId(),
-            type: 'physicallyBased',
+            type: physical ? 'physical' : 'physicallyBased',
+            name: m.name,
             properties: properties,
           ),
         )
         .id;
   }
 
+  void _physicalTextureProperty(
+    Map<String, PropertyValue> properties,
+    String key,
+    Object? source,
+    TextureTransform transform,
+    int texCoord,
+    SerializeContext context,
+  ) {
+    _textureProperty(properties, key, source, context);
+    _textureTransformProperty(
+      properties,
+      '${key}Transform',
+      transform,
+      texCoord,
+    );
+  }
+
   LocalId? _serializeUnlit(UnlitMaterial m, SerializeContext context) {
     final properties = <String, PropertyValue>{
       'baseColor': _color(m.baseColorFactor),
       'doubleSided': BoolValue(m.doubleSided),
+      if (m.depthBias != 0) 'depthBias': DoubleValue(m.depthBias),
+      if (m.depthLayer != 0) 'depthLayer': IntValue(m.depthLayer),
+      if (m.displayReferred) 'displayReferred': BoolValue(true),
     };
     _textureProperty(
       properties,
       'baseColorTexture',
       m.baseColorTextureSource,
       context,
+    );
+    _textureTransformProperty(
+      properties,
+      'baseColorTextureTransform',
+      m.baseColorTextureTransform,
+      m.baseColorTextureTexCoord,
     );
     return context.document
         .addResource(
@@ -468,6 +769,21 @@ class MeshCodec extends ComponentCodec {
   }
 
   ColorValue _color(Vector4 v) => ColorValue(v.x, v.y, v.z, v.w);
+
+  void _textureTransformProperty(
+    Map<String, PropertyValue> properties,
+    String key,
+    TextureTransform transform,
+    int texCoord,
+  ) {
+    if (transform.isIdentity && texCoord == 0) return;
+    properties[key] = MapValue({
+      'offset': Vec2Value(transform.offset.clone()),
+      'scale': Vec2Value(transform.scale.clone()),
+      'rotation': DoubleValue(transform.rotation),
+      'texCoord': IntValue(texCoord.clamp(0, 1)),
+    });
+  }
 
   // [source] is the slot's raw value: a gpu.Texture, a live RenderTexture
   // (serialized from its live state by id), or null.
@@ -505,391 +821,826 @@ class MeshCodec extends ComponentCodec {
   }
 }
 
-/// Codec for [DirectionalLightComponent]: serializes the light's parameters,
-/// including its local direction (the node transform orients it at render
-/// time).
-class DirectionalLightCodec extends ComponentCodec {
+/// Codec for [DirectionalLightComponent]. The owning node's rotation aims the
+/// light along native local +Z, or along a serialized `localDirection` for
+/// components created with [DirectionalLightComponent.aimed].
+class DirectionalLightCodec
+    extends DeclarativeComponentCodec<DirectionalLightComponent> {
   @override
   String get type => 'directionalLight';
 
-  // Declared in serialize order so the derived serialize matches the format's
-  // existing key order (byte-stable round-trips). Defaults are the single source
-  // for realize's fallbacks.
-  static final List<ComponentPropertyDef> _schema = [
-    ComponentPropertyDef(
-      'direction',
-      ComponentPropertyKind.vec3,
-      Vec3Value(Vector3(-0.3, -1.0, -0.2)),
-      doc: 'Light direction in the node\'s local space.',
-      read: (c) =>
-          Vec3Value((c as DirectionalLightComponent).light.direction.clone()),
-    ),
-    ComponentPropertyDef(
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'light-sun',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(color: GizmoColor.bind('color')),
+      // Travel direction; the node's rotation aims the light along local +Z.
+      // TODO(gizmo-aimed): a code-constructed .aimed light travels along
+      // localDirection instead; bind it once optional binds exist.
+      GizmoArrow(length: GizmoScalar(1.4)),
+      // Eight sun rays in the local XY plane, behind the arrow.
+      GizmoLines([
+        0.30, 0, 0, 0.50, 0, 0, //
+        0.21, 0.21, 0, 0.35, 0.35, 0, //
+        0, 0.30, 0, 0, 0.50, 0, //
+        -0.21, 0.21, 0, -0.35, 0.35, 0, //
+        -0.30, 0, 0, -0.50, 0, 0, //
+        -0.21, -0.21, 0, -0.35, -0.35, 0, //
+        0, -0.30, 0, 0, -0.50, 0, //
+        0.21, -0.21, 0, 0.35, -0.35, 0,
+      ], visibility: GizmoVisibility.selected),
+    ]),
+  );
+
+  // Declared in serialize order so serialization matches the format's
+  // existing key order. Defaults are the single source for realize fallbacks.
+  @override
+  List<ComponentField<DirectionalLightComponent>> get fields => [
+    ComponentField.vec3(
       'color',
-      ComponentPropertyKind.vec3,
-      Vec3Value(Vector3(1, 1, 1)),
+      defaultValue: () => Vector3(1, 1, 1),
       doc: 'Linear RGB light color.',
-      read: (c) =>
-          Vec3Value((c as DirectionalLightComponent).light.color.clone()),
+      constraints: const [RgbColor()],
+      get: (c) => c.light.color,
+      set: (c, v) => c.light.color = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'intensity',
-      ComponentPropertyKind.number,
-      const DoubleValue(3.0),
+      defaultValue: 3.0,
       doc: 'Light brightness.',
-      min: 0,
-      read: (c) =>
-          DoubleValue((c as DirectionalLightComponent).light.intensity),
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.light.intensity,
+      set: (c, v) => c.light.intensity = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.integer(
+      'priority',
+      defaultValue: 0,
+      doc: 'Priority for primary directional-light features.',
+      get: (c) => c.light.priority,
+      set: (c, v) => c.light.priority = v,
+    ),
+    ComponentField.boolean(
       'castsShadow',
-      ComponentPropertyKind.boolean,
-      const BoolValue(false),
+      defaultValue: false,
       doc: 'Whether this light renders a shadow map.',
-      read: (c) =>
-          BoolValue((c as DirectionalLightComponent).light.castsShadow),
+      group: 'Shadows',
+      get: (c) => c.light.castsShadow,
+      set: (c, v) => c.light.castsShadow = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.boolean(
+      'cacheStaticShadows',
+      defaultValue: true,
+      doc: 'Whether static shadow casters are cached between frames.',
+      group: 'Shadows',
+      get: (c) => c.light.cacheStaticShadows,
+      set: (c, v) => c.light.cacheStaticShadows = v,
+    ),
+    ComponentField.number(
       'shadowFadeRange',
-      ComponentPropertyKind.number,
-      const DoubleValue(2.0),
+      defaultValue: 2.0,
       doc: 'Distance over which shadows fade out.',
-      min: 0,
-      read: (c) =>
-          DoubleValue((c as DirectionalLightComponent).light.shadowFadeRange),
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 20)],
+      get: (c) => c.light.shadowFadeRange,
+      set: (c, v) => c.light.shadowFadeRange = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'shadowSoftness',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.08),
+      defaultValue: 0.08,
       doc: 'Shadow edge softness.',
-      min: 0,
-      read: (c) =>
-          DoubleValue((c as DirectionalLightComponent).light.shadowSoftness),
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 0.5)],
+      get: (c) => c.light.shadowSoftness,
+      set: (c, v) => c.light.shadowSoftness = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.integer(
       'shadowCascadeCount',
-      ComponentPropertyKind.integer,
-      const IntValue(4),
+      defaultValue: 4,
       doc: 'Number of shadow cascades.',
-      min: 1,
-      read: (c) =>
-          IntValue((c as DirectionalLightComponent).light.shadowCascadeCount),
+      group: 'Shadows',
+      constraints: const [IntRange(1, 4)],
+      get: (c) => c.light.shadowCascadeCount,
+      set: (c, v) => c.light.shadowCascadeCount = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'shadowMaxDistance',
-      ComponentPropertyKind.number,
-      const DoubleValue(150.0),
+      defaultValue: 150.0,
       doc: 'Far distance shadows are rendered to.',
-      min: 0,
-      read: (c) =>
-          DoubleValue((c as DirectionalLightComponent).light.shadowMaxDistance),
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(10, 500)],
+      get: (c) => c.light.shadowMaxDistance,
+      set: (c, v) => c.light.shadowMaxDistance = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'shadowCascadeSplitLambda',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.6),
+      defaultValue: 0.6,
       doc: 'Blend between uniform and logarithmic cascade splits.',
-      min: 0,
-      max: 1,
-      read: (c) => DoubleValue(
-        (c as DirectionalLightComponent).light.shadowCascadeSplitLambda,
-      ),
+      group: 'Shadows',
+      constraints: const [Range(0, 1), SoftRange(0, 1)],
+      get: (c) => c.light.shadowCascadeSplitLambda,
+      set: (c, v) => c.light.shadowCascadeSplitLambda = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.integer(
       'shadowMapResolution',
-      ComponentPropertyKind.integer,
-      const IntValue(1024),
+      defaultValue: 1024,
       doc: 'Shadow map resolution per cascade, in texels.',
-      min: 1,
-      read: (c) =>
-          IntValue((c as DirectionalLightComponent).light.shadowMapResolution),
+      group: 'Shadows',
+      constraints: const [IntRange(1, null), PowerOfTwo(min: 128, max: 8192)],
+      get: (c) => c.light.shadowMapResolution,
+      set: (c, v) => c.light.shadowMapResolution = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'shadowDepthBias',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.02),
+      defaultValue: 0.02,
       doc: 'Depth bias applied when sampling the shadow map.',
-      read: (c) =>
-          DoubleValue((c as DirectionalLightComponent).light.shadowDepthBias),
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 0.2), Step(0.001)],
+      get: (c) => c.light.shadowDepthBias,
+      set: (c, v) => c.light.shadowDepthBias = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'shadowNormalBias',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.02),
+      defaultValue: 0.02,
       doc: 'Normal bias applied when sampling the shadow map.',
-      read: (c) =>
-          DoubleValue((c as DirectionalLightComponent).light.shadowNormalBias),
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 0.2), Step(0.001)],
+      get: (c) => c.light.shadowNormalBias,
+      set: (c, v) => c.light.shadowNormalBias = v,
+    ),
+    ComponentField.number(
+      'shadowAmbientStrength',
+      defaultValue: 0.0,
+      doc: 'How strongly shadows darken image-based ambient lighting.',
+      group: 'Shadows',
+      constraints: const [Range(0, 1), SoftRange(0, 1)],
+      get: (c) => c.light.shadowAmbientStrength,
+      set: (c, v) => c.light.shadowAmbientStrength = v,
+    ),
+    ComponentField.enumString(
+      'shadowFilter',
+      values: DirectionalShadowFilter.values,
+      defaultValue: DirectionalShadowFilter.rotatedPoisson,
+      doc: 'Shadow-map sampling pattern.',
+      group: 'Shadows',
+      get: (c) => c.light.shadowFilter,
+      set: (c, v) => c.light.shadowFilter = v,
+    ),
+    ComponentField.enumString(
+      'shadowCasterFaces',
+      values: ShadowCasterFaces.values,
+      defaultValue: ShadowCasterFaces.front,
+      doc: 'Caster faces rendered into the shadow map.',
+      group: 'Shadows',
+      get: (c) => c.light.shadowCasterFaces,
+      set: (c, v) => c.light.shadowCasterFaces = v,
+    ),
+    // Constructor-only (DirectionalLightComponent.aimed); absent means the
+    // node's rotation aims the light.
+    ComponentField(
+      const ComponentPropertyDef(
+        'localDirection',
+        ComponentPropertyKind.vec3,
+        doc:
+            'Fixed node-local travel direction for aimed lights; absent '
+            'aims along the node\'s local +Z.',
+      ),
+      read: (c, _) {
+        final direction = c.localDirection;
+        return direction == null ? null : Vec3Value(direction);
+      },
     ),
   ];
 
   @override
-  List<ComponentPropertyDef> get propertySchema => _schema;
-
-  @override
-  bool claims(Component component) => component is DirectionalLightComponent;
-
-  @override
-  Component realize(ComponentSpec spec, RealizeContext context) {
-    final p = spec.properties;
-    return DirectionalLightComponent(
-      DirectionalLight(
-        direction: readVec3(p, 'direction', vec3Default('direction')),
-        color: readVec3(p, 'color', vec3Default('color')),
-        intensity: readDouble(p, 'intensity', numberDefault('intensity')),
-        castsShadow: readBool(p, 'castsShadow', boolDefault('castsShadow')),
-        shadowFadeRange: readDouble(
-          p,
-          'shadowFadeRange',
-          numberDefault('shadowFadeRange'),
-        ),
-        shadowSoftness: readDouble(
-          p,
-          'shadowSoftness',
-          numberDefault('shadowSoftness'),
-        ),
-        shadowCascadeCount: readInt(
-          p,
-          'shadowCascadeCount',
-          intDefault('shadowCascadeCount'),
-        ),
-        shadowMaxDistance: readDouble(
-          p,
-          'shadowMaxDistance',
-          numberDefault('shadowMaxDistance'),
-        ),
-        shadowCascadeSplitLambda: readDouble(
-          p,
-          'shadowCascadeSplitLambda',
-          numberDefault('shadowCascadeSplitLambda'),
-        ),
-        shadowMapResolution: readInt(
-          p,
-          'shadowMapResolution',
-          intDefault('shadowMapResolution'),
-        ),
-        shadowDepthBias: readDouble(
-          p,
-          'shadowDepthBias',
-          numberDefault('shadowDepthBias'),
-        ),
-        shadowNormalBias: readDouble(
-          p,
-          'shadowNormalBias',
-          numberDefault('shadowNormalBias'),
-        ),
-      ),
-    );
+  DirectionalLightComponent create(PropertyReader props) {
+    final aim = props.value('localDirection');
+    final light = DirectionalLight();
+    return aim is Vec3Value
+        ? DirectionalLightComponent.aimed(light, aim.value)
+        : DirectionalLightComponent(light);
   }
 }
 
 /// Codec for [PointLightComponent].
-class PointLightCodec extends ComponentCodec {
+class PointLightCodec extends DeclarativeComponentCodec<PointLightComponent> {
   @override
   String get type => 'pointLight';
 
-  static final List<ComponentPropertyDef> _schema = [
-    ComponentPropertyDef(
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'light-point',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(color: GizmoColor.bind('color')),
+      // Reach sphere; zero range draws the unbounded warning.
+      GizmoWireSphere(
+        radius: GizmoScalar.bind('range'),
+        visibility: GizmoVisibility.selected,
+      ),
+    ]),
+  );
+
+  @override
+  List<ComponentField<PointLightComponent>> get fields => [
+    ComponentField.vec3(
       'color',
-      ComponentPropertyKind.vec3,
-      Vec3Value(Vector3(1, 1, 1)),
+      defaultValue: () => Vector3(1, 1, 1),
       doc: 'Linear RGB light color.',
-      read: (c) => Vec3Value((c as PointLightComponent).light.color.clone()),
+      constraints: const [RgbColor()],
+      get: (c) => c.light.color,
+      set: (c, v) => c.light.color = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'intensity',
-      ComponentPropertyKind.number,
-      const DoubleValue(1.0),
+      defaultValue: 1.0,
       doc: 'Light brightness (radiance at unit distance).',
-      min: 0,
-      read: (c) => DoubleValue((c as PointLightComponent).light.intensity),
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.light.intensity,
+      set: (c, v) => c.light.intensity = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'range',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.0),
+      defaultValue: 0.0,
       doc: 'Distance the light reaches, or 0 for infinite range.',
-      min: 0,
-      read: (c) => DoubleValue((c as PointLightComponent).light.range),
+      constraints: const [Range.nonNegative()],
+      get: (c) => c.light.range,
+      set: (c, v) => c.light.range = v,
+    ),
+    ComponentField.number(
+      'falloffExponent',
+      defaultValue: 2.0,
+      doc: 'Distance falloff exponent.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 4)],
+      get: (c) => c.light.falloffExponent,
+      set: (c, v) => c.light.falloffExponent = v,
+    ),
+    ComponentField.number(
+      'radius',
+      defaultValue: 0.0,
+      doc: 'Emitter radius; glossy reflections widen to its size.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 1)],
+      get: (c) => c.light.radius,
+      set: (c, v) => c.light.radius = v,
+    ),
+    ComponentField.boolean(
+      'castsShadow',
+      defaultValue: false,
+      doc: 'Whether this light renders shadow cube faces.',
+      group: 'Shadows',
+      get: (c) => c.light.castsShadow,
+      set: (c, v) => c.light.castsShadow = v,
+    ),
+    ComponentField.integer(
+      'shadowMapResolution',
+      defaultValue: 512,
+      doc:
+          'Requested shadow map resolution per cube face, in texels. The '
+          'shared atlas uses one tile size, so a directional or spot caster '
+          'already setting it wins.',
+      group: 'Shadows',
+      constraints: const [IntRange(1, null), PowerOfTwo(min: 64, max: 4096)],
+      get: (c) => c.light.shadowMapResolution,
+      set: (c, v) => c.light.shadowMapResolution = v,
+    ),
+    ComponentField.number(
+      'shadowNear',
+      defaultValue: 0.1,
+      doc: 'Near clip distance of the shadow frustum.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative()],
+      get: (c) => c.light.shadowNear,
+      set: (c, v) => c.light.shadowNear = v,
+    ),
+    ComponentField.number(
+      'shadowDepthBias',
+      defaultValue: 0.0,
+      doc: 'Depth bias used by shadow sampling.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 0.1), Step(0.001)],
+      get: (c) => c.light.shadowDepthBias,
+      set: (c, v) => c.light.shadowDepthBias = v,
+    ),
+    ComponentField.number(
+      'shadowNormalBias',
+      defaultValue: 0.1,
+      doc: 'World-space normal offset used by shadow sampling.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 1), Step(0.01)],
+      get: (c) => c.light.shadowNormalBias,
+      set: (c, v) => c.light.shadowNormalBias = v,
+    ),
+    ComponentField.number(
+      'shadowSoftness',
+      defaultValue: 1.0,
+      doc: 'Shadow filter radius, in texels.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 8)],
+      get: (c) => c.light.shadowSoftness,
+      set: (c, v) => c.light.shadowSoftness = v,
+    ),
+    ComponentField.enumString(
+      'shadowCasterFaces',
+      values: ShadowCasterFaces.values,
+      defaultValue: ShadowCasterFaces.front,
+      doc: 'Caster faces rendered into the shadow map.',
+      group: 'Shadows',
+      get: (c) => c.light.shadowCasterFaces,
+      set: (c, v) => c.light.shadowCasterFaces = v,
     ),
   ];
 
   @override
-  List<ComponentPropertyDef> get propertySchema => _schema;
-
-  @override
-  bool claims(Component component) => component is PointLightComponent;
-
-  @override
-  Component realize(ComponentSpec spec, RealizeContext context) {
-    final p = spec.properties;
-    return PointLightComponent(
-      PointLight(
-        color: readVec3(p, 'color', vec3Default('color')),
-        intensity: readDouble(p, 'intensity', numberDefault('intensity')),
-        range: readDouble(p, 'range', numberDefault('range')),
-      ),
-    );
-  }
+  PointLightComponent create(PropertyReader props) =>
+      PointLightComponent(PointLight());
 }
 
 /// Codec for [SpotLightComponent].
-class SpotLightCodec extends ComponentCodec {
+class SpotLightCodec extends DeclarativeComponentCodec<SpotLightComponent> {
   @override
   String get type => 'spotLight';
 
-  static final List<ComponentPropertyDef> _schema = [
-    ComponentPropertyDef(
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'light-spot',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(color: GizmoColor.bind('color')),
+      GizmoArrow(axisBind: 'direction', length: GizmoScalar(0.8)),
+      // Unranged cones draw a representative reach in the editor.
+      GizmoWireCone(
+        angle: GizmoScalar.bind('outerConeAngle'),
+        range: GizmoScalar.bind('range'),
+        axisBind: 'direction',
+        visibility: GizmoVisibility.selected,
+      ),
+      GizmoWireCone(
+        angle: GizmoScalar.bind('innerConeAngle'),
+        range: GizmoScalar.bind('range'),
+        axisBind: 'direction',
+        visibility: GizmoVisibility.selected,
+        color: GizmoColor(1, 1, 1, 0.35),
+      ),
+    ]),
+  );
+
+  @override
+  List<ComponentField<SpotLightComponent>> get fields => [
+    ComponentField.vec3(
       'direction',
-      ComponentPropertyKind.vec3,
-      Vec3Value(Vector3(0, -1, 0)),
+      defaultValue: () => Vector3(0, -1, 0),
       doc: 'Cone aim in the node\'s local space.',
-      read: (c) => Vec3Value((c as SpotLightComponent).light.direction.clone()),
+      constraints: const [Normalized()],
+      get: (c) => c.light.direction,
+      set: (c, v) => c.light.direction = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.vec3(
       'color',
-      ComponentPropertyKind.vec3,
-      Vec3Value(Vector3(1, 1, 1)),
+      defaultValue: () => Vector3(1, 1, 1),
       doc: 'Linear RGB light color.',
-      read: (c) => Vec3Value((c as SpotLightComponent).light.color.clone()),
+      constraints: const [RgbColor()],
+      get: (c) => c.light.color,
+      set: (c, v) => c.light.color = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'intensity',
-      ComponentPropertyKind.number,
-      const DoubleValue(1.0),
+      defaultValue: 1.0,
       doc: 'Light brightness (radiance at unit distance).',
-      min: 0,
-      read: (c) => DoubleValue((c as SpotLightComponent).light.intensity),
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.light.intensity,
+      set: (c, v) => c.light.intensity = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'range',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.0),
+      defaultValue: 0.0,
       doc: 'Distance the light reaches, or 0 for infinite range.',
-      min: 0,
-      read: (c) => DoubleValue((c as SpotLightComponent).light.range),
+      constraints: const [Range.nonNegative()],
+      get: (c) => c.light.range,
+      set: (c, v) => c.light.range = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
+      'falloffExponent',
+      defaultValue: 2.0,
+      doc: 'Distance falloff exponent.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 4)],
+      get: (c) => c.light.falloffExponent,
+      set: (c, v) => c.light.falloffExponent = v,
+    ),
+    ComponentField.number(
+      'radius',
+      defaultValue: 0.0,
+      doc: 'Emitter radius; glossy reflections widen to its size.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 1)],
+      get: (c) => c.light.radius,
+      set: (c, v) => c.light.radius = v,
+    ),
+    ComponentField.number(
       'innerConeAngle',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.0),
+      defaultValue: 0.0,
       doc: 'Half-angle (radians) of the full-brightness inner cone.',
-      min: 0,
-      read: (c) => DoubleValue((c as SpotLightComponent).light.innerConeAngle),
+      constraints: const [Range(0, 1.5533430342749532), AngleRadians()],
+      get: (c) => c.light.innerConeAngle,
+      set: (c, v) => c.light.innerConeAngle = v,
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'outerConeAngle',
-      ComponentPropertyKind.number,
-      const DoubleValue(0.7853981633974483),
+      defaultValue: 0.7853981633974483,
       doc: 'Half-angle (radians) at which the cone falls to zero.',
-      min: 0,
-      read: (c) => DoubleValue((c as SpotLightComponent).light.outerConeAngle),
+      constraints: const [Range(0, 1.5533430342749532), AngleRadians()],
+      get: (c) => c.light.outerConeAngle,
+      set: (c, v) => c.light.outerConeAngle = v,
+    ),
+    ComponentField.boolean(
+      'castsShadow',
+      defaultValue: false,
+      doc: 'Whether this light renders a shadow map.',
+      group: 'Shadows',
+      get: (c) => c.light.castsShadow,
+      set: (c, v) => c.light.castsShadow = v,
+    ),
+    ComponentField.integer(
+      'shadowMapResolution',
+      defaultValue: 1024,
+      doc: 'Shadow map resolution, in texels.',
+      group: 'Shadows',
+      constraints: const [IntRange(1, null), PowerOfTwo(min: 128, max: 8192)],
+      get: (c) => c.light.shadowMapResolution,
+      set: (c, v) => c.light.shadowMapResolution = v,
+    ),
+    ComponentField.number(
+      'shadowNear',
+      defaultValue: 0.1,
+      doc: 'Near clip distance of the shadow frustum.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative()],
+      get: (c) => c.light.shadowNear,
+      set: (c, v) => c.light.shadowNear = v,
+    ),
+    ComponentField.number(
+      'shadowDepthBias',
+      defaultValue: 0.0,
+      doc: 'Depth bias used by shadow sampling.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 0.1), Step(0.001)],
+      get: (c) => c.light.shadowDepthBias,
+      set: (c, v) => c.light.shadowDepthBias = v,
+    ),
+    ComponentField.number(
+      'shadowNormalBias',
+      defaultValue: 0.1,
+      doc: 'World-space normal offset used by shadow sampling.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 1), Step(0.01)],
+      get: (c) => c.light.shadowNormalBias,
+      set: (c, v) => c.light.shadowNormalBias = v,
+    ),
+    ComponentField.number(
+      'shadowSoftness',
+      defaultValue: 1.0,
+      doc: 'Shadow filter radius, in texels.',
+      group: 'Shadows',
+      constraints: const [Range.nonNegative(), SoftRange(0, 8)],
+      get: (c) => c.light.shadowSoftness,
+      set: (c, v) => c.light.shadowSoftness = v,
+    ),
+    ComponentField.enumString(
+      'shadowCasterFaces',
+      values: ShadowCasterFaces.values,
+      defaultValue: ShadowCasterFaces.front,
+      doc: 'Caster faces rendered into the shadow map.',
+      group: 'Shadows',
+      get: (c) => c.light.shadowCasterFaces,
+      set: (c, v) => c.light.shadowCasterFaces = v,
     ),
   ];
 
   @override
-  List<ComponentPropertyDef> get propertySchema => _schema;
-
-  @override
-  bool claims(Component component) => component is SpotLightComponent;
-
-  @override
-  Component realize(ComponentSpec spec, RealizeContext context) {
-    final p = spec.properties;
-    return SpotLightComponent(
-      SpotLight(
-        direction: readVec3(p, 'direction', vec3Default('direction')),
-        color: readVec3(p, 'color', vec3Default('color')),
-        intensity: readDouble(p, 'intensity', numberDefault('intensity')),
-        range: readDouble(p, 'range', numberDefault('range')),
-        innerConeAngle: readDouble(
-          p,
-          'innerConeAngle',
-          numberDefault('innerConeAngle'),
-        ),
-        outerConeAngle: readDouble(
-          p,
-          'outerConeAngle',
-          numberDefault('outerConeAngle'),
-        ),
-      ),
-    );
-  }
+  SpotLightComponent create(PropertyReader props) =>
+      SpotLightComponent(SpotLight());
 }
 
-/// Codec for [CameraComponent]. Handles perspective projections; the node
-/// transform supplies the view.
-// TODO(fscene): serialize orthographic and off-axis projections once they
-// exist on CameraProjection.
-class CameraCodec extends ComponentCodec {
+/// Codec for [CameraComponent], perspective or orthographic; the node transform
+/// supplies the view. The projection is a flat set of keys selected by
+/// `projection`, so documents written before orthographic existed load
+/// unchanged.
+class CameraCodec extends DeclarativeComponentCodec<CameraComponent> {
   @override
   String get type => 'camera';
 
-  // Declared in serialize order. Only perspective projections are claimed; an
-  // orthographic projection (none exists yet) is not serialized.
-  // TODO(fscene): describe orthographic/off-axis projections once they exist.
-  static final List<ComponentPropertyDef> _schema = [
-    const ComponentPropertyDef(
-      'projection',
-      ComponentPropertyKind.string,
-      StringValue('perspective'),
-      doc: 'The projection model.',
-      options: ['perspective'],
-      read: _readProjection,
+  static const _orthographicSizeModes = [
+    'height',
+    'width',
+    'contain',
+    'cover',
+    'stretch',
+    'pixelsPerUnit',
+  ];
+
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'camera',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(),
+      GizmoFrustum(
+        fovY: GizmoScalar.bind('fovRadiansY'),
+        near: GizmoScalar.bind('near'),
+        far: GizmoScalar.bind('far'),
+        visibility: GizmoVisibility.selected,
+        when: GizmoCondition('projection', 'perspective'),
+      ),
+      GizmoOrthographicVolume(
+        fitBind: 'orthographicSize',
+        width: GizmoScalar.bind('orthographicWidth'),
+        height: GizmoScalar.bind('orthographicHeight'),
+        pixelsPerUnit: GizmoScalar.bind('orthographicPixelsPerUnit'),
+        zoom: GizmoScalar.bind('orthographicZoom'),
+        near: GizmoScalar.bind('orthographicNear'),
+        far: GizmoScalar.bind('orthographicFar'),
+        offsetBind: 'orthographicOffset',
+        visibility: GizmoVisibility.selected,
+        when: GizmoCondition('projection', 'orthographic'),
+      ),
+    ]),
+  );
+
+  @override
+  List<ComponentField<CameraComponent>> get fields => [
+    // Constructor-only; switching models replaces the projection.
+    ComponentField(
+      const ComponentPropertyDef(
+        'projection',
+        ComponentPropertyKind.string,
+        defaultValue: StringValue('perspective'),
+        doc: 'The projection model.',
+        options: ['perspective', 'orthographic'],
+      ),
+      read: (c, _) => StringValue(
+        c.projection is OrthographicProjection ? 'orthographic' : 'perspective',
+      ),
     ),
-    ComponentPropertyDef(
+    ComponentField.number(
       'fovRadiansY',
-      ComponentPropertyKind.number,
-      DoubleValue(45 * degrees2Radians),
-      doc: 'Vertical field of view, in radians.',
-      min: 0,
-      read: (c) => DoubleValue(_perspective(c).fovRadiansY),
+      defaultValue: 45 * degrees2Radians,
+      doc: 'Vertical field of view, in radians (perspective).',
+      constraints: [
+        Range(1 * degrees2Radians, 179 * degrees2Radians),
+        const AngleRadians(),
+      ],
+      get: (c) => switch (c.projection) {
+        PerspectiveProjection(:final fovRadiansY) => fovRadiansY,
+        _ => 45 * degrees2Radians,
+      },
+      set: (c, v) {
+        final projection = c.projection;
+        if (projection is PerspectiveProjection) projection.fovRadiansY = v;
+      },
     ),
-    const ComponentPropertyDef(
+    ComponentField.number(
       'near',
-      ComponentPropertyKind.number,
-      DoubleValue(0.1),
-      doc: 'Near clip distance.',
-      min: 0,
-      read: _readNear,
+      defaultValue: 0.1,
+      doc: 'Near clip distance (perspective).',
+      constraints: const [Range(0.0001, null)],
+      get: (c) => switch (c.projection) {
+        PerspectiveProjection(:final near) => near,
+        _ => 0.1,
+      },
+      set: (c, v) {
+        final projection = c.projection;
+        if (projection is PerspectiveProjection) projection.near = v;
+      },
     ),
-    const ComponentPropertyDef(
+    ComponentField.number(
       'far',
-      ComponentPropertyKind.number,
-      DoubleValue(1000.0),
-      doc: 'Far clip distance.',
-      min: 0,
-      read: _readFar,
+      defaultValue: 1000.0,
+      doc:
+          'Far clip distance (perspective). Ignored while infiniteFar is '
+          'on.',
+      constraints: const [Range(0.0001, null)],
+      // JSON has no infinity, so an infinite plane rides in infiniteFar.
+      get: (c) => switch (c.projection) {
+        PerspectiveProjection(:final far) when far.isFinite => far,
+        _ => 1000.0,
+      },
+      set: (c, v) {
+        final projection = c.projection;
+        if (projection is PerspectiveProjection && projection.far.isFinite) {
+          projection.far = v;
+        }
+      },
+    ),
+    ComponentField.boolean(
+      'infiniteFar',
+      defaultValue: false,
+      doc:
+          'Whether the far plane is at infinity (perspective), so nothing is '
+          'ever clipped by distance.',
+      get: (c) => switch (c.projection) {
+        PerspectiveProjection(:final far) => far == double.infinity,
+        _ => false,
+      },
+      set: (c, v) {
+        final projection = c.projection;
+        if (projection is! PerspectiveProjection) return;
+        if (v) {
+          projection.far = double.infinity;
+        } else if (!projection.far.isFinite) {
+          projection.far = 1000.0;
+        }
+      },
+    ),
+    ComponentField.number(
+      'orthographicNear',
+      defaultValue: 0.0,
+      doc:
+          'Signed near clip distance (orthographic); negative extends the '
+          'volume behind the camera.',
+      get: (c) => _orthographic(c)?.near ?? 0.0,
+      set: (c, v) => _orthographic(c)?.near = v,
+    ),
+    ComponentField.number(
+      'orthographicFar',
+      defaultValue: 1000.0,
+      doc: 'Signed far clip distance (orthographic); must exceed the near.',
+      get: (c) => _orthographic(c)?.far ?? 1000.0,
+      set: (c, v) => _orthographic(c)?.far = v,
+    ),
+    ComponentField(
+      const ComponentPropertyDef(
+        'orthographicSize',
+        ComponentPropertyKind.string,
+        defaultValue: StringValue('height'),
+        doc:
+            'How the orthographic volume fits the viewport: a fixed height or '
+            'width, contain or cover a width and height, stretch to it, or a '
+            'fixed number of logical pixels per world unit.',
+        options: _orthographicSizeModes,
+      ),
+      read: (c, _) => StringValue(_sizeMode(_orthographic(c)?.size)),
+      write: (c, v, _) {
+        if (v is StringValue) _setSize(c, mode: v.value);
+      },
+    ),
+    ComponentField.number(
+      'orthographicWidth',
+      defaultValue: 10.0,
+      doc:
+          'Visible width in world units (orthographic width, contain, cover, '
+          'and stretch).',
+      constraints: const [Range(0.0001, null)],
+      get: (c) => _sizeExtents(_orthographic(c)?.size).$1,
+      set: (c, v) => _setSize(c, width: v),
+    ),
+    ComponentField.number(
+      'orthographicHeight',
+      defaultValue: 10.0,
+      doc:
+          'Visible height in world units (orthographic height, contain, '
+          'cover, and stretch).',
+      constraints: const [Range(0.0001, null)],
+      get: (c) => _sizeExtents(_orthographic(c)?.size).$2,
+      set: (c, v) => _setSize(c, height: v),
+    ),
+    ComponentField.number(
+      'orthographicPixelsPerUnit',
+      defaultValue: 32.0,
+      doc: 'Logical pixels per world unit (orthographic pixelsPerUnit).',
+      constraints: const [Range(0.0001, null)],
+      get: (c) => switch (_orthographic(c)?.size) {
+        OrthographicPixelsPerUnit(:final pixelsPerUnit) => pixelsPerUnit,
+        _ => 32.0,
+      },
+      set: (c, v) => _setSize(c, pixelsPerUnit: v),
+    ),
+    ComponentField.number(
+      'orthographicZoom',
+      defaultValue: 1.0,
+      doc: 'Orthographic magnification; the visible size is divided by it.',
+      constraints: const [Range(0.0001, null)],
+      get: (c) => _orthographic(c)?.zoom ?? 1.0,
+      set: (c, v) => _orthographic(c)?.zoom = v,
+    ),
+    ComponentField.vec2(
+      'orthographicOffset',
+      defaultValue: Vector2.zero,
+      doc: 'Orthographic lens shift in world units along camera right and up.',
+      get: (c) => _orthographic(c)?.offset ?? Vector2.zero(),
+      set: (c, v) => _orthographic(c)?.offset = v,
+    ),
+    // Constructor-only; a serialized true restores this camera as the
+    // scene's primary on realize.
+    ComponentField(
+      const ComponentPropertyDef(
+        'activateOnMount',
+        ComponentPropertyKind.boolean,
+        defaultValue: BoolValue(false),
+        doc: 'Whether this camera becomes the primary when it mounts.',
+      ),
+      read: (c, _) => BoolValue(c.active || c.activateOnMount),
     ),
   ];
 
-  static PerspectiveProjection _perspective(Component c) =>
-      (c as CameraComponent).projection as PerspectiveProjection;
-  static PropertyValue _readProjection(Component c) =>
-      const StringValue('perspective');
-  static PropertyValue _readNear(Component c) =>
-      DoubleValue(_perspective(c).near);
-  static PropertyValue _readFar(Component c) =>
-      DoubleValue(_perspective(c).far);
+  static OrthographicProjection? _orthographic(CameraComponent c) =>
+      switch (c.projection) {
+        OrthographicProjection projection => projection,
+        _ => null,
+      };
 
-  @override
-  List<ComponentPropertyDef> get propertySchema => _schema;
+  static String _sizeMode(OrthographicSize? size) => switch (size) {
+    OrthographicWidth() => 'width',
+    OrthographicContain() => 'contain',
+    OrthographicCover() => 'cover',
+    OrthographicStretch() => 'stretch',
+    OrthographicPixelsPerUnit() => 'pixelsPerUnit',
+    OrthographicHeight() || null => 'height',
+  };
+
+  // The (width, height) an orthographic size carries. A single-axis mode
+  // reports the default for the axis it does not hold.
+  static (double, double) _sizeExtents(OrthographicSize? size) =>
+      switch (size) {
+        OrthographicHeight(:final height) => (10.0, height),
+        OrthographicWidth(:final width) => (width, 10.0),
+        OrthographicContain(:final width, :final height) => (width, height),
+        OrthographicCover(:final width, :final height) => (width, height),
+        OrthographicStretch(:final width, :final height) => (width, height),
+        OrthographicPixelsPerUnit() || null => (10.0, 10.0),
+      };
+
+  static void _setSize(
+    CameraComponent c, {
+    String? mode,
+    double? width,
+    double? height,
+    double? pixelsPerUnit,
+  }) {
+    final projection = _orthographic(c);
+    if (projection == null) return;
+    final (currentWidth, currentHeight) = _sizeExtents(projection.size);
+    final w = width ?? currentWidth;
+    final h = height ?? currentHeight;
+    final ppu =
+        pixelsPerUnit ??
+        switch (projection.size) {
+          OrthographicPixelsPerUnit(:final pixelsPerUnit) => pixelsPerUnit,
+          _ => 32.0,
+        };
+    projection.size = switch (mode ?? _sizeMode(projection.size)) {
+      'width' => OrthographicSize.width(w),
+      'contain' => OrthographicSize.contain(w, h),
+      'cover' => OrthographicSize.cover(w, h),
+      'stretch' => OrthographicSize.stretch(w, h),
+      'pixelsPerUnit' => OrthographicSize.pixelsPerUnit(ppu),
+      _ => OrthographicSize.height(h),
+    };
+  }
 
   @override
   bool claims(Component component) =>
       component is CameraComponent &&
-      component.projection is PerspectiveProjection;
+      (component.projection is PerspectiveProjection ||
+          component.projection is OrthographicProjection);
 
   @override
-  Component realize(ComponentSpec spec, RealizeContext context) {
-    final p = spec.properties;
-    return CameraComponent(
-      projection: PerspectiveProjection(
-        fovRadiansY: readDouble(p, 'fovRadiansY', numberDefault('fovRadiansY')),
-        near: readDouble(p, 'near', numberDefault('near')),
-        far: readDouble(p, 'far', numberDefault('far')),
-      ),
+  ComponentSpec? serialize(Component component, SerializeContext context) =>
+      claims(component) ? super.serialize(component, context) : null;
+
+  @override
+  CameraComponent create(PropertyReader props) {
+    final CameraProjection projection;
+    if (props.string('projection') == 'orthographic') {
+      final orthographic = OrthographicProjection(
+        zoom: props.number('orthographicZoom'),
+        offset: props.vec2('orthographicOffset'),
+        near: props.number('orthographicNear'),
+        far: props.number('orthographicFar'),
+      );
+      projection = orthographic;
+    } else {
+      projection = PerspectiveProjection(
+        fovRadiansY: props.number('fovRadiansY'),
+        near: props.number('near'),
+        far: props.number('far'),
+      );
+    }
+    final component = CameraComponent(
+      projection: projection,
+      activateOnMount: props.boolean('activateOnMount'),
     );
+    if (projection is OrthographicProjection) {
+      _setSize(
+        component,
+        mode: props.string('orthographicSize'),
+        width: props.number('orthographicWidth'),
+        height: props.number('orthographicHeight'),
+        pixelsPerUnit: props.number('orthographicPixelsPerUnit'),
+      );
+    }
+    return component;
   }
 }
 
@@ -980,18 +1731,39 @@ class MaterialsVariantsCodec extends ComponentCodec {
             );
             continue;
           }
-          // The serialized default keeps authored defaults stable across
-          // saves and reloads made while a variant was selected; older
-          // documents without one fall back to the realized mesh material.
-          final defaultMaterial = defaultRef is ResourceRefValue
-              ? realizer.material(defaultRef.id)
-              : mesh.primitives[primitiveIndex.value].material;
           final materialsByVariant = <int, Material>{};
+          final variantIds = <LocalId>{};
           for (final mapping in materials.values.entries) {
             final variantIndex = int.tryParse(mapping.key);
             final ref = mapping.value;
             if (variantIndex == null || ref is! ResourceRefValue) continue;
+            variantIds.add(ref.id);
             materialsByVariant[variantIndex] = realizer.material(ref.id);
+          }
+          // The serialized default keeps authored defaults stable across
+          // saves and reloads made while a variant was selected; older
+          // documents without one fall back to the realized mesh material.
+          // An explicitly assigned mesh material (one that is neither the
+          // recorded default nor any variant mapping) wins over the recorded
+          // default, so assigning a material to a variants-carrying mesh is
+          // not silently reverted; the binding rebases onto it. That
+          // includes untagged code-assigned materials, and the id match is
+          // document-aware (ids from another document's space, a
+          // prefab-realized material, can collide numerically).
+          final current = mesh.primitives[primitiveIndex.value].material;
+          final currentOrigin = resourceOrigin(current);
+          final Material defaultMaterial;
+          if (defaultRef is! ResourceRefValue) {
+            defaultMaterial = current;
+          } else {
+            final matchesRecorded =
+                currentOrigin != null &&
+                identical(currentOrigin.document, context.document) &&
+                (currentOrigin.resourceId == defaultRef.id ||
+                    variantIds.contains(currentOrigin.resourceId));
+            defaultMaterial = matchesRecorded
+                ? realizer.material(defaultRef.id)
+                : current;
           }
           bindings.add(
             MaterialsVariantBinding(
@@ -1067,4 +1839,211 @@ class MaterialsVariantsCodec extends ComponentCodec {
       for (final entry in value.values)
         if (entry is StringValue) entry.value,
   ];
+}
+
+/// Codec for [ReflectionProbeComponent]. The captured environment is not
+/// persisted; a realized probe re-captures on activation.
+class ReflectionProbeCodec
+    extends DeclarativeComponentCodec<ReflectionProbeComponent> {
+  @override
+  String get type => 'reflectionProbe';
+
+  // Violet, distinct from the environment volume's teal.
+  static const _boxColor = GizmoColor(0.71, 0.48, 0.95);
+  static const _blendColor = GizmoColor(0.71, 0.48, 0.95, 0.33);
+
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'environment',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(color: _boxColor),
+      GizmoWireBox(halfExtentsBind: 'extents', color: _boxColor),
+      GizmoWireBox(
+        halfExtentsBind: 'extents',
+        inflate: GizmoScalar.bind('blendDistance'),
+        color: _blendColor,
+      ),
+    ]),
+  );
+
+  @override
+  List<ComponentField<ReflectionProbeComponent>> get fields => [
+    ComponentField.vec3(
+      'extents',
+      defaultValue: () => Vector3.all(5),
+      doc: 'World-space half-size of the influence and parallax box.',
+      get: (c) => c.extents,
+      set: (c, v) => c.extents = v,
+    ),
+    ComponentField.number(
+      'blendDistance',
+      defaultValue: 1.0,
+      doc: 'Fade band outside the box, in world units.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.blendDistance,
+      set: (c, v) => c.blendDistance = v,
+    ),
+    ComponentField.number(
+      'priority',
+      defaultValue: 10.0,
+      doc: 'Cross-fade order; higher applies on top.',
+      get: (c) => c.priority,
+      set: (c, v) => c.priority = v,
+    ),
+    ComponentField.number(
+      'weight',
+      defaultValue: 1.0,
+      doc: 'Master contribution scale.',
+      constraints: const [Range(0, 1)],
+      get: (c) => c.weight,
+      set: (c, v) => c.weight = v,
+    ),
+    ComponentField.integer(
+      'faceResolution',
+      defaultValue: 128,
+      doc: 'Resolution of each captured cube face, in pixels.',
+      constraints: const [IntRange(16, null)],
+      get: (c) => c.faceResolution,
+      set: (c, v) => c.faceResolution = v,
+    ),
+    ComponentField.boolean(
+      'captureOnActivate',
+      defaultValue: true,
+      doc: 'Capture automatically before the first rendered frame.',
+      get: (c) => c.captureOnActivate,
+      set: (c, v) => c.captureOnActivate = v,
+    ),
+  ];
+
+  @override
+  ReflectionProbeComponent create(PropertyReader props) =>
+      ReflectionProbeComponent();
+}
+
+/// Codec for [RectAreaLightComponent].
+class RectAreaLightCodec
+    extends DeclarativeComponentCodec<RectAreaLightComponent> {
+  @override
+  String get type => 'rectAreaLight';
+
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'light-area',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(color: GizmoColor.bind('color')),
+      // The emitting panel: width along local X, height along local Y,
+      // radiating along +Z.
+      GizmoWireRect(
+        width: GizmoScalar.bind('width'),
+        height: GizmoScalar.bind('height'),
+      ),
+      GizmoArrow(length: GizmoScalar(0.6)),
+      // Reach sphere; zero range draws the unbounded warning.
+      GizmoWireSphere(
+        radius: GizmoScalar.bind('range'),
+        visibility: GizmoVisibility.selected,
+      ),
+    ]),
+  );
+
+  @override
+  List<ComponentField<RectAreaLightComponent>> get fields => [
+    ComponentField.vec3(
+      'color',
+      defaultValue: () => Vector3(1, 1, 1),
+      doc: 'Linear RGB light color.',
+      constraints: const [RgbColor()],
+      get: (c) => c.light.color,
+      set: (c, v) => c.light.color = v,
+    ),
+    ComponentField.number(
+      'intensity',
+      defaultValue: 1.0,
+      doc: 'Emitted radiance of the panel surface.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.light.intensity,
+      set: (c, v) => c.light.intensity = v,
+    ),
+    ComponentField.number(
+      'width',
+      defaultValue: 1.0,
+      doc: 'Panel width along the node local X axis.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.light.width,
+      set: (c, v) => c.light.width = v,
+    ),
+    ComponentField.number(
+      'height',
+      defaultValue: 1.0,
+      doc: 'Panel height along the node local Y axis.',
+      constraints: const [Range.nonNegative(), SoftRange(0, 10)],
+      get: (c) => c.light.height,
+      set: (c, v) => c.light.height = v,
+    ),
+    ComponentField.number(
+      'range',
+      defaultValue: 0.0,
+      doc: 'Distance the light reaches, or 0 for infinite range.',
+      constraints: const [Range.nonNegative()],
+      get: (c) => c.light.range,
+      set: (c, v) => c.light.range = v,
+    ),
+  ];
+
+  @override
+  RectAreaLightComponent create(PropertyReader props) =>
+      RectAreaLightComponent(RectAreaLight());
+}
+
+/// Codec for [IrradianceVolumeComponent].
+class IrradianceVolumeCodec
+    extends DeclarativeComponentCodec<IrradianceVolumeComponent> {
+  @override
+  String get type => 'irradianceVolume';
+
+  static const _boxColor = GizmoColor(0.2, 0.8, 0.6);
+
+  @override
+  ComponentSchema get schema => ComponentSchema(
+    type,
+    icon: 'light',
+    properties: propertySchema,
+    gizmo: const GizmoSpec([
+      GizmoIcon(color: _boxColor),
+      GizmoWireBox(halfExtentsBind: 'extents', color: _boxColor),
+    ]),
+  );
+
+  @override
+  List<ComponentField<IrradianceVolumeComponent>> get fields => [
+    ComponentField.vec3(
+      'extents',
+      defaultValue: () => Vector3.all(10),
+      doc: 'World-space half-size of the irradiance volume box.',
+      get: (c) => c.extents,
+      set: (c, v) => c.extents = v,
+    ),
+    ComponentField.vec3(
+      'resolution',
+      defaultValue: () => Vector3(16, 8, 16),
+      doc: 'Probe count along each axis.',
+      get: (c) => c.resolution,
+      set: (c, v) => c.resolution = v,
+    ),
+    ComponentField.number(
+      'priority',
+      defaultValue: 0.0,
+      doc: 'Volume selection order; higher applies on top.',
+      get: (c) => c.priority,
+      set: (c, v) => c.priority = v,
+    ),
+  ];
+
+  @override
+  IrradianceVolumeComponent create(PropertyReader props) =>
+      IrradianceVolumeComponent();
 }

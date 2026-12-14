@@ -36,7 +36,7 @@ void _golden(String name, Object? value) {
   expect(file.existsSync(), isTrue, reason: 'нет эталона ${file.path}');
   expect(
     text,
-    file.readAsStringSync().trimRight(),
+    file.readAsStringSync().replaceAll('\r\n', '\n').trimRight(),
     reason: 'эталон $name изменился — сломана обратная совместимость',
   );
 }

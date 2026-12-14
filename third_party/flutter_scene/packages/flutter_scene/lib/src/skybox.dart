@@ -12,6 +12,9 @@ import 'package:flutter_scene/src/material/environment.dart';
 import 'package:flutter_scene/src/material/material.dart';
 import 'package:flutter_scene/src/shaders.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
+import 'package:flutter_scene/src/shader_uniform_bindings.dart'
+    show PackedFloatBlocks, defaultSamplerOptions, linearClampSamplerOptions;
 
 /// A sky that exposes a directional sun, so the engine can drive a matching
 /// shadow-casting directional light from it.
@@ -85,6 +88,7 @@ class ShaderSkySource extends SkySource {
   ShaderSkySource({
     gpu.Shader? fragmentShader,
     String? fragmentShaderName,
+    this.radianceCubeFragmentShader,
     this.useEnvironment = false,
   }) : assert(
          (fragmentShader == null) != (fragmentShaderName == null),
@@ -95,6 +99,30 @@ class ShaderSkySource extends SkySource {
 
   gpu.Shader? _fragmentShader;
   final String? _fragmentShaderName;
+
+  /// The variant of [fragmentShader] built with `FLUTTER_SCENE_RADIANCE_CUBE`,
+  /// used when the active environment's radiance is a cubemap.
+  ///
+  /// Required only for a [useEnvironment] sky, whose `prefiltered_radiance`
+  /// sampler is a `sampler2D` or a `samplerCube` depending on the layout the
+  /// backend builds. Without it such a sky samples nothing on a cube backend.
+  gpu.Shader? radianceCubeFragmentShader;
+
+  /// The shader to draw with against [environment], picking the variant whose
+  /// radiance sampler matches the layout of the environment actually sampled
+  /// ([sampledEnvironment] when set). The encoder builds the pipeline from
+  /// this, and [bind] fills that pipeline's slots, so both must agree.
+  gpu.Shader shaderForEnvironment(EnvironmentMap environment) =>
+      usesRadianceCubeVariant(environment)
+      ? radianceCubeFragmentShader!
+      : fragmentShader;
+
+  /// Whether [shaderForEnvironment] picks the cube variant, which is also what
+  /// decides the radiance texture bound to it. False without a cube variant,
+  /// so a sky built with only the 2D entry is never handed a cubemap.
+  bool usesRadianceCubeVariant(EnvironmentMap environment) =>
+      (sampledEnvironment ?? environment).usesCubeRadianceLayout &&
+      radianceCubeFragmentShader != null;
 
   /// The full-screen sky fragment shader, typically loaded from a
   /// `.shaderbundle`. When the source was constructed by name, the shader is
@@ -121,10 +149,12 @@ class ShaderSkySource extends SkySource {
 
   final Map<String, ByteData> _uniformBlocks = {};
   final Map<String, _SkyTexture> _textures = {};
+  final PackedFloatBlocks _packed = PackedFloatBlocks();
 
   /// Assigns the byte contents of a uniform block by name. [bytes] must match
   /// the block's std140 layout; pass `null` to clear the binding.
   void setUniformBlock(String name, ByteData? bytes) {
+    _packed.release(name);
     if (bytes == null) {
       _uniformBlocks.remove(name);
     } else {
@@ -135,11 +165,14 @@ class ShaderSkySource extends SkySource {
   /// Convenience wrapper around [setUniformBlock] that packs a list of floats.
   /// The caller is still responsible for std140 padding.
   void setUniformBlockFromFloats(String name, List<double> floats) {
-    setUniformBlock(name, ByteData.sublistView(Float32List.fromList(floats)));
+    _uniformBlocks[name] = _packed.pack(name, _uniformBlocks[name], floats);
   }
 
   /// Reads back a previously-set uniform block, or `null` when none is set.
-  ByteData? getUniformBlock(String name) => _uniformBlocks[name];
+  ByteData? getUniformBlock(String name) {
+    _packed.release(name);
+    return _uniformBlocks[name];
+  }
 
   /// All currently-bound uniform block names, in insertion order.
   Iterable<String> get uniformBlockNames => _uniformBlocks.keys;
@@ -171,34 +204,35 @@ class ShaderSkySource extends SkySource {
     TransientWriter transientsBuffer,
     EnvironmentMap environment,
   ) {
-    for (final entry in _uniformBlocks.entries) {
+    // The variant the sky is drawn with, matching the pipeline the encoder
+    // built for this environment's radiance layout.
+    final shader = shaderForEnvironment(environment);
+    // Keys and a lookup, since iterating `entries` allocates a MapEntry each.
+    for (final name in _uniformBlocks.keys) {
       pass.bindUniform(
-        fragmentShader.getUniformSlot(entry.key),
-        transientsBuffer.emplace(entry.value),
+        shader.cachedUniformSlot(name),
+        transientsBuffer.emplace(_uniformBlocks[name]!),
       );
     }
-    for (final entry in _textures.entries) {
+    for (final name in _textures.keys) {
+      final bound = _textures[name]!;
       pass.bindTexture(
-        fragmentShader.getUniformSlot(entry.key),
-        entry.value.texture,
-        sampler: entry.value.sampler ?? gpu.SamplerOptions(),
+        shader.cachedUniformSlot(name),
+        bound.texture,
+        sampler: bound.sampler ?? defaultSamplerOptions,
       );
     }
     if (useEnvironment) {
       EngineLightingUniforms.bindPrefilteredRadiance(
         pass,
-        fragmentShader,
+        shader,
         sampledEnvironment ?? environment,
+        cubeShader: usesRadianceCubeVariant(environment),
       );
       pass.bindTexture(
-        fragmentShader.getUniformSlot('brdf_lut'),
+        shader.cachedUniformSlot('brdf_lut'),
         Material.getBrdfLutTexture(),
-        sampler: gpu.SamplerOptions(
-          minFilter: gpu.MinMagFilter.linear,
-          magFilter: gpu.MinMagFilter.linear,
-          widthAddressMode: gpu.SamplerAddressMode.clampToEdge,
-          heightAddressMode: gpu.SamplerAddressMode.clampToEdge,
-        ),
+        sampler: linearClampSamplerOptions,
       );
     }
   }

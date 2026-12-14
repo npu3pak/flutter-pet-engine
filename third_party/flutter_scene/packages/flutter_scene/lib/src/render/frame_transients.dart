@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
@@ -33,10 +34,68 @@ class GpuSubmissionTracker {
     _beforeSubmit.add(listener);
   }
 
+  // Ids of the last submission of recent frames, oldest first. A frame that
+  // submitted nothing (one the scene paced by re-presenting) adds no entry.
+  final List<int> _frameEnds = [];
+  // The display frame each of [_frameEnds] rendered for.
+  final List<Object?> _frameKeys = [];
+  static const int _frameHistory = 8;
+  Object? _displayFrame;
+
+  /// Starts a render for the display frame [key]. Renders sharing a non-null
+  /// key (several scenes painting in one vsync) end as one frame, and
+  /// [priorFramesInFlight] leaves that frame out, so each of them makes the
+  /// same pacing decision.
+  void beginFrame(Object? key) {
+    _displayFrame = key;
+  }
+
+  /// Marks the end of a frame's submissions, so [framesInFlight] can count
+  /// whole frames the GPU has not finished.
+  void endFrame() {
+    if (_frameEnds.isNotEmpty && _frameEnds.last == _lastId) return;
+    if (_pending.isEmpty && _frameEnds.isEmpty) return;
+    if (_displayFrame != null &&
+        _frameKeys.isNotEmpty &&
+        _frameKeys.last == _displayFrame) {
+      _frameEnds.last = _lastId;
+      return;
+    }
+    _frameEnds.add(_lastId);
+    _frameKeys.add(_displayFrame);
+    if (_frameEnds.length > _frameHistory) {
+      _frameEnds.removeAt(0);
+      _frameKeys.removeAt(0);
+    }
+  }
+
+  /// Ended frames whose last submission has not completed.
+  int get framesInFlight => _countInFlight(null);
+
+  /// [framesInFlight] without the current display frame's own renders.
+  int get priorFramesInFlight => _countInFlight(_displayFrame);
+
+  int _countInFlight(Object? skip) {
+    final done = completedThrough;
+    var count = 0;
+    for (var i = 0; i < _frameEnds.length; i++) {
+      if (skip != null && _frameKeys[i] == skip) continue;
+      if (_frameEnds[i] > done) count++;
+    }
+    return count;
+  }
+
   /// Submits [commandBuffer] and records it for completion tracking.
   void submit(gpu.CommandBuffer commandBuffer) {
     final int id = record();
-    commandBuffer.submit(completionCallback: (_) => complete(id));
+    try {
+      commandBuffer.submit(completionCallback: (_) => complete(id));
+    } catch (_) {
+      // A submission that never reaches the GPU never completes, and a
+      // pending id would hold framesInFlight up for good.
+      complete(id);
+      rethrow;
+    }
   }
 
   /// Records a submission without a command buffer. Prefer [submit].
@@ -51,15 +110,41 @@ class GpuSubmissionTracker {
     return id;
   }
 
+  final List<void Function()> _onCompleted = [];
+
+  /// Registers [listener] to run after any submission completes.
+  void addCompletionListener(void Function() listener) {
+    _onCompleted.add(listener);
+  }
+
+  void removeCompletionListener(void Function() listener) {
+    _onCompleted.remove(listener);
+  }
+
   /// Marks a recorded submission as completed.
   @visibleForTesting
   void complete(int id) {
     _pending.remove(id);
+    for (final listener in List.of(_onCompleted)) {
+      listener();
+    }
   }
 }
 
 /// The tracker for every command buffer the renderer submits.
 final GpuSubmissionTracker rendererSubmissions = GpuSubmissionTracker();
+
+/// How many `beginFrame` calls a pooled transient buffer may sit unused
+/// before it is released. Pools reuse their most recently used buffer first,
+/// so a steady workload keeps cycling the same buffers and never allocates,
+/// while buffers left over from a spike go idle and age out.
+///
+/// Sizing the idle pool to recent usage instead churned: how many buffers
+/// are idle at a given moment depends on when the GPU completes in-flight
+/// frames, and `beginFrame` runs once per rendered view (not per frame) and
+/// on paced frames that render nothing, so every such rule dropped buffers
+/// the next frame needed.
+const int kTransientIdleFrames = 240;
 
 /// Destination for per-frame transient GPU data (uniform blocks, instance
 /// vertex data). Emplaced data is valid for the current frame only.
@@ -72,6 +157,15 @@ abstract interface class TransientWriter {
   gpu.BufferView emplace(ByteData bytes);
 }
 
+final Expando<ByteData> _scratchBytes = Expando('scratch bytes');
+
+/// A byte view of the long-lived [scratch], made once and reused, for
+/// emplacing the same scratch list every draw without a view per call.
+///
+/// Only pass a list that outlives the call. Each new list leaves an entry.
+ByteData scratchBytesOf(TypedData scratch) =>
+    _scratchBytes[scratch] ??= ByteData.sublistView(scratch);
+
 /// A [TransientWriter] with the renderer's per-frame lifecycle. Implemented
 /// by [TransientArena] (deferred-execution backends) and
 /// [ImmediatePoolTransients] (the immediate-execution WebGL2 backend); the
@@ -80,6 +174,11 @@ abstract interface class FrameTransients implements TransientWriter {
   /// Recycles completed buffers and resets frame stats. Called once per
   /// frame from the render setup.
   void beginFrame();
+
+  /// [emplace] for [data] kept in its own element type. The web backends
+  /// upload by element type, so this skips the byte-wise copy a `ByteData`
+  /// view of a `Float32List` costs under dart2wasm.
+  gpu.BufferView emplaceTyped(TypedData data);
 }
 
 /// Per-emplacement pooled transients for the immediate-execution WebGL2
@@ -93,12 +192,18 @@ abstract interface class FrameTransients implements TransientWriter {
 /// buffer (sized to the next power-of-two class), written exactly once via
 /// `overwrite` before the view is returned and never touched again while in
 /// flight. Buffers recycle through a completion-gated pool per size class
-/// and idle buffers beyond the previous frame's usage (plus a spare per
-/// class) are dropped, the same policies as [TransientArena].
+/// and are released after [kTransientIdleFrames] unused frames, the same
+/// policies as [TransientArena].
+///
+/// With [vertexData], buffers are geometry buffers, which the web backends
+/// create as typed vertex buffers whose uploads skip the staging mirror.
+/// The pool is then only for vertex-rate data, such as instance transforms.
 class ImmediatePoolTransients implements FrameTransients {
-  ImmediatePoolTransients(this._tracker) {
+  ImmediatePoolTransients(this._tracker, {this.vertexData = false}) {
     _tracker.addBeforeSubmitListener(_onBeforeSubmit);
   }
+
+  final bool vertexData;
 
   /// The smallest pooled buffer size; tiny uniform blocks share this class.
   static const int kMinBufferLengthInBytes = 512;
@@ -108,16 +213,26 @@ class ImmediatePoolTransients implements FrameTransients {
   /// Buffers handed out since the last submission; stamped by it.
   final List<_TransientBlock> _used = [];
 
-  /// Stamped buffers, reusable once the watermark passes their stamp.
-  final List<_TransientBlock> _pooled = [];
+  /// Stamped buffers in submission order, awaiting completion.
+  final ListQueue<_TransientBlock> _pending = ListQueue();
 
-  /// Per-size-class usage counts for the shrink policy.
-  final Map<int, int> _lastFrameUse = {};
-  final Map<int, int> _thisFrameUse = {};
+  /// Completed buffers, newest last within each size class.
+  final Map<int, List<_TransientBlock>> _available = {};
+
+  int _frame = 0;
+  int _completed = 0;
 
   /// Total live buffers. For tests.
   @visibleForTesting
-  int get bufferCount => _used.length + _pooled.length;
+  int get bufferCount =>
+      _used.length +
+      _pending.length +
+      _available.values.fold(0, (total, blocks) => total + blocks.length);
+
+  /// Device buffers every [ImmediatePoolTransients] has created. For tests
+  /// that check steady-state rendering allocates nothing.
+  @visibleForTesting
+  static int buffersCreated = 0;
 
   static int _sizeClassFor(int length) {
     var size = kMinBufferLengthInBytes;
@@ -128,32 +243,35 @@ class ImmediatePoolTransients implements FrameTransients {
   }
 
   @override
-  gpu.BufferView emplace(ByteData bytes) {
-    final length = bytes.lengthInBytes;
-    final sizeClass = _sizeClassFor(length);
-    final completed = _tracker.completedThrough;
+  gpu.BufferView emplace(ByteData bytes) => emplaceTyped(bytes);
 
-    _TransientBlock? block;
-    for (var i = 0; i < _pooled.length; i++) {
-      final candidate = _pooled[i];
-      if (candidate.length == sizeClass && candidate.stamp <= completed) {
-        block = candidate;
-        _pooled.removeAt(i);
-        break;
-      }
-    }
-    block ??= _TransientBlock(
-      gpu.gpuContext.createDeviceBuffer(gpu.StorageMode.hostVisible, sizeClass),
-      ByteData(0), // No CPU staging: writes go straight to the device.
-      sizeClass,
-      false,
-    );
+  @override
+  gpu.BufferView emplaceTyped(TypedData data) {
+    final length = data.lengthInBytes;
+    final sizeClass = _sizeClassFor(length);
+    _promoteCompleted();
+
+    // Most recently used first, so surplus buffers age out.
+    final available = _available[sizeClass];
+    final block = available != null && available.isNotEmpty
+        ? available.removeLast()
+        : _TransientBlock(
+            _createBuffer(sizeClass),
+            sizeClass,
+            false,
+            staged: false,
+          );
+    block.lastUsed = _frame;
     _used.add(block);
-    _thisFrameUse[sizeClass] = (_thisFrameUse[sizeClass] ?? 0) + 1;
 
     // Device-resident before the view is returned: the immediate backend
     // consumes it as soon as the caller binds and draws.
-    if (!block.device.overwrite(bytes)) {
+    final uploaded = vertexData
+        ? gpu.writeGeometryData(block.device, data, destinationOffsetInBytes: 0)
+        : block.device.overwrite(
+            data is ByteData ? data : ByteData.sublistView(data),
+          );
+    if (!uploaded) {
       debugPrint(
         'ImmediatePoolTransients: failed to upload $length bytes to a '
         '$sizeClass-byte transient buffer.',
@@ -166,46 +284,59 @@ class ImmediatePoolTransients implements FrameTransients {
     );
   }
 
+  gpu.DeviceBuffer _createBuffer(int length) {
+    buffersCreated++;
+    if (vertexData) return gpu.createGeometryBuffers(length, 0).vertex;
+    return gpu.gpuContext.createDeviceBuffer(
+      gpu.StorageMode.hostVisible,
+      length,
+    );
+  }
+
   void _onBeforeSubmit(int id) {
+    _promoteCompleted();
     for (final block in _used) {
       block.stamp = id;
-      _pooled.add(block);
+      if (id <= _completed) {
+        (_available[block.length] ??= []).add(block);
+      } else {
+        _pending.addLast(block);
+      }
     }
     _used.clear();
+  }
+
+  void _promoteCompleted() {
+    final completed = _tracker.completedThrough;
+    if (completed == _completed) return;
+    _completed = completed;
+    while (_pending.isNotEmpty && _pending.first.stamp <= completed) {
+      final block = _pending.removeFirst();
+      (_available[block.length] ??= []).add(block);
+    }
   }
 
   @override
   void beginFrame() {
     _onBeforeSubmit(_tracker.latestSubmission);
-
-    // Shrink: per size class, keep completed buffers up to last frame's
-    // usage plus one spare; drop the rest.
-    final completed = _tracker.completedThrough;
-    final kept = <int, int>{};
-    _pooled.removeWhere((block) {
-      if (block.stamp > completed) return false; // still in flight
-      final keep = (_lastFrameUse[block.length] ?? 0) + 1;
-      final count = (kept[block.length] ?? 0) + 1;
-      kept[block.length] = count;
-      return count > keep;
-    });
-
-    _lastFrameUse
-      ..clear()
-      ..addAll(_thisFrameUse);
-    _thisFrameUse.clear();
+    _frame++;
+    for (final blocks in _available.values) {
+      blocks.removeWhere((block) => block.retireIfIdle(_completed, _frame));
+    }
   }
 }
 
 /// Creates the platform-default [FrameTransients]: a staged, block-based
 /// [TransientArena] where GPU work executes after submission, and a
 /// per-emplacement [ImmediatePoolTransients] where GL commands execute at
-/// encode time and a bound buffer can never be written again.
+/// encode time and a bound buffer can never be written again. [vertexData]
+/// marks a pool that only ever holds vertex-rate data.
 FrameTransients createFrameTransients(
   GpuSubmissionTracker tracker, {
   int? alignment,
+  bool vertexData = false,
 }) => kImmediateGpuExecution
-    ? ImmediatePoolTransients(tracker)
+    ? ImmediatePoolTransients(tracker, vertexData: vertexData)
     : TransientArena(tracker, alignment: alignment);
 
 /// A completion-aware bump allocator for per-frame transient GPU data.
@@ -222,10 +353,11 @@ FrameTransients createFrameTransients(
 /// block per submitting pass.
 ///
 /// Blocks are pooled: reuse is gated on the tracker's completion watermark,
-/// the pool grows with actual GPU queue depth, and idle blocks beyond the
-/// previous frame's usage (plus a spare) are dropped so memory shrinks back
-/// after load spikes. Requests larger than [blockLengthInBytes] get a
-/// dedicated buffer that is pooled the same way.
+/// the pool grows with actual GPU queue depth, and blocks unused for
+/// [kTransientIdleFrames] are released so memory shrinks back after load
+/// spikes. Requests larger than [blockLengthInBytes] use pooled
+/// power-of-two size classes so a changing visible-instance count does not
+/// allocate a new CPU/GPU buffer every frame.
 class TransientArena implements FrameTransients {
   TransientArena(
     this._tracker, {
@@ -261,14 +393,16 @@ class TransientArena implements FrameTransients {
   /// the tracker's watermark passes their stamp.
   final List<_TransientBlock> _sealed = [];
 
-  /// Standard-size blocks acquired by the previous/current frame, for the
-  /// shrink policy.
-  int _lastFrameBlockCount = 0;
-  int _thisFrameBlockCount = 0;
+  int _frame = 0;
 
   /// Total pooled blocks (open + sealed). For tests.
   @visibleForTesting
   int get blockCount => _open.length + _sealed.length;
+
+  /// Device buffers every [TransientArena] has created. For tests that
+  /// check steady-state rendering allocates nothing.
+  @visibleForTesting
+  static int buffersCreated = 0;
 
   /// Begins a new frame: applies the shrink policy and resets frame stats.
   /// Open blocks from the previous frame (possible when a frame emplaced
@@ -280,22 +414,9 @@ class TransientArena implements FrameTransients {
       _seal(block, _tracker.latestSubmission);
     }
     _open.clear();
-
-    // Shrink: drop completed standard blocks beyond last frame's usage plus
-    // one spare. Oversize blocks are dropped as soon as they complete (they
-    // are rare and their sizes rarely repeat).
+    _frame++;
     final completed = _tracker.completedThrough;
-    final keepStandard = _lastFrameBlockCount + 1;
-    var idleStandard = 0;
-    _sealed.removeWhere((block) {
-      if (block.stamp > completed) return false; // still in flight
-      if (block.oversize) return true;
-      idleStandard++;
-      return idleStandard > keepStandard;
-    });
-
-    _lastFrameBlockCount = _thisFrameBlockCount;
-    _thisFrameBlockCount = 0;
+    _sealed.removeWhere((block) => block.retireIfIdle(completed, _frame));
   }
 
   /// Decides where an emplacement of [length] lands: at the aligned offset
@@ -321,38 +442,46 @@ class TransientArena implements FrameTransients {
   }
 
   @override
+  gpu.BufferView emplaceTyped(TypedData data) => emplace(_bytesOf(data));
+
+  // A byte view of [data], memoized for the last list. Non-instanced draws
+  // pack into one reused scratch list, so consecutive draws share the view.
+  ByteData _bytesOf(TypedData data) {
+    if (data is ByteData) return data;
+    if (identical(data, _lastTyped)) return _lastTypedBytes!;
+    _lastTyped = data;
+    return _lastTypedBytes = ByteData.sublistView(data);
+  }
+
+  TypedData? _lastTyped;
+  ByteData? _lastTypedBytes;
+
+  @override
   gpu.BufferView emplace(ByteData bytes) {
     final length = bytes.lengthInBytes;
     if (length > blockLengthInBytes) {
       return _emplaceOversize(bytes);
     }
 
+    // Same math as [planEmplacement], inlined so the per-draw path builds no
+    // record.
     var block = _open.isEmpty ? null : _open.last;
     var offset = 0;
     if (block != null) {
-      final plan = planEmplacement(
-        cursor: block.cursor,
-        alignment: _alignment,
-        length: length,
-        blockLength: block.length,
-      );
-      offset = plan.offset;
-      if (plan.rollOver) block = null;
+      final alignment = _alignment;
+      final misalignment = block.cursor % alignment;
+      offset = misalignment == 0
+          ? block.cursor
+          : block.cursor + alignment - misalignment;
+      if (offset + length > block.length) block = null;
     }
     if (block == null) {
       block = _acquireBlock(blockLengthInBytes);
       _open.add(block);
-      _thisFrameBlockCount++;
       offset = 0;
     }
 
-    block.staging.buffer
-        .asUint8List(block.staging.offsetInBytes)
-        .setRange(
-          offset,
-          offset + length,
-          bytes.buffer.asUint8List(bytes.offsetInBytes, length),
-        );
+    block.stage(offset, bytes);
     block.cursor = offset + length;
     return gpu.BufferView(
       block.device,
@@ -362,15 +491,10 @@ class TransientArena implements FrameTransients {
   }
 
   gpu.BufferView _emplaceOversize(ByteData bytes) {
-    final block = _acquireBlock(bytes.lengthInBytes, oversize: true);
+    final capacity = _oversizeSizeClass(bytes.lengthInBytes);
+    final block = _acquireBlock(capacity, oversize: true);
     _open.add(block);
-    block.staging.buffer
-        .asUint8List(block.staging.offsetInBytes)
-        .setRange(
-          0,
-          bytes.lengthInBytes,
-          bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
-        );
+    block.stage(0, bytes);
     block.cursor = bytes.lengthInBytes;
     return gpu.BufferView(
       block.device,
@@ -379,28 +503,35 @@ class TransientArena implements FrameTransients {
     );
   }
 
-  /// Reuses a completed pooled block or creates a new one. For oversize
-  /// requests, a pooled oversize block is reused when it fits without more
-  /// than doubling the waste.
+  int _oversizeSizeClass(int length) {
+    var capacity = blockLengthInBytes;
+    while (capacity < length) {
+      capacity <<= 1;
+    }
+    return capacity;
+  }
+
+  /// Reuses a completed pooled block, most recently used first so surplus
+  /// blocks age out, or creates a new one.
   _TransientBlock _acquireBlock(int length, {bool oversize = false}) {
     final completed = _tracker.completedThrough;
-    for (var i = 0; i < _sealed.length; i++) {
+    for (var i = _sealed.length - 1; i >= 0; i--) {
       final block = _sealed[i];
       if (block.stamp > completed) continue;
       if (block.oversize != oversize) continue;
-      if (oversize && (block.length < length || block.length > 2 * length)) {
-        continue;
-      }
+      if (block.length != length) continue;
       _sealed.removeAt(i);
-      block.cursor = 0;
+      block
+        ..cursor = 0
+        ..lastUsed = _frame;
       return block;
     }
+    buffersCreated++;
     final device = gpu.gpuContext.createDeviceBuffer(
       gpu.StorageMode.hostVisible,
-      oversize ? length : blockLengthInBytes,
+      length,
     );
-    final capacity = oversize ? length : blockLengthInBytes;
-    return _TransientBlock(device, ByteData(capacity), capacity, oversize);
+    return _TransientBlock(device, length, oversize)..lastUsed = _frame;
   }
 
   /// Uploads and seals every open block. Runs just before each submission,
@@ -416,6 +547,9 @@ class TransientArena implements FrameTransients {
 
   void _seal(_TransientBlock block, int stamp) {
     if (block.cursor > 0) {
+      // TODO(webgpu-transients): upload `block.words` directly. A ByteData
+      // source misses the WebGPU buffer's whole-word copy for a Uint32List,
+      // which needs DeviceBuffer.overwrite to accept TypedData.
       final ok = block.device.overwrite(
         ByteData.sublistView(block.staging, 0, block.cursor),
       );
@@ -436,19 +570,104 @@ class TransientArena implements FrameTransients {
   }
 }
 
-class _TransientBlock {
-  _TransientBlock(this.device, this.staging, this.length, this.oversize);
+/// CPU staging for a [TransientArena] block, backed by 32-bit words.
+///
+/// Word storage keeps staging copies whole-word under dart2wasm, where 32-bit
+/// access to a byte-backed list is much slower.
+@visibleForTesting
+class TransientStagingBuffer {
+  TransientStagingBuffer(this.capacity)
+    : assert(capacity >= 0),
+      words = Uint32List((capacity + 3) >> 2) {
+    final full = ByteData.sublistView(words);
+    staging = (capacity & 3) == 0
+        ? full
+        : ByteData.sublistView(full, 0, capacity);
+    if (!kIsWasm) {
+      _bytes = words.buffer.asUint8List(0, capacity);
+    }
+  }
 
-  final gpu.DeviceBuffer device;
-  final ByteData staging;
-  final int length;
-  final bool oversize;
+  /// Above this size on non-Wasm runtimes, `Uint8List.setRange` beats a Dart
+  /// word loop; uniform blocks stay below it and avoid allocating a view.
+  static const int _wordCopyLimit = 1024;
+
+  final int capacity;
+  final Uint32List words;
+  late final ByteData staging;
+  Uint8List? _bytes;
 
   /// Bytes staged so far while open; reset when sealed.
   int cursor = 0;
 
+  /// Copies [bytes] into [words] at byte [offset].
+  void stage(int offset, ByteData bytes) {
+    final byteLength = bytes.lengthInBytes;
+    if (!kIsWasm && byteLength > _wordCopyLimit) {
+      _bytes!.setRange(
+        offset,
+        offset + byteLength,
+        bytes.buffer.asUint8List(bytes.offsetInBytes, byteLength),
+      );
+      return;
+    }
+    if ((offset & 3) == 0) {
+      final dstWord = offset >> 2;
+      final wordCount = byteLength >> 2;
+      for (var i = 0; i < wordCount; i++) {
+        words[dstWord + i] = bytes.getUint32(i << 2, Endian.host);
+      }
+      for (var b = wordCount << 2; b < byteLength; b++) {
+        staging.setUint8(offset + b, bytes.getUint8(b));
+      }
+      return;
+    }
+    final endOffset = offset + byteLength;
+    var dstPos = offset;
+    var srcPos = 0;
+    while (dstPos < endOffset && (dstPos & 3) != 0) {
+      staging.setUint8(dstPos, bytes.getUint8(srcPos));
+      dstPos++;
+      srcPos++;
+    }
+    final middleWords = (endOffset - dstPos) >> 2;
+    final dstWord = dstPos >> 2;
+    for (var i = 0; i < middleWords; i++) {
+      words[dstWord + i] = bytes.getUint32(srcPos, Endian.host);
+      srcPos += 4;
+    }
+    dstPos += middleWords << 2;
+    while (dstPos < endOffset) {
+      staging.setUint8(dstPos, bytes.getUint8(srcPos));
+      dstPos++;
+      srcPos++;
+    }
+  }
+}
+
+class _TransientBlock extends TransientStagingBuffer {
+  _TransientBlock(this.device, this.length, this.oversize, {bool staged = true})
+    : super(staged ? length : 0);
+
+  final gpu.DeviceBuffer device;
+  final int length;
+  final bool oversize;
+
+  /// Releases the device buffer when no submitted work still reads it and it
+  /// has sat unused past [kTransientIdleFrames], returning whether it did.
+  bool retireIfIdle(int completed, int frame) {
+    if (stamp > completed || frame - lastUsed <= kTransientIdleFrames) {
+      return false;
+    }
+    gpu.gpuHost.releaseBuffer(device);
+    return true;
+  }
+
   /// The last submission id that may reference this block's device buffer.
   int stamp = 0;
+
+  /// The owner's frame count when this block was last handed out.
+  int lastUsed = 0;
 }
 
 /// The renderer's per-frame uniform transients (alignment resolved from the
@@ -462,4 +681,5 @@ final FrameTransients uniformTransients = createFrameTransients(
 final FrameTransients instanceTransients = createFrameTransients(
   rendererSubmissions,
   alignment: 16,
+  vertexData: true,
 );

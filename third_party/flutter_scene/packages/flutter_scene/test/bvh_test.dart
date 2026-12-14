@@ -17,6 +17,7 @@ class _StubGeometry extends Geometry {
     Matrix4 cameraTransform,
     Vector3 cameraPosition, {
     gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
   }) {
     throw UnsupportedError('Stub geometry is not renderable');
   }
@@ -31,6 +32,15 @@ class _StubMaterial extends Material {
   ) {
     throw UnsupportedError('Stub material is not renderable');
   }
+}
+
+class _InputMaterial extends _StubMaterial {
+  _InputMaterial(this.inputs);
+
+  final Set<RenderInput> inputs;
+
+  @override
+  Set<RenderInput> get sceneInputs => inputs;
 }
 
 RenderItem _renderItem() =>
@@ -91,6 +101,21 @@ void main() {
       final hits = <RenderItem>{};
       Bvh.build(items).query(frustum, hits.add);
       expect(hits, items.toSet());
+    });
+
+    test('additional planes reject boxes outside their visible half-space', () {
+      final items = [_itemAt(0), _itemAt(4), _itemAt(8)];
+      final frustum = Frustum.matrix(
+        makeOrthographicMatrix(-100, 100, -100, 100, -100, 100),
+      );
+      final hits = <RenderItem>{};
+      Bvh.build(items).query(
+        frustum,
+        hits.add,
+        additionalPlanes: [Plane.components(1, 0, 0, -5)],
+      );
+
+      expect(hits, {items[2]});
     });
 
     test('refit tracks an item that moved', () {
@@ -172,6 +197,29 @@ void main() {
       expect(hits.contains(unbounded), isTrue);
       expect(hits.contains(optedOut), isTrue);
       expect(hits.contains(bounded), isFalse);
+    });
+
+    test('material inputs include only visible frustum candidates', () {
+      final scene = RenderScene();
+      final visible = _itemAt(0)
+        ..visible = true
+        ..material = _InputMaterial(const {RenderInput.opaqueSceneColor});
+      final offscreen = _itemAt(1000)
+        ..visible = true
+        ..material = _InputMaterial(const {RenderInput.depth});
+      final hidden = _itemAt(0)
+        ..visible = false
+        ..material = _InputMaterial(const {RenderInput.filteredSceneColor});
+      scene.add(visible);
+      scene.add(offscreen);
+      scene.add(hidden);
+      scene.rebuildIfDirty();
+
+      final inputs = scene.collectMaterialInputs(
+        Frustum.matrix(makeOrthographicMatrix(-5, 5, -5, 5, -5, 5)),
+      );
+
+      expect(inputs, const {RenderInput.opaqueSceneColor});
     });
   });
 }

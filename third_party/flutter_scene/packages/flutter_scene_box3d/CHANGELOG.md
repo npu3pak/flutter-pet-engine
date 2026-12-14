@@ -1,3 +1,21 @@
+## 0.2.2
+
+* Widen the `flutter_scene` constraint to `^0.24.0` and the `scene` constraint to `^0.4.0`.
+* Require `box3d` 0.1.2, which allows `code_assets` 2.x.
+* Add an example, and fix the README quick start, which lacked the `package:flutter_scene/physics.dart` import.
+* Document that a triangle mesh collider collides from its front (counter-clockwise) face only.
+
+## 0.2.1
+
+* Widen the `scene` constraint to `^0.3.0`. No API changes.
+
+## 0.2.0
+
+* BREAKING: the backend now implements the `PhysicsSimulation` contract from `package:scene`; the runtime dependency moved from `flutter_scene` to `scene`.
+* BREAKING: removed the `Box3dRigidBody`, `Box3dCollider`, and `Box3dJoint` types; construct only `Box3dPhysicsWorld` and attach flutter_scene's generic `RigidBody`, `Collider`, and joint components.
+* BREAKING: wrap the world in flutter_scene's `PhysicsWorld` now, `PhysicsWorld(Box3dPhysicsWorld(...))`, instead of adding the concrete components directly.
+* Require `box3d` `^0.1.1` for the Android native load fix.
+
 ## 0.1.0
 
 - Initial release. Implements the physics simulation contract from

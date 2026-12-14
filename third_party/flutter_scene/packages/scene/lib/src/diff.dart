@@ -138,9 +138,7 @@ SceneDiff diffScene(SceneDocument oldDocument, SceneDocument newDocument) {
 
     final change = NodeChange(
       id,
-      transform:
-          !_transformsEqual(oldNode.transform, newNode.transform) ||
-          oldNode.excludeFromWindingParity != newNode.excludeFromWindingParity,
+      transform: !_transformsEqual(oldNode.transform, newNode.transform),
       name: oldNode.name != newNode.name,
       layers: oldNode.layers != newNode.layers,
       visible: oldNode.visible != newNode.visible,
@@ -240,6 +238,7 @@ List<LocalId> _resourcePayloads(ResourceSpec resource) => switch (resource) {
   GeometryResource() => [
     if (resource.vertices != null) resource.vertices!,
     if (resource.indices != null) resource.indices!,
+    if (resource.morphTargets != null) resource.morphTargets!.deltas,
   ],
   TextureResource() => [if (resource.payload != null) resource.payload!],
   _ => const [],
@@ -325,7 +324,8 @@ bool _animationsChanged(
     final newAnimation = newDocument.animations[id]!;
     if (oldAnimation == null) return true;
     if (oldAnimation.name != newAnimation.name) return true;
-    if (oldAnimation.channels.length != newAnimation.channels.length) {
+    if (oldAnimation.channels.length != newAnimation.channels.length ||
+        oldAnimation.pathChannels.length != newAnimation.pathChannels.length) {
       return true;
     }
     for (var i = 0; i < newAnimation.channels.length; i++) {
@@ -334,6 +334,27 @@ bool _animationsChanged(
       if (oldChannel.target != newChannel.target ||
           oldChannel.targetName != newChannel.targetName ||
           oldChannel.property != newChannel.property) {
+        return true;
+      }
+      if (retargeted.contains(newChannel.target)) return true;
+      if (!_payloadsEqual(
+            oldDocument.payload(oldChannel.timeline),
+            newDocument.payload(newChannel.timeline),
+          ) ||
+          !_payloadsEqual(
+            oldDocument.payload(oldChannel.keyframes),
+            newDocument.payload(newChannel.keyframes),
+          )) {
+        return true;
+      }
+    }
+    for (var i = 0; i < newAnimation.pathChannels.length; i++) {
+      final oldChannel = oldAnimation.pathChannels[i];
+      final newChannel = newAnimation.pathChannels[i];
+      if (oldChannel.target != newChannel.target ||
+          oldChannel.targetName != newChannel.targetName ||
+          oldChannel.path != newChannel.path ||
+          oldChannel.step != newChannel.step) {
         return true;
       }
       if (retargeted.contains(newChannel.target)) return true;

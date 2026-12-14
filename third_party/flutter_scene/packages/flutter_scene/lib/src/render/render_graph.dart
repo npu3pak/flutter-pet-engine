@@ -1,6 +1,15 @@
-import 'package:flutter/foundation.dart';
+import 'dart:developer' as developer;
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart' show internal, visibleForTesting;
+import 'package:flutter_scene/src/external_bytes.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
+import 'package:flutter_scene/src/render/draw_recorder.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/render_profile.dart';
+import 'package:flutter_scene/src/texture/texture_registry.dart'
+    show gpuTextureBytes;
+import 'package:flutter_scene/src/render/render_stats.dart';
 
 /// A typed scratch store passed between [RenderPass]es within a single
 /// frame.
@@ -34,12 +43,116 @@ class Blackboard {
   void _clear() => _entries.clear();
 }
 
+/// Observes one [RenderGraph.execute] run: pass boundaries with CPU times,
+/// every blackboard read/write, and every transient-texture acquisition.
+///
+/// Attached only for capture frames (the render graph inspector); steady
+/// state frames pay nothing. Reads and writes made while a pass executes
+/// belong to that pass; acquisitions made while the graph is being built
+/// (before execute) arrive with no current pass.
+abstract interface class RenderGraphObserver {
+  void onPassBegin(RenderGraphPass pass, int indexInGraph);
+  void onPassEnd(RenderGraphPass pass, int elapsedMicros);
+  void onBlackboardRead(Object key, Object? value);
+  void onBlackboardWrite(Object key, Object? value);
+  void onTextureAcquired(
+    TransientTextureDescriptor descriptor,
+    gpu.Texture texture,
+  );
+}
+
+/// A [Blackboard] view that reports every access to an observer while
+/// delegating storage to the wrapped board.
+class _RecordingBlackboard extends Blackboard {
+  _RecordingBlackboard(this._inner, this._observer);
+
+  final Blackboard _inner;
+  final RenderGraphObserver _observer;
+
+  @override
+  T? get<T>(Object key) {
+    final value = _inner.get<T>(key);
+    _observer.onBlackboardRead(key, value);
+    return value;
+  }
+
+  @override
+  T require<T>(Object key) {
+    final value = _inner.require<T>(key);
+    _observer.onBlackboardRead(key, value);
+    return value;
+  }
+
+  @override
+  void set(Object key, Object? value) {
+    _inner.set(key, value);
+    _observer.onBlackboardWrite(key, value);
+  }
+}
+
+/// A [TransientWriter] view that reports every emplacement to a draw
+/// recorder, so a capture can attribute uniform bytes to the draw that
+/// follows them.
+class _RecordingTransientWriter implements TransientWriter {
+  _RecordingTransientWriter(this._inner, this._recorder);
+
+  final TransientWriter _inner;
+  final DrawRecorder _recorder;
+
+  @override
+  gpu.BufferView emplace(ByteData bytes) {
+    _recorder.onUniformEmplaced(bytes);
+    return _inner.emplace(bytes);
+  }
+}
+
+/// A [TransientTexturePool] view that reports acquisitions to an observer
+/// while delegating to the wrapped pool (which owns all texture state).
+/// {@category Rendering}
+class ObservedTexturePool extends TransientTexturePool {
+  ObservedTexturePool(this._inner, this._observer)
+    : super(framesInFlight: _inner.framesInFlight);
+
+  final TransientTexturePool _inner;
+  final RenderGraphObserver _observer;
+
+  @override
+  void beginFrame() => _inner.beginFrame();
+
+  @override
+  gpu.Texture acquire(TransientTextureDescriptor descriptor) {
+    final texture = _inner.acquire(descriptor);
+    _observer.onTextureAcquired(descriptor, texture);
+    return texture;
+  }
+
+  // Capture frames keep distinct physical targets per descriptor so pass
+  // boundary snapshots never alias over an earlier pass's image.
+  @override
+  gpu.Texture acquireScoped(TransientTextureDescriptor descriptor) =>
+      acquire(descriptor);
+
+  @override
+  void releaseScoped(gpu.Texture texture) {}
+
+  @override
+  void clear() => _inner.clear();
+
+  @override
+  int get residentBytes => _inner.residentBytes;
+
+  @override
+  int get heldTextureCount => _inner.heldTextureCount;
+}
+
 /// Description of a transient GPU texture requested from a
 /// [TransientTexturePool].
 ///
 /// Two descriptors that compare equal share a pool slot, so a pass that
 /// needs two live textures with otherwise-identical parameters in the
-/// same frame must distinguish them with [debugName].
+/// same frame must distinguish them with [debugName], and a color target
+/// that can be rendered with more than one depth setup must distinguish
+/// them with [attachmentKey].
 class TransientTextureDescriptor {
   const TransientTextureDescriptor({
     required this.width,
@@ -49,6 +162,7 @@ class TransientTextureDescriptor {
     this.storageMode = gpu.StorageMode.devicePrivate,
     this.enableShaderReadUsage = true,
     this.debugName,
+    this.attachmentKey,
   });
 
   /// A color render target at the given size/format with no MSAA.
@@ -57,6 +171,7 @@ class TransientTextureDescriptor {
     required int height,
     required gpu.PixelFormat format,
     String? debugName,
+    String? attachmentKey,
   }) : this(
          width: width,
          height: height,
@@ -64,6 +179,7 @@ class TransientTextureDescriptor {
          storageMode: gpu.StorageMode.devicePrivate,
          enableShaderReadUsage: true,
          debugName: debugName,
+         attachmentKey: attachmentKey,
        );
 
   /// A depth/stencil attachment at the given size. Lives in transient
@@ -98,6 +214,23 @@ class TransientTextureDescriptor {
   /// separate pool slots. Does not affect the allocated texture.
   final String? debugName;
 
+  /// Names the depth/stencil setup a color target is rendered with, so a
+  /// target that can be drawn with different depth attachments (or as an
+  /// MSAA resolve target with none) gets a separate pool slot per setup.
+  ///
+  /// The GLES backend caches one framebuffer per color texture and attaches
+  /// depth only when that framebuffer is first created, so reusing a texture
+  /// with a different depth attachment silently renders with the old one
+  /// (or with no depth test at all). Keeping each setup on its own texture
+  /// sidesteps that on every backend at the cost of one extra ring per
+  /// setup a view actually switches through. Must be stable across frames
+  /// for a given configuration; a per-frame value defeats pooling.
+  /// Does not affect the allocated texture.
+  // TODO(gles-fbo-cache): drop once the pubspec Flutter floor carries the
+  // engine fix that re-attaches depth/stencil when the cached FBO's
+  // attachments differ from the requested ones.
+  final String? attachmentKey;
+
   @override
   bool operator ==(Object other) =>
       other is TransientTextureDescriptor &&
@@ -107,7 +240,8 @@ class TransientTextureDescriptor {
       other.sampleCount == sampleCount &&
       other.storageMode == storageMode &&
       other.enableShaderReadUsage == enableShaderReadUsage &&
-      other.debugName == debugName;
+      other.debugName == debugName &&
+      other.attachmentKey == attachmentKey;
 
   @override
   int get hashCode => Object.hash(
@@ -118,42 +252,81 @@ class TransientTextureDescriptor {
     storageMode,
     enableShaderReadUsage,
     debugName,
+    attachmentKey,
   );
+}
+
+/// [descriptor] without its debug name, so textures of the same physical
+/// shape share a key.
+TransientTextureDescriptor _physicalKey(
+  TransientTextureDescriptor descriptor,
+) => TransientTextureDescriptor(
+  width: descriptor.width,
+  height: descriptor.height,
+  format: descriptor.format,
+  sampleCount: descriptor.sampleCount,
+  storageMode: descriptor.storageMode,
+  enableShaderReadUsage: descriptor.enableShaderReadUsage,
+  attachmentKey: descriptor.attachmentKey,
+);
+
+class _AliasedSlot {
+  _AliasedSlot(int framesInFlight)
+    : ring = List<gpu.Texture?>.filled(framesInFlight, null);
+
+  final List<gpu.Texture?> ring;
+  bool inUse = false;
 }
 
 /// Recycles GPU textures used as transient render-graph attachments
 /// across frames.
 ///
-/// Keyed by [TransientTextureDescriptor]; for each descriptor it keeps a
-/// ring of [framesInFlight] textures so a texture written this frame is
-/// not overwritten while an earlier frame still references it. This is the
-/// minimal "transient resource" mechanism — there is no intra-frame
-/// lifetime aliasing; a pass that needs two simultaneously-live textures
-/// of the same shape must give them distinct [TransientTextureDescriptor.debugName]s.
+/// [acquire] keeps a ring of [framesInFlight] textures per
+/// [TransientTextureDescriptor] so a texture written this frame is not
+/// overwritten while an earlier frame still references it; passes that need
+/// two simultaneously-live textures of the same shape via [acquire] must give
+/// them distinct [TransientTextureDescriptor.debugName]s. Passes with
+/// explicit non-overlapping lifetimes can opt into intra-frame physical slot
+/// aliasing via [acquireScoped] and [releaseScoped].
 class TransientTexturePool {
   TransientTexturePool({this.framesInFlight = 2});
 
   final int framesInFlight;
   final Map<TransientTextureDescriptor, List<gpu.Texture?>> _rings = {};
+  final Map<TransientTextureDescriptor, List<_AliasedSlot>> _aliasedPools = {};
+  final Map<gpu.Texture, _AliasedSlot> _activeScopedSlots = Map.identity();
   int _frame = 0;
 
-  /// Rings retired by [clear] whose textures must stay referenced until the
-  /// frames that may still use them have completed. Dropping the Dart
-  /// references immediately lets the finalizer free the native image while
-  /// the GPU still reads it as a render target, which crashes the Vulkan
-  /// driver at render-pass begin (Mali) — GLES happens to defer deletion and
-  /// survives. Kept for [framesInFlight] frames, the same window the pool
-  /// already trusts for texture reuse.
-  final List<_RetiredRings> _retired = [];
+  /// Textures every [TransientTexturePool] has created. For tests that check
+  /// steady-state rendering allocates nothing.
+  @visibleForTesting
+  static int texturesCreated = 0;
 
   /// Advances to the next frame's ring slot. Call once per frame before
   /// any [acquire] calls.
   void beginFrame() {
-    _frame = (_frame + 1) % framesInFlight;
-    for (var i = _retired.length - 1; i >= 0; i--) {
-      final batch = _retired[i];
-      if (--batch.framesLeft <= 0) _retired.removeAt(i);
+    _activeScopedSlots.clear();
+    for (final slots in _aliasedPools.values) {
+      for (final slot in slots) {
+        slot.inUse = false;
+      }
     }
+    _frame = (_frame + 1) % framesInFlight;
+  }
+
+  gpu.Texture _allocate(TransientTextureDescriptor descriptor) {
+    texturesCreated++;
+    final texture = gpu.gpuContext.createTexture(
+      descriptor.storageMode,
+      descriptor.width,
+      descriptor.height,
+      sampleCount: descriptor.sampleCount,
+      format: descriptor.format,
+      enableRenderTargetUsage: true,
+      enableShaderReadUsage: descriptor.enableShaderReadUsage,
+    );
+    statesExternalBytes(texture, gpuTextureBytes(texture));
+    return texture;
   }
 
   /// Returns a texture matching [descriptor] from the pool for the
@@ -163,39 +336,106 @@ class TransientTexturePool {
       descriptor,
       () => List<gpu.Texture?>.filled(framesInFlight, null),
     );
-    var texture = ring[_frame];
-    if (texture == null) {
-      texture = gpu.gpuContext.createTexture(
-        descriptor.storageMode,
-        descriptor.width,
-        descriptor.height,
-        sampleCount: descriptor.sampleCount,
-        format: descriptor.format,
-        enableRenderTargetUsage: true,
-        enableShaderReadUsage: descriptor.enableShaderReadUsage,
-      );
-      ring[_frame] = texture;
+    return ring[_frame] ??= _allocate(descriptor);
+  }
+
+  /// Acquires an intra-frame aliasable texture matching [descriptor]'s
+  /// physical properties (ignoring [TransientTextureDescriptor.debugName],
+  /// while preserving format, size, sample count, storage mode, shader-read
+  /// usage, and [TransientTextureDescriptor.attachmentKey]).
+  ///
+  /// Call [releaseScoped] once the frame's last reader has submitted its
+  /// command buffer so later passes in the same frame can reuse the physical
+  /// slot. Because aliased targets may retain prior pass pixels, writers must
+  /// clear with [gpu.LoadAction.clear] or overwrite every pixel. Cross-frame
+  /// [framesInFlight] isolation is preserved per slot.
+  @internal
+  gpu.Texture acquireScoped(TransientTextureDescriptor descriptor) {
+    final key = _physicalKey(descriptor);
+    final slots = _aliasedPools.putIfAbsent(key, () => <_AliasedSlot>[]);
+    _AliasedSlot? chosen;
+    for (var i = 0; i < slots.length; i++) {
+      if (!slots[i].inUse) {
+        chosen = slots[i];
+        break;
+      }
     }
+    if (chosen == null) {
+      chosen = _AliasedSlot(framesInFlight);
+      slots.add(chosen);
+    }
+    chosen.inUse = true;
+    final texture = chosen.ring[_frame] ??= _allocate(descriptor);
+    _activeScopedSlots[texture] = chosen;
     return texture;
   }
 
-  /// Drops all cached textures. The next [acquire] for any descriptor
-  /// reallocates. Call when the output size changes so stale-sized
-  /// textures aren't kept alive — the old ones are released after
-  /// [framesInFlight] frames, not immediately (see [_retired]).
-  void clear() {
-    if (_rings.isEmpty) return;
-    _retired.add(_RetiredRings(Map.of(_rings), framesInFlight));
-    _rings.clear();
+  /// Marks a texture obtained from [acquireScoped] free for intra-frame reuse
+  /// by subsequent compatible passes. No-op for non-scoped textures.
+  @internal
+  void releaseScoped(gpu.Texture texture) {
+    final slot = _activeScopedSlots.remove(texture);
+    if (slot != null) {
+      slot.inUse = false;
+    }
   }
-}
 
-/// One retired set of transient rings, kept alive for [framesLeft] frames.
-class _RetiredRings {
-  _RetiredRings(this.rings, this.framesLeft);
+  /// Releases all cached textures. The next [acquire] for any descriptor
+  /// reallocates. Call when the output size changes so stale-sized
+  /// textures aren't kept alive, or to give the memory back under pressure.
+  ///
+  /// Every texture this pool handed out is invalid afterwards, so call it
+  /// between frames. Work already submitted is unaffected.
+  void clear() {
+    for (final ring in _rings.values) {
+      for (final texture in ring) {
+        if (texture != null) gpu.gpuHost.releaseTexture(texture);
+      }
+    }
+    _rings.clear();
+    for (final slots in _aliasedPools.values) {
+      for (final slot in slots) {
+        for (final texture in slot.ring) {
+          if (texture != null) gpu.gpuHost.releaseTexture(texture);
+        }
+      }
+    }
+    _aliasedPools.clear();
+    _activeScopedSlots.clear();
+  }
 
-  final Map<TransientTextureDescriptor, List<gpu.Texture?>> rings;
-  int framesLeft;
+  /// Resident bytes of every texture the pool holds, summed across mip chains.
+  int get residentBytes {
+    var bytes = 0;
+    for (final ring in _rings.values) {
+      for (final texture in ring) {
+        if (texture != null) bytes += gpuTextureBytes(texture);
+      }
+    }
+    for (final slots in _aliasedPools.values) {
+      for (final slot in slots) {
+        for (final texture in slot.ring) {
+          if (texture != null) bytes += gpuTextureBytes(texture);
+        }
+      }
+    }
+    return bytes;
+  }
+
+  /// The number of textures the pool holds across every descriptor's ring.
+  @internal
+  int get heldTextureCount {
+    var count = _rings.values.fold(
+      0,
+      (sum, ring) => sum + ring.nonNulls.length,
+    );
+    for (final slots in _aliasedPools.values) {
+      for (final slot in slots) {
+        count += slot.ring.nonNulls.length;
+      }
+    }
+    return count;
+  }
 }
 
 /// Per-frame state handed to every [RenderGraphPass] when the graph
@@ -219,28 +459,6 @@ class RenderGraphContext {
   final TransientWriter transientsBuffer;
   final TransientTexturePool texturePool;
   final Blackboard blackboard;
-}
-
-/// A pass that writes precomputed entries into the blackboard before the
-/// rest of the graph runs.
-///
-/// Used when a view reuses results another view of the same frame already
-/// produced (the shared shadow atlas, prepass depth, or ambient occlusion):
-/// the producing pass is omitted from this view's graph, and this pass makes
-/// its published handles available to the consumers that follow. Runs first,
-/// so it must be the first pass added to the graph.
-class BlackboardSeedPass extends RenderGraphPass {
-  BlackboardSeedPass(this.entries);
-
-  final Map<Object, Object?> entries;
-
-  @override
-  String get name => 'BlackboardSeedPass';
-
-  @override
-  void execute(RenderGraphContext context) {
-    entries.forEach(context.blackboard.set);
-  }
 }
 
 /// A single unit of rendering work in a [RenderGraph].
@@ -272,14 +490,10 @@ abstract class RenderGraphPass {
 /// synchronization internally), alias transient memory, or cull unused
 /// passes.
 class RenderGraph {
+  static final RenderProfileAccumulator _profile = RenderProfileAccumulator();
+
   final List<RenderGraphPass> _passes = [];
   final Blackboard _blackboard = Blackboard();
-
-  /// Enables per-pass timing logs when the app is built with `perf.log`.
-  static const bool _perfLog = bool.fromEnvironment('perf.log');
-  static final Map<String, double> _passMs = {};
-  static int _passWindowMs = 0;
-  static int _passFrames = 0;
 
   /// Appends [pass] to the end of the execution order.
   void addPass(RenderGraphPass pass) => _passes.add(pass);
@@ -288,42 +502,86 @@ class RenderGraph {
   /// uniforms and [texturePool] for transient attachments. Each pass
   /// creates and submits its own command buffer. Clears the blackboard
   /// first so state never leaks between frames.
+  ///
+  /// Every pass is stopwatched and its counter delta recorded into [stats]
+  /// (when given), and emitted as a `dart:developer` timeline event when
+  /// [RenderStats.timelineEvents] is on. With an [observer] attached (a
+  /// capture frame), passes also run against a recording blackboard and
+  /// boundaries are reported to it.
   void execute({
     required TransientWriter transientsBuffer,
     required TransientTexturePool texturePool,
+    RenderGraphObserver? observer,
+    RenderViewStats? stats,
   }) {
     _blackboard._clear();
+    // An observer that also records draws gets the encoders' draw context
+    // and every uniform emplacement for the frame.
+    final recorder = observer is DrawRecorder ? observer as DrawRecorder : null;
     final context = RenderGraphContext(
-      transientsBuffer: transientsBuffer,
+      transientsBuffer: recorder == null
+          ? transientsBuffer
+          : _RecordingTransientWriter(transientsBuffer, recorder),
       texturePool: texturePool,
-      blackboard: _blackboard,
+      blackboard: observer == null
+          ? _blackboard
+          : _RecordingBlackboard(_blackboard, observer),
     );
-    for (final pass in _passes) {
-      if (!_perfLog) {
-        pass.execute(context);
-        continue;
+    final timeline = RenderStats.timelineEvents;
+    final stopwatch = Stopwatch();
+    for (var i = 0; i < _passes.length; i++) {
+      final pass = _passes[i];
+      final passStats = stats == null
+          ? null
+          : RenderPassStats(name: pass.name, indexInGraph: i);
+      if (passStats != null) {
+        stats!.passes.add(passStats);
+        _passStart.copyFrom(activeRenderCounters);
       }
-      final sw = Stopwatch()..start();
-      pass.execute(context);
-      sw.stop();
-      _passMs[pass.name] =
-          (_passMs[pass.name] ?? 0) + sw.elapsedMicroseconds / 1000;
+      observer?.onPassBegin(pass, i);
+      if (recorder != null) {
+        recorder.clearContext();
+        activeDrawRecorder = recorder;
+      }
+      if (timeline) developer.Timeline.startSync(pass.name);
+      stopwatch
+        ..reset()
+        ..start();
+      try {
+        pass.execute(context);
+      } finally {
+        activeDrawRecorder = null;
+      }
+      stopwatch.stop();
+      if (timeline) developer.Timeline.finishSync();
+      final elapsed = stopwatch.elapsedMicroseconds;
+      // Settle the counters before the observer runs, since a capture copies
+      // textures at the pass boundary and those draws are not the pass's.
+      if (passStats != null) {
+        passStats.cpuMicros = elapsed;
+        passStats.counters.setDelta(_passStart, activeRenderCounters);
+      }
+      observer?.onPassEnd(pass, elapsed);
+      if (profileRendering) {
+        _profile.add(pass.name, elapsed, trackMax: true);
+      }
     }
-    if (_perfLog) _flushPassLog();
+    if (profileRendering) {
+      final snapshot = _profile.endSample();
+      if (snapshot == null) return;
+      final entries = snapshot.totals.keys.toList()
+        ..sort((a, b) => snapshot.totals[b]!.compareTo(snapshot.totals[a]!));
+      final summary = entries
+          .map(
+            (name) =>
+                '${name}_mean_us=${snapshot.mean(name)} '
+                '${name}_max_us=${snapshot.max(name)}',
+          )
+          .join(' ');
+      // ignore: avoid_print
+      print('FLUTTER_SCENE_PROFILE $summary');
+    }
   }
 
-  static void _flushPassLog() {
-    _passFrames++;
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (_passWindowMs == 0) _passWindowMs = now;
-    if (now - _passWindowMs < 2000) return;
-    final frames = _passFrames;
-    final parts = _passMs.entries
-        .map((e) => '${e.key}=${(e.value / frames).toStringAsFixed(2)}')
-        .join(' ');
-    debugPrint('[perf-pass] frames=$frames $parts');
-    _passMs.clear();
-    _passFrames = 0;
-    _passWindowMs = now;
-  }
+  static final RenderCounters _passStart = RenderCounters();
 }

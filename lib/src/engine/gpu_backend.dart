@@ -42,8 +42,18 @@ GpuBackend classifyGpuBackend({
 /// platforms are Metal by definition.
 GpuBackend detectGpuBackend() {
   if (Platform.isIOS || Platform.isMacOS) return GpuBackend.metal;
-  return classifyGpuBackend(
-    isApple: false,
-    supportsRenderToMipLevels: GpuCapabilities.supportsRenderToMipLevels,
-  );
+  // Windows and Linux render through Impeller's OpenGL ES backend on ANGLE.
+  if (Platform.isWindows || Platform.isLinux) return GpuBackend.openglEs;
+  if (Platform.isAndroid) {
+    try {
+      return classifyGpuBackend(
+        isApple: false,
+        supportsRenderToMipLevels: GpuCapabilities.supportsRenderToMipLevels,
+      );
+    } catch (_) {
+      // Headless tests and tool passes have no live Flutter GPU context.
+      return GpuBackend.openglEs;
+    }
+  }
+  return GpuBackend.unknown;
 }

@@ -12,9 +12,11 @@ import 'scene_geometry.dart';
 
 /// Assembles geometry from raw vertices and engine primitives.
 ///
-/// All operations preserve the engine's winding convention: triangles wind so
-/// their right-hand cross product points inward, while the stored normal
-/// points outward (the fork's front-face rule).
+/// Authored operations take legacy (pre-flutter_scene-0.23) winding inputs
+/// and emit CCW triangles for the engine's current front-face rule: the
+/// right-hand cross product points along the stored outward normal.
+/// [addGeometry] copies already-CCW geometry and only flips on mirroring
+/// transforms.
 class GeometryBuilder {
   GeometryBuilder({bool deduplicate = false}) : _deduplicate = deduplicate;
 
@@ -74,8 +76,13 @@ class GeometryBuilder {
     return index;
   }
 
-  /// Adds a triangle referencing three previously added vertex indices.
-  void addTriangle(int a, int b, int c) => _indices.addAll([a, b, c]);
+  /// Adds a triangle authored under the legacy (pre-CCW) winding convention;
+  /// the emitted indices are reversed so the outward side becomes the front
+  /// face under the fork's CCW rule.
+  void addTriangle(int a, int b, int c) => _indices.addAll([a, c, b]);
+
+  /// Emits an already-CCW triangle without the legacy-authored reversal.
+  void _addCcWTriangle(int a, int b, int c) => _indices.addAll([a, b, c]);
 
   // ── geometry operations ──────────────────────────────────────────────
 
@@ -128,18 +135,18 @@ class GeometryBuilder {
         final b = base + indices[t + 1];
         final c = base + indices[t + 2];
         if (flip) {
-          addTriangle(a, c, b);
+          _addCcWTriangle(a, c, b);
         } else {
-          addTriangle(a, b, c);
+          _addCcWTriangle(a, b, c);
         }
       }
     } else {
       for (var i = 0; i + 2 < data.vertexCount; i += 3) {
         final a = base + i;
         if (flip) {
-          addTriangle(a, a + 2, a + 1);
+          _addCcWTriangle(a, a + 2, a + 1);
         } else {
-          addTriangle(a, a + 1, a + 2);
+          _addCcWTriangle(a, a + 1, a + 2);
         }
       }
     }

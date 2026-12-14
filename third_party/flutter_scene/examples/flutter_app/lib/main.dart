@@ -2,23 +2,37 @@ import 'package:example_app/example_car.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_scene/scene.dart'
     show
+        AmbientOcclusionMethod,
         AntiAliasingMode,
         DepthOfFieldQuality,
+        DirectionalShadowFilter,
+        FogMode,
+        IrradianceInjectionResolution,
+        IrradianceVolumeMode,
+        SsrDebugView,
+        ToneMappingMode,
+        RenderQualityTier,
         Scene,
         PostInsertion,
         ShadowCasterFaces,
         SpecularAmbientOcclusionMode;
 import 'package:flutter_scene_rapier/flutter_scene_rapier.dart'
     show RapierWorld;
+import 'package:vector_math/vector_math.dart' show Vector3;
 import 'package:flutter_scene_box3d/flutter_scene_box3d.dart'
     show Box3dPhysicsWorld;
 import 'package:example_app/example_animation.dart';
+import 'example_area_lights.dart';
+import 'example_reflection_probes.dart';
 
 import 'example_accessibility.dart';
 import 'example_audio.dart';
 import 'example_auto_exposure.dart';
+import 'example_cloth.dart';
 import 'example_configurator.dart';
+import 'example_dice_shadows.dart';
 import 'example_dicom.dart';
+import 'example_kit.dart';
 import 'example_lights.dart';
 import 'example_spot_shadow.dart';
 import 'example_fscene.dart';
@@ -29,21 +43,30 @@ import 'example_fscene_stream.dart';
 import 'example_lod.dart';
 import 'example_logo.dart';
 import 'example_materialize.dart';
+import 'example_multiplayer.dart';
 import 'example_nav_route.dart';
 import 'example_physics.dart';
 import 'example_physics_box3d.dart';
 import 'example_physics_car.dart';
 import 'example_render_target.dart';
+import 'example_luts.dart';
 import 'example_settings.dart';
+import 'example_chrome.dart';
 import 'example_shapes.dart';
 import 'example_explosion.dart';
+import 'example_external_texture.dart';
 import 'example_particles.dart';
+import 'example_planar_mirror.dart';
 import 'example_splats.dart';
 import 'example_skybox.dart';
 import 'example_ssr.dart';
+import 'example_widget_inset.dart';
 import 'example_widget_texture.dart';
 import 'example_split_screen.dart';
 import 'example_stress_tests.dart';
+import 'example_debug_views.dart';
+import 'example_depth_precision.dart';
+import 'example_raw_shader.dart';
 import 'example_toon.dart';
 import 'example_toon_fmat.dart';
 import 'example_vertex_curve.dart';
@@ -69,7 +92,7 @@ final Map<String, ExampleSettings Function()> settingsDefaults = {
     ..ambientOcclusion.enabled = true
     ..ambientOcclusion.halfResolution = true
     ..ambientOcclusion.radius = 0.66
-    ..ambientOcclusion.intensity = 2.02
+    ..ambientOcclusion.intensity = 1.01
     ..ambientOcclusion.bias = 0.053
     ..ambientOcclusion.sampleCount = 17
     ..colorGrading.enabled = true
@@ -102,9 +125,106 @@ final Map<String, ExampleSettings Function()> settingsDefaults = {
     ..vignette.intensity = 0.71
     ..vignette.radius = 0.71
     ..vignette.smoothness = 0.5,
+  // The car's showroom look, a softened key with contact shadows, ground-truth
+  // occlusion carrying bounce light into the arches, a cool contrasty grade,
+  // and a wide-open lens flaring off the bodywork highlights. Chromatic
+  // aberration and god rays are tuned but left switched off, so turning either
+  // back on picks up where it was rather than at the stock value.
+  'Car': () => ExampleSettings()
+    ..lightIntensity = 2.043
+    ..shadowSoftness = 0.053
+    ..contactShadows = true
+    ..exposure = 1.954
+    ..environmentIntensity = 1.022
+    ..ambientOcclusion.enabled = true
+    ..ambientOcclusion.method = AmbientOcclusionMethod.groundTruth
+    ..ambientOcclusion.visibilityBitmask = true
+    ..ambientOcclusion.thickness = 0.338
+    ..ambientOcclusion.multiBounce = 0.611
+    ..ambientOcclusion.indirectLight = 7.148
+    ..ambientOcclusion.specularMode = SpecularAmbientOcclusionMode.simple
+    ..colorGrading.enabled = true
+    ..colorGrading.brightness = 1.007
+    ..colorGrading.contrast = 1.203
+    ..colorGrading.saturation = 1.110
+    ..colorGrading.temperature = -0.118
+    ..colorGrading.tint = -0.161
+    ..bloom.enabled = true
+    ..bloom.threshold = 0.876
+    ..bloom.intensity = 0.191
+    ..bloom.lensFlare.enabled = true
+    ..bloom.lensFlare.intensity = 0.300
+    ..bloom.lensFlare.ghostCount = 5
+    ..depthOfField.enabled = true
+    ..depthOfField.focusDistance = 7.94
+    ..depthOfField.fStop = 0.7
+    ..depthOfField.focalLength = 0.077
+    ..depthOfField.quality = DepthOfFieldQuality.high
+    ..vignette.enabled = true
+    ..chromaticAberration.intensity = 0.132
+    ..godRays.density = 1.764
+    ..godRays.anisotropy = 0.506
+    ..autoExposure.strength = 0.663
+    ..autoExposure.compensation = 1.265
+    ..autoExposure.minEv = -4.455
+    ..autoExposure.maxEv = 2.499
+    ..autoExposure.speedDown = 0.1,
+  // The cloth corridor is one-sided open sheets, which only cast a shadow when
+  // the shadow pass keeps both faces.
+  'Physics': () =>
+      ExampleSettings()..shadowCasterFaces = ShadowCasterFaces.both,
+  // Same for the cloth example, plus occlusion to ground the folds where they
+  // stack.
+  'Cloth': () => ExampleSettings()
+    ..shadowCasterFaces = ShadowCasterFaces.both
+    ..ambientOcclusion.enabled = true
+    ..ambientOcclusion.radius = 0.35
+    ..ambientOcclusion.intensity = 1.4,
   // A strong sun for the adaptation walk: the outdoor half of the path
   // should overexpose while the meter is adapted to the room.
+  // The dice table: a warm sun from the south-east, two cascades (the view is
+  // small), a soft environment, and bloom for the neon pips and sparks.
+  'Dice Shadows': () => ExampleSettings()
+    ..lightAzimuthDegrees = 169.8
+    ..lightElevationDegrees = 46.8
+    ..lightIntensity = 3.0
+    ..lightColor.setValues(1.0, 0.97, 0.92)
+    ..shadowSoftness = 0.105
+    ..shadowCascadeCount = 2
+    ..environmentIntensity = 0.7
+    ..exposure = 1.43
+    ..filterQuality = FilterQuality.high
+    ..colorGrading.enabled = true
+    ..colorGrading.brightness = 0.974
+    ..colorGrading.contrast = 1.011
+    ..colorGrading.saturation = 1.071
+    ..bloom.enabled = true
+    ..bloom.threshold = 1.39
+    ..bloom.intensity = 0.28
+    ..bloom.scatter = 0.324
+    ..bloom.lensFlare.enabled = true
+    ..bloom.lensFlare.intensity = 0.473
+    ..bloom.lensFlare.ghostCount = 4
+    ..bloom.lensFlare.ghostSpacing = 0.3
+    ..bloom.lensFlare.haloRadius = 0.35
+    ..bloom.lensFlare.haloIntensity = 1.0
+    ..bloom.lensFlare.chromaticAberration = 0.005
+    ..depthOfField.enabled = true
+    // Focus and blur scale are re-fit to the view every resize; see
+    // diceDepthOfField. 15.0 is the distance the lens below was tuned at.
+    ..depthOfField.focusDistance = 15.0
+    ..depthOfField.fStop = 1.06
+    ..depthOfField.focalLength = 0.154
+    ..depthOfField.sensorHeight = 0.024
+    ..depthOfField.maxForegroundBlur = 24.0
+    ..depthOfField.maxBackgroundBlur = 32.0
+    ..depthOfField.quality = DepthOfFieldQuality.high
+    ..vignette.enabled = true
+    ..vignette.intensity = 0.297
+    ..vignette.radius = 0.75
+    ..vignette.smoothness = 0.5,
   'Auto Exposure': () => ExampleSettings()..lightIntensity = 7.0,
+  'Stress Tests': () => ExampleSettings()..directionalLightEnabled = false,
   // A cinematic grade for the dark materialize stage: no key light (the
   // effect's own emissives and the environment carry it), bloom for the hot
   // seam and shard glows, and a subtle lens treatment.
@@ -165,9 +285,15 @@ class _MyAppState extends State<MyApp> {
       'Car': (context) => const ExampleCar(),
       'Animation': (context) => const ExampleAnimation(),
       'Flutter Logo': (context) => const ExampleLogo(),
+      'Multiplayer': (context) => const ExampleMultiplayer(),
       'Configurator': (context) => const ExampleConfigurator(),
       'Lights': (context) => const ExampleLights(),
+      'Area Lights': (context) => const ExampleAreaLights(),
+      'Reflection Probes': (context) => const ExampleReflectionProbes(),
+      'Planar Mirror': (context) => const ExamplePlanarMirror(),
       'Spot Shadow': (context) => const ExampleSpotShadow(),
+      'Cloth': (context) => const ExampleCloth(),
+      'Gameplay Kit': (context) => const ExampleKit(),
       'Particles': (context) => const ExampleParticles(),
       'Explosions': (context) => const ExampleExplosion(),
       'Gaussian Splats': (context) => const ExampleSplats(),
@@ -176,6 +302,8 @@ class _MyAppState extends State<MyApp> {
       'Auto Exposure': (context) => const ExampleAutoExposure(),
       'Navigation Route': (context) => const ExampleNavRoute(),
       'Toon': (context) => const ExampleToon(),
+      'Raw shader': (context) => const ExampleRawShader(),
+      'Debug views': (context) => const ExampleDebugViews(),
       'Toon (.fmat)': (context) => const ExampleToonFmat(),
       'Custom vertices (.fmat)': (context) => const ExampleVertexCurve(),
       'Materialize (.fmat)': (context) => const ExampleMaterialize(),
@@ -183,6 +311,8 @@ class _MyAppState extends State<MyApp> {
       'Custom Skybox': (context) => const ExampleSkybox(),
       'Audio': (context) => const ExampleAudio(),
       'Widget Texture': (context) => const ExampleWidgetTexture(),
+      'Widget Input (inset view)': (context) => const ExampleWidgetInset(),
+      'External Texture': (context) => const ExampleExternalTexture(),
       'Accessibility': (context) => const ExampleAccessibility(),
       'Render Targets': (context) => const ExampleRenderTarget(),
       'Physics': (context) => FutureBuilder<void>(
@@ -219,6 +349,16 @@ class _MyAppState extends State<MyApp> {
           return const ExamplePhysicsCar();
         },
       ),
+      'Dice Shadows': (context) => FutureBuilder<void>(
+        // Shares the Rapier backend with the Physics example.
+        future: _physicsReady,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          return const ExampleDiceShadows();
+        },
+      ),
       'Shapes': (context) => FutureBuilder<void>(
         // Shares the Rapier backend with the Physics example, so it waits on
         // the same wasm load before building its world.
@@ -236,9 +376,14 @@ class _MyAppState extends State<MyApp> {
       'fscene (prefab)': (context) => const ExampleFscenePrefab(),
       'fscene (stream)': (context) => const ExampleFsceneStream(),
       'Split Screen': (context) => const ExampleSplitScreen(),
+      'Depth Precision': (context) => const ExampleDepthPrecision(),
       'Stress Tests': (context) => const ExampleStressTests(),
     };
-    selectedExample = examples.keys.first;
+    // `--dart-define=EXAMPLE=<name>` opens straight into that example.
+    const initial = String.fromEnvironment('EXAMPLE');
+    selectedExample = examples.containsKey(initial)
+        ? initial
+        : examples.keys.first;
     resetExampleSettings(settingsDefaults[selectedExample]);
 
     _ready = Future.wait([
@@ -282,32 +427,42 @@ class _MyAppState extends State<MyApp> {
               children: [
                 SizedBox.expand(child: examples[selectedExample]!(context)),
                 // Example picker (top-left, overlaid on the scene).
-                SafeArea(
-                  minimum: const EdgeInsets.all(8),
-                  child: Align(
-                    alignment: Alignment.topLeft,
-                    child: _ExamplePicker(
-                      examples: examples.keys.toList(growable: false),
-                      selected: selectedExample,
-                      onSelected: (next) {
-                        setState(() {
-                          selectedExample = next;
-                          // Every example runs on its own settings instance;
-                          // examples listed in settingsDefaults start from
-                          // their own defaults instead of the stock ones.
-                          resetExampleSettings(settingsDefaults[next]);
-                        });
-                      },
+                ValueListenableBuilder<bool>(
+                  valueListenable: exampleChromeVisible,
+                  builder: (context, visible, child) =>
+                      Offstage(offstage: !visible, child: child),
+                  child: SafeArea(
+                    minimum: const EdgeInsets.all(8),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: _ExamplePicker(
+                        examples: examples.keys.toList(growable: false),
+                        selected: selectedExample,
+                        onSelected: (next) {
+                          setState(() {
+                            selectedExample = next;
+                            // Every example runs on its own settings instance;
+                            // examples listed in settingsDefaults start from
+                            // their own defaults instead of the stock ones.
+                            resetExampleSettings(settingsDefaults[next]);
+                          });
+                        },
+                      ),
                     ),
                   ),
                 ),
                 // Settings sidebar (top-right): global post-processing
                 // controls applied to whichever example is on screen.
-                const SafeArea(
-                  minimum: EdgeInsets.all(8),
-                  child: Align(
-                    alignment: Alignment.topRight,
-                    child: _SettingsSidebar(),
+                ValueListenableBuilder<bool>(
+                  valueListenable: exampleChromeVisible,
+                  builder: (context, visible, child) =>
+                      Offstage(offstage: !visible, child: child),
+                  child: const SafeArea(
+                    minimum: EdgeInsets.all(8),
+                    child: Align(
+                      alignment: Alignment.topRight,
+                      child: _SettingsSidebar(),
+                    ),
                   ),
                 ),
               ],
@@ -472,8 +627,12 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             _buildRendering(),
+                            _buildGlobalIllumination(),
+                            _buildExposure(),
                             _buildDirectionalLight(),
                             _buildAmbientOcclusion(),
+                            _buildFog(),
+                            _buildReflections(),
                             _buildPostProcessing(),
                           ],
                         ),
@@ -526,6 +685,44 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
           ),
         Row(
           children: [
+            const Text('Quality'),
+            const Spacer(),
+            DropdownButton<RenderQualityTier?>(
+              value: exampleSettings.renderQualityTier,
+              onChanged: (value) {
+                setState(() => exampleSettings.renderQualityTier = value);
+              },
+              items: [
+                const DropdownMenuItem<RenderQualityTier?>(
+                  value: null,
+                  child: Text('auto'),
+                ),
+                for (final tier in RenderQualityTier.values)
+                  DropdownMenuItem<RenderQualityTier?>(
+                    value: tier,
+                    child: Text(tier.name),
+                  ),
+              ],
+            ),
+          ],
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Adaptive quality'),
+          value: exampleSettings.adaptiveQuality,
+          onChanged: (value) =>
+              setState(() => exampleSettings.adaptiveQuality = value),
+        ),
+        if (exampleSettings.adaptiveQuality)
+          _slider(
+            'Target fps',
+            exampleSettings.adaptiveTargetFrameRate,
+            24,
+            120,
+            (v) => exampleSettings.adaptiveTargetFrameRate = v.roundToDouble(),
+          ),
+        Row(
+          children: [
             Expanded(
               child: _slider(
                 'Render scale',
@@ -561,6 +758,245 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
               items: [
                 for (final quality in FilterQuality.values)
                   DropdownMenuItem(value: quality, child: Text(quality.name)),
+              ],
+            ),
+          ],
+        ),
+        if (exampleSettings.antiAliasingMode == AntiAliasingMode.taa) ...[
+          const Divider(),
+          _slider(
+            'TAA min current weight',
+            exampleSettings.temporalAntiAliasing.minimumCurrentWeight,
+            0.01,
+            0.3,
+            (v) =>
+                exampleSettings.temporalAntiAliasing.minimumCurrentWeight = v,
+            decimals: 3,
+          ),
+          _slider(
+            'TAA variance gamma',
+            exampleSettings.temporalAntiAliasing.varianceGamma,
+            0.5,
+            2.0,
+            (v) => exampleSettings.temporalAntiAliasing.varianceGamma = v,
+          ),
+          _slider(
+            'TAA sharpness',
+            exampleSettings.temporalAntiAliasing.sharpness,
+            0,
+            1.0,
+            (v) => exampleSettings.temporalAntiAliasing.sharpness = v,
+          ),
+          _slider(
+            'TAA jitter sequence',
+            exampleSettings.temporalAntiAliasing.jitterSequenceLength
+                .toDouble(),
+            2,
+            32,
+            (v) => exampleSettings.temporalAntiAliasing.jitterSequenceLength = v
+                .round(),
+          ),
+          _slider(
+            'TAA jitter scale',
+            exampleSettings.temporalAntiAliasing.jitterScale,
+            0.1,
+            2.0,
+            (v) => exampleSettings.temporalAntiAliasing.jitterScale = v,
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Object motion vectors'),
+            value: exampleSettings.temporalAntiAliasing.objectMotion,
+            onChanged: (value) => setState(
+              () => exampleSettings.temporalAntiAliasing.objectMotion = value,
+            ),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Skinned motion vectors'),
+            value: exampleSettings.temporalAntiAliasing.skinnedMotion,
+            onChanged: (value) => setState(
+              () => exampleSettings.temporalAntiAliasing.skinnedMotion = value,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildExposure() {
+    final settings = exampleSettings;
+    final meter = settings.autoExposure;
+    return ExpansionTile(
+      title: const Text('Exposure and tone mapping'),
+      initiallyExpanded: true,
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      children: [
+        _slider('Exposure', settings.exposure, 0, 8, (v) {
+          settings.exposure = v;
+        }),
+        Row(
+          children: [
+            const Text('Tone mapping'),
+            const Spacer(),
+            DropdownButton<ToneMappingMode>(
+              value: settings.toneMapping,
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() => settings.toneMapping = value);
+                }
+              },
+              items: [
+                for (final mode in ToneMappingMode.values)
+                  DropdownMenuItem(value: mode, child: Text(mode.name)),
+              ],
+            ),
+          ],
+        ),
+        _slider('Environment', settings.environmentIntensity, 0, 4, (v) {
+          settings.environmentIntensity = v;
+        }),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Auto exposure'),
+          value: meter.enabled,
+          onChanged: (value) => setState(() => meter.enabled = value),
+        ),
+        if (meter.enabled) ...[
+          _slider('Strength', meter.strength, 0, 1, (v) {
+            meter.strength = v;
+          }),
+          _slider('Compensation', meter.compensation, -4, 4, (v) {
+            meter.compensation = v;
+          }),
+          _slider('Min EV', meter.minEv, -8, 4, (v) {
+            meter.minEv = v;
+          }),
+          _slider('Max EV', meter.maxEv, -4, 12, (v) {
+            meter.maxEv = v;
+          }),
+          _slider('Speed up', meter.speedUp, 0.1, 10, (v) {
+            meter.speedUp = v;
+          }),
+          _slider('Speed down', meter.speedDown, 0.1, 10, (v) {
+            meter.speedDown = v;
+          }),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildFog() {
+    final fog = exampleSettings.fog;
+    return ExpansionTile(
+      title: const Text('Fog'),
+      initiallyExpanded: true,
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enabled'),
+          value: fog.enabled,
+          onChanged: (value) => setState(() => fog.enabled = value),
+        ),
+        Row(
+          children: [
+            const Text('Mode'),
+            const Spacer(),
+            DropdownButton<FogMode>(
+              value: fog.mode,
+              onChanged: (value) {
+                if (value != null) setState(() => fog.mode = value);
+              },
+              items: [
+                for (final mode in FogMode.values)
+                  DropdownMenuItem(value: mode, child: Text(mode.name)),
+              ],
+            ),
+          ],
+        ),
+        _slider('Color R', fog.color.r, 0, 1, (v) => fog.color.r = v),
+        _slider('Color G', fog.color.g, 0, 1, (v) => fog.color.g = v),
+        _slider('Color B', fog.color.b, 0, 1, (v) => fog.color.b = v),
+        _slider('Sky blend', fog.skyColorInfluence, 0, 1, (v) {
+          fog.skyColorInfluence = v;
+        }),
+        _slider('Density', fog.density, 0, 0.2, (v) {
+          fog.density = v;
+        }, decimals: 3),
+        _slider('Start', fog.start, 0, 200, (v) {
+          fog.start = v;
+        }, decimals: 0),
+        _slider('End', fog.end, 1, 500, (v) {
+          fog.end = v;
+        }, decimals: 0),
+        _slider('Max opacity', fog.maxOpacity, 0, 1, (v) {
+          fog.maxOpacity = v;
+        }),
+        _slider('Cutoff', fog.cutoffDistance, 0, 500, (v) {
+          fog.cutoffDistance = v;
+        }, decimals: 0),
+        _slider('Height', fog.height, -20, 60, (v) {
+          fog.height = v;
+        }, decimals: 1),
+        _slider('Height falloff', fog.heightFalloff, 0, 1, (v) {
+          fog.heightFalloff = v;
+        }, decimals: 3),
+        _slider('Sun scatter', fog.sunInScatter, 0, 2, (v) {
+          fog.sunInScatter = v;
+        }),
+        _slider('Sun power', fog.sunInScatterExponent, 1, 64, (v) {
+          fog.sunInScatterExponent = v;
+        }, decimals: 0),
+      ],
+    );
+  }
+
+  Widget _buildReflections() {
+    final ssr = exampleSettings.screenSpaceReflections;
+    return ExpansionTile(
+      title: const Text('Screen-space reflections'),
+      initiallyExpanded: true,
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enabled'),
+          value: ssr.enabled,
+          onChanged: (value) => setState(() => ssr.enabled = value),
+        ),
+        _slider('Intensity', ssr.intensity, 0, 2, (v) => ssr.intensity = v),
+        _slider('Max distance', ssr.maxDistance, 1, 100, (v) {
+          ssr.maxDistance = v;
+        }, decimals: 0),
+        _slider('Thickness', ssr.thickness, 0.01, 2, (v) {
+          ssr.thickness = v;
+        }),
+        _slider('Stride', ssr.stride, 1, 32, (v) {
+          ssr.stride = v;
+        }, decimals: 0),
+        _slider('Max steps', ssr.maxSteps.toDouble(), 8, 256, (v) {
+          ssr.maxSteps = v.round();
+        }, decimals: 0),
+        _slider('Blur', ssr.blur, 0, 1, (v) => ssr.blur = v),
+        _slider('Fade start', ssr.distanceFadeStart, 0, 1, (v) {
+          ssr.distanceFadeStart = v;
+        }),
+        _slider('Resolution', ssr.resolutionScale, 0.25, 1, (v) {
+          ssr.resolutionScale = v;
+        }),
+        Row(
+          children: [
+            const Text('Debug view'),
+            const Spacer(),
+            DropdownButton<SsrDebugView>(
+              value: ssr.debugView,
+              onChanged: (value) {
+                if (value != null) setState(() => ssr.debugView = value);
+              },
+              items: [
+                for (final view in SsrDebugView.values)
+                  DropdownMenuItem(value: view, child: Text(view.name)),
               ],
             ),
           ],
@@ -601,6 +1037,12 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
           onChanged: (value) =>
               setState(() => settings.directionalLightEnabled = value),
         ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Shadow only'),
+          value: settings.shadowOnly,
+          onChanged: (value) => setState(() => settings.shadowOnly = value),
+        ),
         _slider('Azimuth', settings.lightAzimuthDegrees, 0, 360, (v) {
           settings.lightAzimuthDegrees = v;
         }),
@@ -629,6 +1071,51 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
         _slider('Softness', settings.shadowSoftness, 0, 0.3, (v) {
           settings.shadowSoftness = v;
         }),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Filter'),
+          trailing: DropdownButton<DirectionalShadowFilter>(
+            value: settings.shadowFilter,
+            onChanged: (filter) => setState(() {
+              settings.shadowFilter =
+                  filter ?? DirectionalShadowFilter.rotatedPoisson;
+            }),
+            items: const [
+              DropdownMenuItem(
+                value: DirectionalShadowFilter.rotatedPoisson,
+                child: Text('Rotated Poisson'),
+              ),
+              DropdownMenuItem(
+                value: DirectionalShadowFilter.fixedPcf,
+                child: Text('Fixed PCF'),
+              ),
+              DropdownMenuItem(
+                value: DirectionalShadowFilter.pcss,
+                child: Text('PCSS'),
+              ),
+              DropdownMenuItem(
+                value: DirectionalShadowFilter.bilinearPcf,
+                child: Text('Bilinear PCF (smooth)'),
+              ),
+            ],
+          ),
+        ),
+        if (settings.shadowFilter == DirectionalShadowFilter.pcss)
+          _slider('Light size', settings.angularRadius, 0.001, 0.05, (v) {
+            settings.angularRadius = v;
+          }),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Contact shadows'),
+          value: settings.contactShadows,
+          onChanged: (value) => setState(() => settings.contactShadows = value),
+        ),
+        if (settings.contactShadows)
+          _slider('Contact distance', settings.contactShadowDistance, 0.05, 2, (
+            v,
+          ) {
+            settings.contactShadowDistance = v;
+          }),
         _slider('Fade range', settings.shadowFadeRange, 0, 20, (v) {
           settings.shadowFadeRange = v;
         }),
@@ -640,6 +1127,9 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
         }, decimals: 0),
         _slider('Split lambda', settings.shadowCascadeSplitLambda, 0, 1, (v) {
           settings.shadowCascadeSplitLambda = v;
+        }),
+        _slider('Cascade overlap', settings.cascadeOverlap, 0, 1, (v) {
+          settings.cascadeOverlap = v;
         }),
         Row(
           children: [
@@ -706,17 +1196,86 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
           value: settings.enabled,
           onChanged: (value) => setState(() => settings.enabled = value),
         ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Ground-truth method'),
+          value: settings.method == AmbientOcclusionMethod.groundTruth,
+          onChanged: (value) => setState(() {
+            settings.method = value
+                ? AmbientOcclusionMethod.groundTruth
+                : AmbientOcclusionMethod.obscurance;
+          }),
+        ),
         _slider('Radius', settings.radius, 0.05, 2, (v) {
           settings.radius = v;
         }),
         _slider('Intensity', settings.intensity, 0, 3, (v) {
           settings.intensity = v;
         }),
-        _slider('Bias', settings.bias, 0, 0.1, (v) {
-          settings.bias = v;
+        _slider('Power', settings.power, 0.1, 4, (v) {
+          settings.power = v;
         }),
-        _slider('Samples', settings.sampleCount.toDouble(), 4, 32, (v) {
-          settings.sampleCount = v.round();
+        _slider('Detail', settings.detail, 0, 1, (v) {
+          settings.detail = v;
+        }),
+        _slider('Horizon', settings.horizonAngle, 0, 0.5, (v) {
+          settings.horizonAngle = v;
+        }, decimals: 3),
+        _slider('Direct light', settings.directLightAffect, 0, 1, (v) {
+          settings.directLightAffect = v;
+        }),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Depth mip chain'),
+          value: settings.depthMipChain,
+          onChanged: (value) => setState(() => settings.depthMipChain = value),
+        ),
+        if (settings.method == AmbientOcclusionMethod.groundTruth) ...[
+          _slider('Slices', settings.sliceCount.toDouble(), 1, 8, (v) {
+            settings.sliceCount = v.round();
+          }),
+          _slider('Steps per slice', settings.stepsPerSlice.toDouble(), 1, 8, (
+            v,
+          ) {
+            settings.stepsPerSlice = v.round();
+          }),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Visibility bitmask'),
+            value: settings.visibilityBitmask,
+            onChanged: (value) =>
+                setState(() => settings.visibilityBitmask = value),
+          ),
+          if (settings.visibilityBitmask) ...[
+            _slider('Thickness', settings.thickness, 0.05, 2, (v) {
+              settings.thickness = v;
+            }),
+            _slider('Thickness bias', settings.thicknessHeuristic, 0, 0.05, (
+              v,
+            ) {
+              settings.thicknessHeuristic = v;
+            }, decimals: 4),
+            _slider('Indirect light', settings.indirectLight, 0, 12, (v) {
+              settings.indirectLight = v;
+            }),
+          ] else
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Bent normals'),
+              value: settings.bentNormals,
+              onChanged: (value) =>
+                  setState(() => settings.bentNormals = value),
+            ),
+        ] else ...[
+          _slider('Bias', settings.bias, 0, 0.1, (v) {
+            settings.bias = v;
+          }),
+          _slider('Samples', settings.sampleCount.toDouble(), 4, 32, (v) {
+            settings.sampleCount = v.round();
+          }),
+        ],
+        _slider('Multi bounce', settings.multiBounce, 0, 1, (v) {
+          settings.multiBounce = v;
         }),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
@@ -724,15 +1283,19 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
           value: settings.halfResolution,
           onChanged: (value) => setState(() => settings.halfResolution = value),
         ),
-        SwitchListTile(
+        ListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Specular occlusion'),
-          value: settings.specularMode == SpecularAmbientOcclusionMode.simple,
-          onChanged: (value) => setState(() {
-            settings.specularMode = value
-                ? SpecularAmbientOcclusionMode.simple
-                : SpecularAmbientOcclusionMode.none;
-          }),
+          trailing: DropdownButton<SpecularAmbientOcclusionMode>(
+            value: settings.specularMode,
+            onChanged: (mode) => setState(() {
+              settings.specularMode = mode ?? SpecularAmbientOcclusionMode.none;
+            }),
+            items: [
+              for (final mode in SpecularAmbientOcclusionMode.values)
+                DropdownMenuItem(value: mode, child: Text(mode.name)),
+            ],
+          ),
         ),
       ],
     );
@@ -766,6 +1329,48 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
         _slider('Tint', grading.tint, -1, 1, (v) {
           grading.tint = v;
         }),
+        // Lift, gamma and gain are the shadow, midtone and highlight legs of
+        // the grade; each is a colour, so they get one row per channel.
+        for (final leg in <(String, Vector3, double, double)>[
+          ('Lift', grading.lift, -0.5, 0.5),
+          ('Gamma', grading.gamma, 0.1, 3.0),
+          ('Gain', grading.gain, 0.0, 3.0),
+        ]) ...[
+          _slider('${leg.$1} R', leg.$2.r, leg.$3, leg.$4, (v) {
+            leg.$2.r = v;
+          }),
+          _slider('${leg.$1} G', leg.$2.g, leg.$3, leg.$4, (v) {
+            leg.$2.g = v;
+          }),
+          _slider('${leg.$1} B', leg.$2.b, leg.$3, leg.$4, (v) {
+            leg.$2.b = v;
+          }),
+        ],
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Film look'),
+          trailing: DropdownButton<String>(
+            value: exampleLuts.entries
+                .firstWhere(
+                  (e) => e.value == grading.lut,
+                  orElse: () => exampleLuts.entries.first,
+                )
+                .key,
+            onChanged: (name) => setState(() {
+              ensureExampleLuts();
+              grading.lut = exampleLuts[name];
+            }),
+            items: [
+              'None',
+              'Teal & orange',
+              'Silver film',
+            ].map((n) => DropdownMenuItem(value: n, child: Text(n))).toList(),
+          ),
+        ),
+        if (grading.lut != null)
+          _slider('Look blend', grading.lutBlend, 0, 1, (v) {
+            grading.lutBlend = v;
+          }),
       ],
     );
   }
@@ -854,6 +1459,33 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
         _slider('Scatter', settings.scatter, 0, 1, (v) {
           settings.scatter = v;
         }),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Lens flare'),
+          value: settings.lensFlare.enabled,
+          onChanged: (value) =>
+              setState(() => settings.lensFlare.enabled = value),
+        ),
+        _slider('Flare intensity', settings.lensFlare.intensity, 0, 4, (v) {
+          settings.lensFlare.intensity = v;
+        }),
+        _slider('Ghosts', settings.lensFlare.ghostCount.toDouble(), 0, 8, (v) {
+          settings.lensFlare.ghostCount = v.round();
+        }),
+        _slider('Ghost spacing', settings.lensFlare.ghostSpacing, 0, 1, (v) {
+          settings.lensFlare.ghostSpacing = v;
+        }),
+        _slider('Halo radius', settings.lensFlare.haloRadius, 0, 1, (v) {
+          settings.lensFlare.haloRadius = v;
+        }),
+        _slider('Halo intensity', settings.lensFlare.haloIntensity, 0, 4, (v) {
+          settings.lensFlare.haloIntensity = v;
+        }),
+        _slider('Dispersion', settings.lensFlare.chromaticAberration, 0, 0.05, (
+          v,
+        ) {
+          settings.lensFlare.chromaticAberration = v;
+        }),
       ],
     );
   }
@@ -925,6 +1557,9 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
         _slider('Blur scale', settings.blurScale, 0, 3, (v) {
           settings.blurScale = v;
         }),
+        _slider('Sensor height', settings.sensorHeight * 1000, 4, 70, (v) {
+          settings.sensorHeight = v / 1000;
+        }, decimals: 0),
         _slider('Max fg blur', settings.maxForegroundBlur, 0, 64, (v) {
           settings.maxForegroundBlur = v;
         }),
@@ -953,6 +1588,120 @@ class _SettingsSidebarState extends State<_SettingsSidebar> {
                 DropdownMenuItem(value: q, child: Text(q.name)),
             ],
           ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildGlobalIllumination() {
+    final settings = exampleSettings.globalIllumination;
+    return ExpansionTile(
+      title: const Text('Global illumination (DDGI)'),
+      initiallyExpanded: true,
+      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enabled'),
+          value: settings.enabled,
+          onChanged: (value) => setState(() => settings.enabled = value),
+        ),
+        Row(
+          children: [
+            const Text('Volume mode'),
+            const Spacer(),
+            DropdownButton<IrradianceVolumeMode>(
+              value: settings.volumeMode,
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() => settings.volumeMode = value);
+                }
+              },
+              items: [
+                for (final mode in IrradianceVolumeMode.values)
+                  DropdownMenuItem(value: mode, child: Text(mode.name)),
+              ],
+            ),
+          ],
+        ),
+        _slider('Intensity', settings.intensity, 0, 2, (v) {
+          settings.intensity = v;
+        }),
+        _slider('Hysteresis', settings.hysteresis, 0.5, 0.99, (v) {
+          settings.hysteresis = v;
+        }, decimals: 3),
+        _slider('Shadow bias', settings.shadowBias, 0, 2, (v) {
+          settings.shadowBias = v;
+        }),
+        _slider('Visibility', settings.visibility, 0, 1, (v) {
+          settings.visibility = v;
+        }),
+        _slider('Visibility bias', settings.visibilityBias, 0, 0.5, (v) {
+          settings.visibilityBias = v;
+        }, decimals: 3),
+        _slider('Emissive boost', settings.emissiveGiBoost, 1, 10, (v) {
+          settings.emissiveGiBoost = v;
+        }),
+        _slider('Firefly clamp', settings.fireflyClamp, 0, 64, (v) {
+          settings.fireflyClamp = v;
+        }),
+        _slider('Probes X', settings.resolution.x, 4, 32, (v) {
+          settings.resolution.x = v.roundToDouble();
+        }),
+        _slider('Probes Y', settings.resolution.y, 2, 16, (v) {
+          settings.resolution.y = v.roundToDouble();
+        }),
+        _slider('Probes Z', settings.resolution.z, 4, 32, (v) {
+          settings.resolution.z = v.roundToDouble();
+        }),
+        _slider('Extents X', settings.extents.x, 1, 60, (v) {
+          settings.extents.x = v;
+        }),
+        _slider('Extents Y', settings.extents.y, 1, 60, (v) {
+          settings.extents.y = v;
+        }),
+        _slider('Extents Z', settings.extents.z, 1, 60, (v) {
+          settings.extents.z = v;
+        }),
+        Row(
+          children: [
+            const Text('Injection resolution'),
+            const Spacer(),
+            DropdownButton<IrradianceInjectionResolution>(
+              value: settings.injectionResolution,
+              onChanged: (value) {
+                if (value != null) {
+                  setState(() => settings.injectionResolution = value);
+                }
+              },
+              items: [
+                for (final res in IrradianceInjectionResolution.values)
+                  DropdownMenuItem(value: res, child: Text(res.name)),
+              ],
+            ),
+          ],
+        ),
+        _slider(
+          'Update budget',
+          settings.probeUpdateBudget.toDouble(),
+          0,
+          1024,
+          (v) {
+            settings.probeUpdateBudget = v.round();
+          },
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Update when idle only'),
+          value: settings.updateWhenIdleOnly,
+          onChanged: (value) =>
+              setState(() => settings.updateWhenIdleOnly = value),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Bake only'),
+          value: settings.bakeOnly,
+          onChanged: (value) => setState(() => settings.bakeOnly = value),
         ),
       ],
     );

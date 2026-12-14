@@ -1,5 +1,30 @@
+import 'dart:typed_data';
+
 import 'package:scene/src/id.dart';
 import 'package:scene/src/specs.dart';
+
+/// The `.fscene` format version this build reads and writes. Newer documents
+/// are refused; older ones migrate on read.
+/// {@category Serialization}
+const int currentFsceneVersion = 5;
+
+/// One `.fsceneb` container chunk this build does not recognize, preserved
+/// verbatim so a rewrite carries it through.
+/// {@category Serialization}
+class UnknownChunk {
+  /// Records the chunk of [type] holding [data], found at [index].
+  UnknownChunk({required this.index, required this.type, required this.data});
+
+  /// Where the chunk sat among the container's chunks, so a rewrite can put
+  /// it back where it was.
+  final int index;
+
+  /// The four-character chunk type.
+  final String type;
+
+  /// The chunk's bytes.
+  final Uint8List data;
+}
 
 /// The in-memory `.fscene` document: a GPU-free, encoding-independent
 /// description of a scene that the encoders serialize and the realizer turns
@@ -24,7 +49,7 @@ class SceneDocument {
        stage = stage ?? StageMetadata();
 
   /// The coarse format version this document targets.
-  int formatVersion = 1;
+  int formatVersion = currentFsceneVersion;
 
   /// The document's global id, minted once at creation.
   final DocumentId documentId;
@@ -39,6 +64,10 @@ class SceneDocument {
 
   /// A human-readable producer string (for example the importer version).
   String? generator;
+
+  /// A relative `.fsceneb` asset that supplies bytes for manifest-only
+  /// [payloads]. Editors and build tools resolve it beside the `.fscene` file.
+  String? payloadSource;
 
   /// Scene-wide, non-spatial render settings.
   StageMetadata stage;
@@ -64,6 +93,20 @@ class SceneDocument {
 
   /// The binary chunk manifest, keyed by id.
   final Map<LocalId, PayloadSpec> payloads = {};
+
+  /// Editor-only state (viewport camera, selection), written by the editor
+  /// on save and restored on open; null for documents that never carried it.
+  /// The runtime ignores it.
+  EditorStateSpec? editor;
+
+  /// Top-level keys this build does not recognize, kept verbatim through a
+  /// load and save so a newer document, or one an extension wrote, loses
+  /// nothing.
+  final Map<String, Object?> unknown = {};
+
+  /// Binary container chunks this build does not recognize, kept in read
+  /// order so a `.fsceneb` rewrite carries them through.
+  final List<UnknownChunk> unknownChunks = [];
 
   /// Serialized render views, in order. Each binds a camera node to a
   /// target (a [RenderTextureResource] id, or null for the screen).

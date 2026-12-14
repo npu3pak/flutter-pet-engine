@@ -10,6 +10,7 @@ library;
 
 export 'package:scene/scene.dart'
     show writeFsceneb, readFsceneb, kFscenebVersion, FscenebFormatException;
+export 'src/fscene/fsceneb_async.dart' show readFscenebAsync;
 export 'package:scene/scene.dart'
     show
         applyPrefabOverride,
@@ -40,14 +41,24 @@ export 'package:scene/scene.dart'
         Matrix4Value,
         NodeRefValue,
         PropertyValue,
+        UnknownValue,
         QuaternionValue,
         ResourceRefValue,
         StringValue,
         Vec2Value,
         Vec3Value,
         Vec4Value;
+export 'src/fscene/realize/audio_codecs.dart'
+    show
+        AudioEngineBackendFactory,
+        audioEngineBackendFactory,
+        registerAudioEngineBackend;
 export 'src/fscene/realize/builtin_codecs.dart'
     show registerBuiltinComponentCodecs;
+export 'src/fscene/realize/physics_codecs.dart'
+    show PhysicsBackendFactory, physicsBackendFactory, registerPhysicsBackend;
+export 'src/fscene/realize/ui_codecs.dart'
+    show WidgetSlotBuilder, registerWidgetSlot, widgetSlotBuilder;
 export 'package:scene/scene.dart' show diffScene, SceneDiff, NodeChange;
 export 'src/fscene/reload/reload.dart' show reloadScene;
 export 'src/fscene/realize/component_codec.dart'
@@ -55,9 +66,53 @@ export 'src/fscene/realize/component_codec.dart'
         ComponentCodec,
         FsceneComponentRegistry,
         RealizeContext,
-        SerializeContext;
+        SerializeContext,
+        universalComponentProperties;
 export 'src/fscene/realize/component_schema.dart'
-    show ComponentPropertyDef, ComponentPropertyKind;
+    show
+        AngleRadians,
+        AssetExtensions,
+        ComponentPropertyDef,
+        ComponentPropertyKind,
+        ComponentSchema,
+        GizmoArrow,
+        GizmoColor,
+        GizmoCondition,
+        GizmoFrustum,
+        GizmoIcon,
+        GizmoLines,
+        GizmoPrimitive,
+        GizmoScalar,
+        GizmoSpec,
+        GizmoVisibility,
+        GizmoWireBox,
+        GizmoWireCapsule,
+        GizmoWireCircle,
+        GizmoWireCone,
+        GizmoWireCylinder,
+        GizmoWireRect,
+        GizmoWireSphere,
+        IntRange,
+        LayerMask32,
+        MinCount,
+        Multiline,
+        Normalized,
+        PowerOfTwo,
+        PropertyConstraint,
+        Range,
+        RgbColor,
+        SoftRange,
+        SortedDescending,
+        Step,
+        TextPattern,
+        UnknownConstraint,
+        decodeComponentSchemas,
+        encodeComponentSchemas,
+        propertyValuesEqual;
+export 'src/fscene/realize/declarative_codec.dart'
+    show ComponentField, DeclarativeComponentCodec, PropertyReader;
+export 'src/fscene/realize/placeholder_codec.dart'
+    show ForeignComponent, PlaceholderComponentCodec;
 export 'src/fscene/realize/loader.dart'
     show
         loadFsceneAsset,
@@ -67,12 +122,14 @@ export 'src/fscene/realize/loader.dart'
         loadFscenebBytesAsync;
 export 'src/fscene/realize/property_read.dart'
     show readBool, readColor, readDouble, readInt, readString, readVec3;
+export 'src/fscene/realize/ref_read.dart' show nodeRefOf, resourceRefOf;
 export 'src/fscene/realize/realize.dart'
     show
         defaultComponentRegistry,
         realizeScene,
         realizeSceneAsync,
-        serializeScene;
+        serializeScene,
+        shadowCastingModeFromName;
 export 'src/fscene/realize/resource_realizer.dart' show ResourceRealizer;
 export 'src/fscene/realize/stage.dart' show realizeStage, serializeStage;
 export 'src/fscene/realize/views.dart' show realizeViews, serializeViews;
@@ -86,6 +143,7 @@ export 'package:scene/scene.dart'
         AssetEnvironment,
         BoundsSpec,
         ComponentSpec,
+        ConstantEnvironment,
         CuboidGeometrySpec,
         EmptyEnvironment,
         EnvironmentResource,
@@ -94,7 +152,7 @@ export 'package:scene/scene.dart'
         FmatSkySpec,
         GeometryResource,
         GradientSkySpec,
-        Handedness,
+        IcosphereGeometrySpec,
         LoadPolicy,
         MaterialResource,
         MatrixTransform,
@@ -116,9 +174,10 @@ export 'package:scene/scene.dart'
         SphereGeometrySpec,
         StageMetadata,
         StudioEnvironment,
+        SunLightSpec,
         TextureResource,
+        TorusGeometrySpec,
         TransformSpec,
-        TrsTransform,
-        UpAxis;
+        TrsTransform;
 export 'src/fscene/stream/stream.dart'
     show loadSubtree, unloadSubtree, isLazySubtree, isSubtreeLoaded;

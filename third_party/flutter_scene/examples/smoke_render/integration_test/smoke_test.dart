@@ -1,15 +1,37 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
+import 'package:flutter/rendering.dart' hide RenderView;
 import 'package:flutter/services.dart';
 import 'package:flutter_scene/noise.dart';
 import 'package:flutter_scene/scene.dart';
+// ignore: implementation_imports
+import 'package:flutter_scene/src/gpu/gpu.dart' as gpu_shim;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/render/env_prefilter.dart'
+    show radiancePrefilterPending;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/render/frame_transients.dart'
+    show rendererSubmissions;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/render/region_copy.dart'
+    show copyTextureToRegion;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/render/shadow_pass.dart'
+    show debugDisableSharedShadowTiles;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/texture/basisu/basis_ktx2_loader.dart'
+    show StandardKtx2Upload;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:smoke_render/smoke_scenes.dart';
+import 'package:vector_math/vector_math.dart' as vm;
+
+import 'capture_store.dart';
 
 const _expectedAndroidImpellerBackend = String.fromEnvironment(
   'SMOKE_EXPECTED_ANDROID_IMPELLER_BACKEND',
@@ -18,9 +40,29 @@ const _androidManifestChannel = MethodChannel(
   'dev.bdero.smoke_render/android_manifest',
 );
 
+/// Restricts the run to some scenes, for iterating on them locally without
+/// paying for the whole matrix. Pass `--dart-define=SMOKE_ONLY=<id>` or
+/// several ids separated by commas.
+const _onlyScene = String.fromEnvironment('SMOKE_ONLY');
+final Set<String> _onlyScenes = _onlyScene.isEmpty
+    ? const {}
+    : _onlyScene.split(',').toSet();
+
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   final captures = <String, String>{};
+
+  // Android CI runs the app without a host driver and polls these instead.
+  var finished = 0;
+  tearDown(() => recordFinishedTests(++finished));
+  unawaited(
+    binding.allTestsPassed.future.then(
+      (passed) => storeSummary(passed, {
+        for (final failure in binding.failureMethodsDetails)
+          failure.methodName: failure.details ?? '',
+      }),
+    ),
+  );
 
   if (_expectedAndroidImpellerBackend.isNotEmpty) {
     testWidgets('Android requests the expected Impeller backend', (_) async {
@@ -37,7 +79,13 @@ void main() {
   }
 
   for (final smoke in kSmokeScenes) {
+    if (_onlyScenes.isNotEmpty && !_onlyScenes.contains(smoke.id)) continue;
     testWidgets('${smoke.id} renders a sane frame', (tester) async {
+      if (await alreadyPassed(smoke.id)) {
+        // ignore: avoid_print
+        print('SMOKE ${smoke.id}: passed in an earlier attempt, skipped');
+        return;
+      }
       // Let Flutter render one ordinary frame before touching flutter_scene.
       // Android GLES can race GPU context setup if Scene initialization uploads
       // textures before the first frame has established the backend context.
@@ -52,9 +100,8 @@ void main() {
       // flutter_scene gates rendering on this future. Wait before building the
       // smoke scene: Geometry/Material constructors touch the shader bundle,
       // which must be loaded before SmokeSceneView constructs them.
-      await Scene.initializeStaticResources();
-      await loadSmokeMaterials();
-      await loadSmokeModels();
+      await Scene.preload(smaa: true);
+      await smoke.preload?.call();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -66,15 +113,41 @@ void main() {
         ),
       );
 
-      // Let the post-ready repaint and GPU frames settle.
-      for (var i = 0; i < 20; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
-
+      // Let the post-ready repaint and GPU frames settle. Android software
+      // renderers need fewer, longer frames to stay below emulator watchdogs.
+      // TODO(smoke): restore multi-frame Android settling when the emulator
+      // watchdog no longer terminates sustained software rendering.
+      final isAndroid =
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+      final baseFrames = isAndroid ? 1 : 20;
+      final settleStep = Duration(milliseconds: 1000 ~/ baseFrames);
+      // A converging feature (the irradiance field, a temporal resolve) has
+      // nothing to show in one frame, so its scene asks for more.
+      final settleFrames = isAndroid
+          ? smoke.requiredFrames
+          : (smoke.warmupFrames > baseFrames ? smoke.warmupFrames : baseFrames);
       final boundary =
           smokeSceneKey.currentContext!.findRenderObject()
               as RenderRepaintBoundary;
+
+      // The build above painted the first frame; let it finish so no pump
+      // below is paced and every one renders.
+      await _settleGpu();
+      final scene = tester
+          .state<SmokeSceneViewState>(find.byType(SmokeSceneView))
+          .scene;
+      var paced = false;
+      for (var i = 0; i < settleFrames; i++) {
+        paced = await _pumpSettled(
+          tester,
+          scene,
+          settleStep,
+          markNeedsPaint: i > 0 ? boundary.markNeedsPaint : null,
+        );
+      }
+      await _drainRadianceFills(tester, scene, settleStep, boundary);
+      await _capturableFrame(tester, scene, settleStep, paced, boundary);
+
       final ui.Image image = await boundary.toImage(pixelRatio: 1.0);
       final png = (await image.toByteData(format: ui.ImageByteFormat.png))!;
       final rgba = (await image.toByteData(
@@ -83,25 +156,36 @@ void main() {
 
       // Hand the PNG to the host driver (writes it outside the app sandbox).
       // Platform is distinguished by the Argos build-name, not the filename.
-      captures['${smoke.id}.png'] = base64Encode(png.buffer.asUint8List());
+      final pngBytes = png.buffer.asUint8List();
+      captures['${smoke.id}.png'] = base64Encode(pngBytes);
+      await storeCapture('${smoke.id}.png', pngBytes);
 
       final stats = _frameStats(rgba, image.width, image.height);
+      final colorPass = _colorPassCounters(scene);
       // ignore: avoid_print
       print(
         'SMOKE ${smoke.id}: ${image.width}x${image.height} '
+        'paced=${scene.pacedFrameCount} '
+        'settleMaxMs=$_settleMaxMs settleTimeouts=$_settleTimeouts '
+        'repumps=$_repumps '
         'cornersClear=${stats.cornersClear} '
         'centerCoverage=${stats.centerNonClearFraction.toStringAsFixed(3)} '
         'fgLuma=${stats.foregroundMeanLuma.toStringAsFixed(1)} '
-        'colors=${stats.distinctColors}',
+        'colors=${stats.distinctColors} '
+        'draws=${colorPass?.draws} submitted=${colorPass?.submitted} '
+        'culled=${colorPass?.culled}',
       );
+      _settleMaxMs = _settleTimeouts = _repumps = 0;
 
       // Reference-free render-sanity checks (catch black screen / nothing /
       // unlit). The visual diff service catches subtler "renders, but changed".
-      expect(
-        stats.cornersClear,
-        isTrue,
-        reason: 'corners are not the clear color; the surface did not clear',
-      );
+      if (!smoke.fullCoverage) {
+        expect(
+          stats.cornersClear,
+          isTrue,
+          reason: 'corners are not the clear color; the surface did not clear',
+        );
+      }
       expect(
         stats.centerNonClearFraction,
         greaterThan(0.05),
@@ -125,8 +209,570 @@ void main() {
         greaterThan(8),
         reason: 'frame looks uniform; possible blank render',
       );
+      // A scene may bound the pixels its surfaces fight over (z-fighting).
+      final maxConflictPixels = smoke.maxDepthConflictPixels;
+      if (maxConflictPixels != null) {
+        final report = await scene.probeDepthConflicts(width: 256, height: 256);
+        // ignore: avoid_print
+        print(
+          'SMOKE ${smoke.id}: depthConflicts=${report.conflicts.length} '
+          'pixels=${report.conflictPixelCount}\n${report.describe(limit: 4)}',
+        );
+        expect(
+          report.conflictPixelCount,
+          lessThanOrEqualTo(maxConflictPixels),
+          reason: report.describe(limit: 4),
+        );
+      }
+      // A scene may pin counters instead of pixels.
+      final expectedCounters = smoke.colorPassCounters;
+      if (expectedCounters != null) {
+        expect(colorPass, isNotNull, reason: 'no ScenePass in the frame stats');
+        final actual = colorPass!.toJson();
+        for (final entry in expectedCounters.entries) {
+          expect(
+            actual[entry.key],
+            entry.value,
+            reason: 'ScenePass ${entry.key} for the captured frame',
+          );
+        }
+      }
+      if (smoke.id == 'depth_bias_rebind') {
+        // The hidden square is the only green in the frame.
+        var green = 0;
+        for (var p = 0; p < rgba.lengthInBytes; p += 4) {
+          if (rgba.getUint8(p + 1) > 128 && rgba.getUint8(p) < 100) green++;
+        }
+        expect(
+          green,
+          0,
+          reason: 'a draw after the full geometry bind kept its depth bias',
+        );
+      }
+      if (smoke.id == 'primitive_assignment') {
+        // Red is only the replaced material, and blue above the green box's
+        // top is only the replaced tall geometry.
+        var red = 0, green = 0, tallBlue = 0, top = image.height;
+        for (var y = 0; y < image.height; y++) {
+          for (var x = 0; x < image.width; x++) {
+            final p = (y * image.width + x) * 4;
+            final r = rgba.getUint8(p), g = rgba.getUint8(p + 1);
+            final b = rgba.getUint8(p + 2);
+            if (r > 100 && g < r ~/ 2 && b < r ~/ 2) red++;
+            if (g > 100 && r < g ~/ 2 && b < g ~/ 2) {
+              green++;
+              if (y < top) top = y;
+            }
+          }
+        }
+        for (var y = 0; y < top - 2; y++) {
+          for (var x = 0; x < image.width; x++) {
+            final p = (y * image.width + x) * 4;
+            final r = rgba.getUint8(p), g = rgba.getUint8(p + 1);
+            if (rgba.getUint8(p + 2) > 100 && r < 80 && g < 120) tallBlue++;
+          }
+        }
+        // ignore: avoid_print
+        print(
+          'SMOKE primitive_assignment: '
+          'red=$red green=$green tallBlue=$tallBlue',
+        );
+        expect(red, 0, reason: 'an assigned material did not draw');
+        expect(green, greaterThan(100), reason: 'an assigned material drew');
+        expect(tallBlue, 0, reason: 'an assigned geometry did not draw');
+      }
+      if (smoke.id == 'coverage_cutouts') {
+        // The magenta layer of the self-overlapping masked mesh is the only
+        // magenta in the frame, and lies wholly in front of its cyan layer.
+        var magenta = 0;
+        for (var p = 0; p < rgba.lengthInBytes; p += 4) {
+          final r = rgba.getUint8(p), g = rgba.getUint8(p + 1);
+          final b = rgba.getUint8(p + 2);
+          if (r > 100 && b > 100 && g < r ~/ 2 && g < b ~/ 2) magenta++;
+        }
+        // ignore: avoid_print
+        print('SMOKE coverage_cutouts: magenta=$magenta');
+        expect(
+          magenta,
+          greaterThan(image.width * image.height ~/ 200),
+          reason: 'a farther layer of a masked mesh hid its nearer layer',
+        );
+      }
+      if (smoke.id == 'irradiance_field') {
+        // Both colored walls are emissive and nothing else lights the scene,
+        // so the floor's color is entirely bounce light carried by the probe
+        // field. Each half of the floor must take the tint of the wall beside
+        // it. This fails outright if the field stops contributing, and fails
+        // directionally if the octahedral addressing or the cage weights are
+        // wrong, which the luma gates above would not catch.
+        double redBias(int left, int top, int right, int bottom) {
+          var sum = 0.0;
+          var count = 0;
+          for (var y = top; y < bottom; y++) {
+            for (var x = left; x < right; x++) {
+              final offset = (y * image.width + x) * 4;
+              sum += rgba.getUint8(offset) - rgba.getUint8(offset + 1);
+              count++;
+            }
+          }
+          return sum / count;
+        }
+
+        final top = image.height * 58 ~/ 100;
+        final bottom = image.height * 76 ~/ 100;
+        // The view basis puts world -x on the right of the frame, so the red
+        // wall (at -x) lights the right half of the floor.
+        final greenSide = redBias(
+          image.width * 12 ~/ 100,
+          top,
+          image.width * 28 ~/ 100,
+          bottom,
+        );
+        final redSide = redBias(
+          image.width * 72 ~/ 100,
+          top,
+          image.width * 88 ~/ 100,
+          bottom,
+        );
+        // ignore: avoid_print
+        print(
+          'SMOKE irradiance_field bleed: greenSide=$greenSide '
+          'redSide=$redSide',
+        );
+        expect(
+          redSide,
+          greaterThan(greenSide + 8.0),
+          reason:
+              'the floor beside the red wall is not redder than the floor '
+              'beside the green wall; colored bounce is missing or mirrored',
+        );
+      }
+      if (smoke.id == 'ambient_occlusion_edge') {
+        double meanLuma(int left, int top, int right, int bottom) {
+          var sum = 0.0;
+          var count = 0;
+          for (var y = top; y < bottom; y++) {
+            for (var x = left; x < right; x++) {
+              final offset = (y * image.width + x) * 4;
+              sum +=
+                  0.2126 * rgba.getUint8(offset) +
+                  0.7152 * rgba.getUint8(offset + 1) +
+                  0.0722 * rgba.getUint8(offset + 2);
+              count++;
+            }
+          }
+          return sum / count;
+        }
+
+        final bandWidth = image.width ~/ 32;
+        final inset = image.width * 3 ~/ 32;
+        final bandTop = image.height * 300 ~/ 512;
+        final bandBottom = image.height * 321 ~/ 512;
+        final leftEdge = meanLuma(0, bandTop, bandWidth, bandBottom);
+        final leftInterior = meanLuma(
+          inset,
+          bandTop,
+          inset + bandWidth,
+          bandBottom,
+        );
+        final rightInterior = meanLuma(
+          image.width - inset - bandWidth,
+          bandTop,
+          image.width - inset,
+          bandBottom,
+        );
+        final rightEdge = meanLuma(
+          image.width - bandWidth,
+          bandTop,
+          image.width,
+          bandBottom,
+        );
+        expect(
+          (leftEdge - leftInterior).abs(),
+          lessThan(6.0),
+          reason:
+              'ambient occlusion changes abruptly at the left viewport edge',
+        );
+        expect(
+          (rightEdge - rightInterior).abs(),
+          lessThan(6.0),
+          reason:
+              'ambient occlusion changes abruptly at the right viewport edge',
+        );
+      }
+      await markPassed(smoke.id);
     });
   }
+
+  // The stereo pair in a plain texture against the other ways to render it:
+  // the same group onto a canvas, every view with its own shadow atlas, a
+  // leased surface frame, one eye alone, an sRGB target, and a background
+  // behind the image. Runs alone with SMOKE_ONLY=external_targets.
+  testWidgets('external targets agree across lease, encoding and sharing', (
+    tester,
+  ) async {
+    if (_onlyScenes.isNotEmpty && !_onlyScenes.contains('external_targets')) {
+      return;
+    }
+    // One ordinary frame first, so the backend context exists (see above).
+    await tester.pumpWidget(
+      const MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(backgroundColor: kSmokeClear, body: SizedBox.expand()),
+      ),
+    );
+    await tester.pump();
+    await Scene.preload(smaa: true);
+
+    const width = 512, height = 512, half = width ~/ 2;
+    const leftHalf = Rect.fromLTWH(0, 0, 0.5, 1);
+    const rightHalf = Rect.fromLTWH(0.5, 0, 0.5, 1);
+    final built = buildStereoPairScene();
+    final scene = built.scene;
+
+    gpu_shim.Texture texture(
+      int w,
+      int h, [
+      gpu_shim.PixelFormat format = gpu_shim.PixelFormat.r8g8b8a8UNormInt,
+    ]) => gpu_shim.gpuContext.createTexture(
+      gpu_shim.StorageMode.devicePrivate,
+      w,
+      h,
+      format: format,
+      enableRenderTargetUsage: true,
+      enableShaderReadUsage: true,
+    );
+    List<RenderView> pair(ExternalRenderTarget target) => [
+      RenderView(
+        camera: built.left,
+        externalTarget: target,
+        viewport: leftHalf,
+      ),
+      RenderView(
+        camera: built.right,
+        externalTarget: target,
+        viewport: rightHalf,
+      ),
+    ];
+    // A few frames, so nothing still warming up is in the one compared.
+    // Fewer on Android, whose emulator watchdog ends sustained software
+    // rendering.
+    final frames = !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        ? 2
+        : 3;
+    Future<void> render(List<RenderView> Function() views) async {
+      for (var i = 0; i < frames; i++) {
+        final frame = scene.renderViewsToTargets([RenderViewGroup(views())]);
+        expect(frame.skipped, isFalse);
+        await frame.whenGpuDone;
+      }
+    }
+
+    // Shadow draws per view in the frame last rendered.
+    List<int> shadowDraws() => [
+      for (final view in scene.renderStats.latest!.views)
+        for (final pass in view.passes)
+          if (pass.name == 'ShadowPass') pass.counters.draws,
+    ];
+
+    // The reference, both eyes in one plain texture.
+    final plain = texture(width, height);
+    final plainTarget = ExternalRenderTarget.texture(plain);
+    await render(() => pair(plainTarget));
+    final reference = await _rasterRgbaBytes(plain.asImage());
+    final sharedDraws = shadowDraws();
+
+    // The same group drawn onto a canvas.
+    Uint8List canvasPixels = Uint8List(0);
+    for (var i = 0; i < frames; i++) {
+      final recorder = ui.PictureRecorder();
+      scene.renderViewGroups(
+        [
+          RenderViewGroup([
+            RenderView(camera: built.left, viewport: leftHalf),
+            RenderView(camera: built.right, viewport: rightHalf),
+          ]),
+        ],
+        Canvas(recorder),
+        region: Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+        pixelRatio: 1.0,
+      );
+      final image = await recorder.endRecording().toImage(width, height);
+      if (i == frames - 1) canvasPixels = await _rgbaBytes(image);
+      image.dispose();
+      await FrameCompletion.afterSubmissions().whenGpuDone;
+    }
+
+    // Every view rendering its own atlas must draw the same picture.
+    debugDisableSharedShadowTiles = true;
+    final Uint8List unshared;
+    final List<int> unsharedDraws;
+    try {
+      await render(() => pair(plainTarget));
+      unshared = await _rasterRgbaBytes(plain.asImage());
+      unsharedDraws = shadowDraws();
+    } finally {
+      debugDisableSharedShadowTiles = false;
+    }
+
+    // Both eyes in one leased surface frame, a fresh lease per frame. The
+    // format is named because the context default can be one the engine's
+    // surfaces refuse (an extended-range format on Metal).
+    const surfaceFormat = gpu_shim.PixelFormat.r8g8b8a8UNormInt;
+    final surface = gpu_shim.gpuContext.createImageSurface(
+      width,
+      height,
+      format: surfaceFormat,
+    );
+    ExternalRenderTarget? leased;
+    await render(
+      () => pair(
+        leased = ExternalRenderTarget.surfaceFrame(surface.acquireNextFrame()),
+      ),
+    );
+    final leasedStatus = leased!.presentStatus;
+    final leasedSpent = leased!.isSpent;
+    final surfaceImage = surface.currentImage;
+    expect(surfaceImage, isNotNull, reason: 'the surface presented nothing');
+    final leasedPixels = await _rasterRgbaBytes(surfaceImage!);
+
+    // An eye filling a frame of its own takes the path with no copy.
+    final eyeSurface = gpu_shim.gpuContext.createImageSurface(
+      half,
+      height,
+      format: surfaceFormat,
+    );
+    await render(
+      () => [
+        RenderView(
+          camera: built.left,
+          externalTarget: ExternalRenderTarget.surfaceFrame(
+            eyeSurface.acquireNextFrame(),
+          ),
+        ),
+      ],
+    );
+    final eyePixels = await _rasterRgbaBytes(eyeSurface.currentImage!);
+
+    // A call that throws hands the lease back unpresented.
+    final abandoned = ExternalRenderTarget.surfaceFrame(
+      surface.acquireNextFrame(),
+    );
+    final texturesBefore = surface.debugBackingTextureCount;
+    expect(
+      () => scene.renderViewsToTargets([
+        RenderViewGroup([...pair(abandoned), RenderView(camera: built.left)]),
+      ]),
+      throwsArgumentError,
+    );
+    expect(abandoned.isSpent, isTrue, reason: 'the lease was not ended');
+    expect(abandoned.presentStatus, isNull, reason: 'a thrown frame presented');
+    surface.acquireNextFrame().discard();
+    expect(
+      surface.debugBackingTextureCount,
+      texturesBefore,
+      reason: 'the discarded image was not reused',
+    );
+    expect(
+      () => scene.renderViewsToTargets([RenderViewGroup(pair(abandoned))]),
+      throwsStateError,
+      reason: 'a spent target rendered again',
+    );
+
+    // An sRGB target, read the way a compositor does: through a sampler,
+    // which decodes it. That must be the reference in linear light.
+    final srgb = texture(
+      width,
+      height,
+      gpu_shim.PixelFormat.r8g8b8a8UNormIntSRGB,
+    );
+    final srgbTarget = ExternalRenderTarget.texture(srgb);
+    expect(srgbTarget.encodesSrgb, isTrue);
+    await render(() => pair(srgbTarget));
+    final sampled = texture(width, height);
+    copyTextureToRegion(
+      srgb,
+      sampled,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    await FrameCompletion.afterSubmissions().whenGpuDone;
+    final srgbSampled = await _rasterRgbaBytes(sampled.asImage());
+
+    // A background shows wherever the scene left the target clear.
+    const background = Color(0xFF204060);
+    final backed = texture(width, height);
+    final backedTarget = ExternalRenderTarget.texture(
+      backed,
+      backgroundColor: background,
+    );
+    await render(() => pair(backedTarget));
+    final backedPixels = await _rasterRgbaBytes(backed.asImage());
+
+    // The scene covers a small part of each eye, so the differences are
+    // taken over the pixels it drew, not diluted by the clear ones.
+    final canvasDiff = _coveredDiff(canvasPixels, reference, reference);
+    final unsharedDiff = _coveredDiff(unshared, reference, reference);
+    final leasedDiff = _coveredDiff(leasedPixels, reference, reference);
+    final leftReference = _columns(reference, width, height, 0, half);
+    final eyeDiff = _coveredDiff(eyePixels, leftReference, leftReference);
+    final srgbDiff = _coveredDiff(
+      srgbSampled,
+      _linearized(reference),
+      reference,
+    );
+    final srgbUndecoded = _coveredDiff(srgbSampled, reference, reference);
+    final backedDiff = _meanAbsDiff(backedPixels, _over(reference, background));
+    final clearPixels = 1.0 - _coverage(reference);
+    // ignore: avoid_print
+    print(
+      'SMOKE external_targets: shadowDraws shared=$sharedDraws '
+      'unshared=$unsharedDraws canvasDiff=${canvasDiff.toStringAsFixed(3)} '
+      'unsharedDiff=${unsharedDiff.toStringAsFixed(3)} '
+      'leasedDiff=${leasedDiff.toStringAsFixed(3)} status=$leasedStatus '
+      'eyeDiff=${eyeDiff.toStringAsFixed(3)} '
+      'srgbDiff=${srgbDiff.toStringAsFixed(3)} '
+      'srgbUndecoded=${srgbUndecoded.toStringAsFixed(3)} '
+      'backedDiff=${backedDiff.toStringAsFixed(3)} '
+      'clear=${clearPixels.toStringAsFixed(3)} '
+      'surfaceTextures=${surface.debugBackingTextureCount}',
+    );
+
+    expect(sharedDraws, hasLength(2));
+    expect(sharedDraws[0], greaterThan(0), reason: 'no shadow casters drew');
+    expect(sharedDraws[1], 0, reason: 'the second eye rendered an atlas');
+    expect(unsharedDraws, [sharedDraws[0], sharedDraws[0]]);
+    expect(canvasDiff, lessThan(0.5), reason: 'the canvas pair differs');
+    expect(unsharedDiff, lessThan(0.5), reason: 'sharing changed the shadows');
+    expect(leasedStatus, gpu_shim.GpuPresentStatus.success);
+    expect(leasedSpent, isTrue);
+    expect(leasedDiff, lessThan(0.5), reason: 'the leased frame differs');
+    expect(eyeDiff, lessThan(0.5), reason: 'the direct leased eye differs');
+    expect(srgbDiff, lessThan(1.0), reason: 'the sRGB target is not linear');
+    expect(
+      srgbUndecoded,
+      greaterThan(5.0),
+      reason: 'the sRGB target was written without decoding',
+    );
+    expect(clearPixels, inExclusiveRange(0.05, 0.99), reason: 'bad coverage');
+    expect(backedDiff, lessThan(1.0), reason: 'the background is off');
+    expect(_coverage(backedPixels), 1.0, reason: 'the background left a hole');
+  });
+
+  testWidgets('ETC1S block uploads sample like their decoded pixels', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(backgroundColor: kSmokeClear, body: SizedBox.expand()),
+      ),
+    );
+    await tester.pump();
+    await Scene.preload(smaa: true);
+    await loadEtc1sFixtures();
+
+    // Compared in-test, not uploaded to Argos: which formats run differs by
+    // device.
+    Future<ByteData?> render(({Scene scene, Camera camera})? setup) async {
+      if (setup == null) return null;
+      final boundaryKey = GlobalKey();
+      await tester.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          home: Scaffold(
+            backgroundColor: kSmokeClear,
+            body: Center(
+              child: RepaintBoundary(
+                key: boundaryKey,
+                child: SizedBox(
+                  width: kSmokeSize.toDouble(),
+                  height: kSmokeSize.toDouble(),
+                  child: SceneView(setup.scene, camera: setup.camera),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _settleGpu();
+      const step = Duration(milliseconds: 50);
+      var paced = false;
+      for (var i = 0; i < 10; i++) {
+        paced = await _pumpSettled(tester, setup.scene, step);
+      }
+      await _capturableFrame(tester, setup.scene, step, paced, null);
+      final boundary =
+          boundaryKey.currentContext!.findRenderObject()
+              as RenderRepaintBoundary;
+      final image = await boundary.toImage(pixelRatio: 1.0);
+      return image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    }
+
+    // ETC2 must match the rgba8 upload exactly; BC1/BC3 re-fit, so close.
+    const cases = [
+      (
+        'etc1s_srgb_mips_64',
+        [StandardKtx2Upload.etc2Rgb, StandardKtx2Upload.bc1],
+      ),
+      (
+        'etc1s_features_rgba_64',
+        [StandardKtx2Upload.etc2Rgba, StandardKtx2Upload.bc3],
+      ),
+    ];
+    var compared = 0;
+    for (final (name, uploads) in cases) {
+      final reference = (await render(
+        buildEtc1sUploadScene(name, StandardKtx2Upload.rgba8),
+      ))!;
+      // Coverage by alpha: an empty capture is transparent black.
+      var covered = 0;
+      for (var i = 3; i < reference.lengthInBytes; i += 4) {
+        if (reference.getUint8(i) > 0) covered++;
+      }
+      expect(
+        covered / (reference.lengthInBytes / 4),
+        greaterThan(0.5),
+        reason: '$name rgba8 upload drew nothing',
+      );
+      for (final upload in uploads) {
+        final frame = await render(buildEtc1sUploadScene(name, upload));
+        final label = '$name ${upload.name}';
+        if (frame == null) {
+          // ignore: avoid_print
+          print('SMOKE etc1s $label: not sampled on this device');
+          continue;
+        }
+        var total = 0;
+        var worst = 0;
+        var differing = 0;
+        for (var i = 0; i < frame.lengthInBytes; i += 4) {
+          var pixel = 0;
+          for (var c = 0; c < 4; c++) {
+            final d = (frame.getUint8(i + c) - reference.getUint8(i + c)).abs();
+            total += d;
+            if (d > pixel) pixel = d;
+          }
+          if (pixel > worst) worst = pixel;
+          if (pixel > 0) differing++;
+        }
+        final mean = total / frame.lengthInBytes;
+        // ignore: avoid_print
+        print(
+          'SMOKE etc1s $label: mean=${mean.toStringAsFixed(3)} '
+          'max=$worst differing=$differing',
+        );
+        if (upload == StandardKtx2Upload.etc2Rgb ||
+            upload == StandardKtx2Upload.etc2Rgba) {
+          expect(worst, 0, reason: '$label differs from the rgba8 upload');
+        } else {
+          expect(mean, lessThan(3.0), reason: '$label drifts from rgba8');
+        }
+        compared++;
+      }
+    }
+    // ignore: avoid_print
+    print('SMOKE etc1s: compared $compared block uploads');
+  });
 
   testWidgets('noise parity between CPU and GPU', (tester) async {
     // The probe evaluates all of noise.glsl's functions in one shader, so it
@@ -141,6 +787,8 @@ void main() {
     // functions and is unaffected.
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) return;
 
+    await loadSmokeMaterials();
+
     await tester.pumpWidget(
       const MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -148,7 +796,7 @@ void main() {
       ),
     );
     await tester.pump();
-    await Scene.initializeStaticResources();
+    await Scene.preload(smaa: true);
     await loadSmokeMaterials();
 
     final setup = buildNoiseParityScene();
@@ -162,8 +810,8 @@ void main() {
             child: RepaintBoundary(
               key: boundaryKey,
               child: SizedBox(
-                width: kSmokeSize,
-                height: kSmokeSize,
+                width: kSmokeSize.toDouble(),
+                height: kSmokeSize.toDouble(),
                 child: SceneView(setup.scene, camera: setup.camera),
               ),
             ),
@@ -171,10 +819,23 @@ void main() {
         ),
       ),
     );
+    await _settleGpu();
+    final scene = setup.scene;
+    var paced = false;
     for (var i = 0; i < 20; i++) {
-      await tester.pump(const Duration(milliseconds: 50));
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      paced = await _pumpSettled(
+        tester,
+        scene,
+        const Duration(milliseconds: 50),
+      );
     }
+    await _capturableFrame(
+      tester,
+      scene,
+      const Duration(milliseconds: 50),
+      paced,
+      null,
+    );
 
     final boundary =
         boundaryKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
@@ -365,6 +1026,205 @@ void main() {
     }
   });
 
+  testWidgets('depth test survives switching MSAA off', (tester) async {
+    // Regression probe for a color target reused as an MSAA resolve
+    // destination and then as a direct target with a depth attachment. The
+    // GLES backend caches one framebuffer per color texture, so without a
+    // separate pooled texture per attachment setup the second frame draws
+    // with no depth buffer at all.
+    final msaaSupported = Scene.isAntiAliasingModeSupported(
+      AntiAliasingMode.msaa,
+    );
+    debugPrint('SMOKE depth_pairing: msaaSupported=$msaaSupported');
+    if (!msaaSupported) return;
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(backgroundColor: kSmokeClear, body: SizedBox.expand()),
+      ),
+    );
+    await tester.pump();
+    await Scene.preload(smaa: true);
+
+    final setup = buildDepthPairingScene();
+    final scene = setup.scene..antiAliasingMode = AntiAliasingMode.msaa;
+    final boundaryKey = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(
+          backgroundColor: kSmokeClear,
+          body: Center(
+            child: RepaintBoundary(
+              key: boundaryKey,
+              child: SizedBox(
+                width: kSmokeSize.toDouble(),
+                height: kSmokeSize.toDouble(),
+                child: SceneView(scene, camera: setup.camera),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    Future<void> pumpFrames() async {
+      await _settleGpu();
+      var paced = false;
+      for (var i = 0; i < 10; i++) {
+        paced = await _pumpSettled(
+          tester,
+          scene,
+          const Duration(milliseconds: 50),
+        );
+      }
+      await _capturableFrame(
+        tester,
+        scene,
+        const Duration(milliseconds: 50),
+        paced,
+        null,
+      );
+    }
+
+    Future<(int, int, int)> centerPixel() async {
+      final boundary =
+          boundaryKey.currentContext!.findRenderObject()
+              as RenderRepaintBoundary;
+      final ui.Image image = await boundary.toImage(pixelRatio: 1.0);
+      final rgba = (await image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      ))!;
+      final o = ((image.height ~/ 2) * image.width + image.width ~/ 2) * 4;
+      return (rgba.getUint8(o), rgba.getUint8(o + 1), rgba.getUint8(o + 2));
+    }
+
+    await pumpFrames();
+    final msaa = await centerPixel();
+    expect(msaa.$1, greaterThan(200), reason: 'msaa frame center $msaa');
+    expect(msaa.$2, lessThan(60), reason: 'msaa frame center $msaa');
+
+    scene.antiAliasingMode = AntiAliasingMode.none;
+    await pumpFrames();
+    final none = await centerPixel();
+    debugPrint('SMOKE depth_pairing: msaa=$msaa none=$none');
+    expect(none.$1, greaterThan(200), reason: 'no-AA frame center $none');
+    expect(none.$2, lessThan(60), reason: 'no-AA frame center $none');
+  });
+
+  testWidgets('a display-referred surface keeps its colours', (tester) async {
+    // Pixel-level guard for the display-referred layer (issue #382). A
+    // scene-referred quad is transformed by whatever tone curve is set; a
+    // display-referred one must arrive byte-exact under every one of them.
+    await tester.pumpWidget(
+      const MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(backgroundColor: kSmokeClear, body: SizedBox.expand()),
+      ),
+    );
+    await tester.pump();
+    await Scene.preload(smaa: true);
+
+    final material = UnlitMaterial()
+      ..alphaMode = AlphaMode.opaque
+      ..displayReferred = true;
+    final scene = Scene()..environment = EnvironmentMap.empty();
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(4, 4, 0.01)), material)),
+    );
+
+    final boundaryKey = GlobalKey();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(
+          backgroundColor: kSmokeClear,
+          body: Center(
+            child: RepaintBoundary(
+              key: boundaryKey,
+              child: SizedBox(
+                width: kSmokeSize.toDouble(),
+                height: kSmokeSize.toDouble(),
+                child: SceneView(
+                  scene,
+                  camera: PerspectiveCamera(position: vm.Vector3(0, 0, 3)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    // Android software rendering pays for every frame, so settle in fewer,
+    // longer steps there, matching the scene loop above.
+    final isAndroid =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final frames = isAndroid ? 2 : 10;
+    Future<int> render(int value, ToneMappingMode mode) async {
+      final pixels = Uint8List(4 * 4 * 4);
+      for (var i = 0; i < pixels.length; i += 4) {
+        pixels[i] = value;
+        pixels[i + 1] = value;
+        pixels[i + 2] = value;
+        pixels[i + 3] = 255;
+      }
+      material.baseColorTexture = Texture2D.fromPixels(pixels, 4, 4);
+      scene.toneMapping = mode;
+
+      await _settleGpu();
+      var paced = false;
+      for (var i = 0; i < frames; i++) {
+        paced = await _pumpSettled(
+          tester,
+          scene,
+          const Duration(milliseconds: 50),
+        );
+      }
+      await _capturableFrame(
+        tester,
+        scene,
+        const Duration(milliseconds: 50),
+        paced,
+        null,
+      );
+
+      final boundary =
+          boundaryKey.currentContext!.findRenderObject()
+              as RenderRepaintBoundary;
+      final ui.Image image = await boundary.toImage(pixelRatio: 1.0);
+      final rgba = (await image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      ))!;
+      final o = ((image.height ~/ 2) * image.width + image.width ~/ 2) * 4;
+      final red = rgba.getUint8(o);
+      image.dispose();
+      return red;
+    }
+
+    // Near-black is where the default operator's black-point term does its
+    // worst (27 resolves to 2 scene-referred), so it earns a row.
+    const inputs = [255, 128, 27];
+    final mismatches = <String>[];
+    for (final mode in ToneMappingMode.values) {
+      final row = <String>[];
+      for (final value in inputs) {
+        final out = await render(value, mode);
+        row.add('$value->$out');
+        if (out != value) mismatches.add('${mode.name} $value gave $out');
+      }
+      debugPrint('SMOKE display_referred ${mode.name}: ${row.join('  ')}');
+    }
+    expect(
+      mismatches,
+      isEmpty,
+      reason:
+          'a display-referred surface must reach the screen unchanged, '
+          'whatever the scene tone curve is',
+    );
+  });
+
   tearDownAll(() {
     binding.reportData = <String, dynamic>{...captures};
   });
@@ -421,3 +1281,220 @@ _frameStats(ByteData rgba, int w, int h) {
     distinctColors: colors.length,
   );
 }
+
+Future<Uint8List> _rgbaBytes(ui.Image image) async {
+  final data = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+  return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+}
+
+// TODO(gles-readback): use _rgbaBytes once the Flutter floor carries
+// flutter/flutter#195927.
+/// [_rgbaBytes] of [source] drawn into a picture first, so the pixels are
+/// read on the raster thread. On GLES before flutter/flutter#195927, reading
+/// a GPU texture's image directly happens on the IO thread, which can miss the
+/// raster thread's latest draws into it.
+Future<Uint8List> _rasterRgbaBytes(ui.Image source) async {
+  final recorder = ui.PictureRecorder();
+  ui.Canvas(
+    recorder,
+  ).drawImage(source, ui.Offset.zero, ui.Paint()..blendMode = ui.BlendMode.src);
+  final image = await recorder.endRecording().toImage(
+    source.width,
+    source.height,
+  );
+  try {
+    return await _rgbaBytes(image);
+  } finally {
+    image.dispose();
+  }
+}
+
+/// Mean absolute channel difference between two RGBA buffers, in 0..255.
+double _meanAbsDiff(Uint8List a, Uint8List b) {
+  expect(a.length, b.length, reason: 'pixel buffers differ in size');
+  var sum = 0;
+  for (var i = 0; i < a.length; i++) {
+    sum += (a[i] - b[i]).abs();
+  }
+  return sum / a.length;
+}
+
+/// [rgba], display-encoded and premultiplied, as premultiplied linear light.
+Uint8List _linearized(Uint8List rgba) {
+  double decode(double c) =>
+      c <= 0.04045 ? c / 12.92 : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
+  final out = Uint8List(rgba.length);
+  for (var i = 0; i < rgba.length; i += 4) {
+    final alpha = rgba[i + 3] / 255.0;
+    out[i + 3] = rgba[i + 3];
+    if (alpha == 0.0) continue;
+    for (var c = 0; c < 3; c++) {
+      final straight = rgba[i + c] / 255.0 / alpha;
+      out[i + c] = (decode(straight) * alpha * 255.0).round().clamp(0, 255);
+    }
+  }
+  return out;
+}
+
+/// [rgba], premultiplied, over the opaque [background].
+Uint8List _over(Uint8List rgba, Color background) {
+  final under = [
+    background.r * background.a,
+    background.g * background.a,
+    background.b * background.a,
+    background.a,
+  ];
+  final out = Uint8List(rgba.length);
+  for (var i = 0; i < rgba.length; i += 4) {
+    final clear = 1.0 - rgba[i + 3] / 255.0;
+    for (var c = 0; c < 4; c++) {
+      out[i + c] = (rgba[i + c] + under[c] * clear * 255.0).round().clamp(
+        0,
+        255,
+      );
+    }
+  }
+  return out;
+}
+
+/// Mean absolute channel difference between [a] and [b] over the pixels
+/// [mask] covers, in 0..255.
+double _coveredDiff(Uint8List a, Uint8List b, Uint8List mask) {
+  expect(a.length, b.length, reason: 'pixel buffers differ in size');
+  expect(a.length, mask.length, reason: 'the mask differs in size');
+  var sum = 0;
+  var covered = 0;
+  for (var i = 0; i < a.length; i += 4) {
+    if (mask[i + 3] == 0) continue;
+    covered++;
+    for (var c = 0; c < 4; c++) {
+      sum += (a[i + c] - b[i + c]).abs();
+    }
+  }
+  return covered == 0 ? double.infinity : sum / (covered * 4);
+}
+
+/// The columns [x0, x0 + count) of a [width] by [height] RGBA buffer.
+Uint8List _columns(Uint8List rgba, int width, int height, int x0, int count) {
+  final out = Uint8List(count * height * 4);
+  for (var y = 0; y < height; y++) {
+    out.setRange(
+      y * count * 4,
+      (y + 1) * count * 4,
+      rgba,
+      (y * width + x0) * 4,
+    );
+  }
+  return out;
+}
+
+/// The fraction of pixels with any coverage.
+double _coverage(Uint8List rgba) {
+  var covered = 0;
+  for (var i = 3; i < rgba.length; i += 4) {
+    if (rgba[i] != 0) covered++;
+  }
+  return covered / (rgba.length ~/ 4);
+}
+
+/// The color pass's counters for the frame [scene] last rendered, or null
+/// when no frame has rendered or none of its passes is the color pass.
+RenderCounters? _colorPassCounters(Scene scene) {
+  final views = scene.renderStats.latest?.views;
+  if (views == null || views.isEmpty) return null;
+  for (final pass in views.first.passes) {
+    if (pass.name == 'ScenePass') return pass.counters;
+  }
+  return null;
+}
+
+/// Waits for the GPU to finish the frame the last pump submitted, so the next
+/// pump renders instead of re-presenting under `Scene.maxGpuFramesInFlight`
+/// and the capture is the frame the last pump drew. Bounded, since the
+/// immediate-execution web shim never holds work.
+Future<void> _settleGpu() async {
+  final start = DateTime.now();
+  final deadline = start.add(const Duration(seconds: 10));
+  while (rendererSubmissions.framesInFlight > 0 &&
+      DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  final waited = DateTime.now().difference(start).inMilliseconds;
+  if (waited > _settleMaxMs) _settleMaxMs = waited;
+  if (rendererSubmissions.framesInFlight > 0) _settleTimeouts++;
+  await Future<void>.delayed(const Duration(milliseconds: 50));
+}
+
+/// Pumps one frame and lets its GPU work finish. Returns whether the frame
+/// was paced (re-presented) rather than rendered.
+Future<bool> _pumpSettled(
+  WidgetTester tester,
+  Scene scene,
+  Duration step, {
+  void Function()? markNeedsPaint,
+}) async {
+  markNeedsPaint?.call();
+  final pacedBefore = scene.pacedFrameCount;
+  await tester.pump(step);
+  await _settleGpu();
+  return scene.pacedFrameCount != pacedBefore;
+}
+
+/// Makes sure the frame on screen is a rendered one. The Android emulator's
+/// Vulkan host signals some fences only when the next frame presents, so a
+/// pump right after such a frame is paced no matter how long the wait; pump
+/// again until one renders, bounded.
+/// Pumps until no environment is still filling its radiance.
+///
+/// A scene refines its radiance a roughness band per frame so one oversized
+/// prefilter cannot stall the display, which leaves an environment an
+/// approximation for its first few frames. These captures settle a single
+/// frame on Android (the emulator watchdog terminates sustained software
+/// rendering), so without this they would photograph the approximation there
+/// and the converged image everywhere else, then compare the two against one
+/// baseline.
+///
+/// Pumping is what the fill paces against, so this drives it rather than
+/// waiting on it. Forcing the prefilter into one submission instead puts back
+/// exactly the stall the pacing exists to avoid, which on the software Vulkan
+/// emulator is enough to time the device out.
+Future<void> _drainRadianceFills(
+  WidgetTester tester,
+  Scene scene,
+  Duration settleStep,
+  RenderRepaintBoundary boundary,
+) async {
+  // One pump per band, plus slack for an environment built during the drain.
+  const maxPumps = kPrefilterBandCount * 2;
+  for (var i = 0; i < maxPumps && radiancePrefilterPending; i++) {
+    await _pumpSettled(
+      tester,
+      scene,
+      settleStep,
+      markNeedsPaint: boundary.markNeedsPaint,
+    );
+  }
+}
+
+Future<void> _capturableFrame(
+  WidgetTester tester,
+  Scene scene,
+  Duration step,
+  bool lastPaced,
+  RenderRepaintBoundary? boundary,
+) async {
+  for (var tries = 0; lastPaced && tries < 4; tries++) {
+    _repumps++;
+    lastPaced = await _pumpSettled(
+      tester,
+      scene,
+      step,
+      markNeedsPaint: boundary?.markNeedsPaint,
+    );
+  }
+}
+
+// Per-scene diagnostics of the GPU waits, printed with the frame stats.
+int _settleMaxMs = 0;
+int _settleTimeouts = 0;
+int _repumps = 0;

@@ -39,6 +39,11 @@ base class GpuContext {
     int mipLevelCount = 1,
   }) => _stub();
   bool supportsTextureCompression(TextureCompressionFamily family) => _stub();
+  GpuImageSurface createImageSurface(
+    int width,
+    int height, {
+    PixelFormat? format,
+  }) => _stub();
   CommandBuffer createCommandBuffer() => _stub();
   RenderPipeline createRenderPipeline(
     Shader vertexShader,
@@ -328,7 +333,28 @@ base class CommandBuffer {
     _stub();
   }
   RenderPass createRenderPass(RenderTarget renderTarget) => _stub();
+  void copyBufferToTexture(BufferView source, TextureRegion destination) =>
+      _stub();
   void submit({CompletionCallback? completionCallback}) => _stub();
+}
+
+base class TextureRegion {
+  const TextureRegion(
+    this.texture, {
+    this.x = 0,
+    this.y = 0,
+    this.width = -1,
+    this.height = -1,
+    this.mipLevel = 0,
+    this.slice = 0,
+  });
+  final Texture texture;
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+  final int mipLevel;
+  final int slice;
 }
 
 base class RenderPass {
@@ -362,7 +388,46 @@ base class RenderPass {
   void setPolygonMode(PolygonMode polygonMode) => _stub();
   void setPrimitiveType(PrimitiveType primitiveType) => _stub();
   void setWindingOrder(WindingOrder windingOrder) => _stub();
+  void setScissor(Scissor scissor) => _stub();
   void setViewport(Viewport viewport) => _stub();
   void draw(int vertexCount, {int instanceCount = 1}) => _stub();
   void drawIndexed(int indexCount, {int instanceCount = 1}) => _stub();
+}
+
+enum GpuPresentStatus { success, suboptimal, outOfDate }
+
+sealed class GpuSurface {
+  GpuSurfaceFrame? acquireNextFrame();
+}
+
+sealed class GpuSurfaceFrame {
+  Texture get colorTexture;
+  GpuPresentStatus present(CommandBuffer commandBuffer);
+  void discard();
+}
+
+final class GpuImageSurface implements GpuSurface {
+  GpuImageSurface._() {
+    _stub();
+  }
+  int get width => _stub();
+  int get height => _stub();
+  PixelFormat get format => _stub();
+  int get debugBackingTextureCount => _stub();
+  ui.Image? get currentImage => _stub();
+  void resize(int width, int height) => _stub();
+  @override
+  GpuImageSurfaceFrame acquireNextFrame() => _stub();
+}
+
+final class GpuImageSurfaceFrame implements GpuSurfaceFrame {
+  GpuImageSurfaceFrame._() {
+    _stub();
+  }
+  @override
+  Texture get colorTexture => _stub();
+  @override
+  GpuPresentStatus present(CommandBuffer commandBuffer) => _stub();
+  @override
+  void discard() => _stub();
 }

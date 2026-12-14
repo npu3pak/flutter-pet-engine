@@ -7,7 +7,12 @@
 library;
 
 export 'src/gltf/accessor.dart';
+export 'src/gltf/animation_pointer.dart';
+export 'src/gltf/coordinate_policy.dart';
+export 'src/gltf/extensions.dart';
 export 'src/gltf/glb.dart';
+export 'src/gltf/meshopt_decoder.dart';
 export 'src/gltf/parser.dart';
 export 'src/gltf/primitive_packer.dart';
 export 'src/gltf/types.dart';
+export 'src/gltf/warnings.dart';

@@ -8,6 +8,7 @@ import 'dart:math' as math;
 // import.
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' hide BoxShape;
+import 'package:flutter_scene/kit.dart';
 import 'package:flutter_scene/scene.dart' hide Material;
 import 'package:flutter_scene/physics.dart';
 import 'package:flutter_scene_rapier/flutter_scene_rapier.dart';
@@ -17,6 +18,11 @@ import 'character/character_controller.dart';
 import 'character/character_controls.dart';
 import 'character/character_input.dart';
 import 'character/third_person_camera.dart';
+import 'cloth/character_cloth_body.dart';
+import 'cloth/cloth_controls.dart';
+import 'cloth/cloth_settings.dart';
+import 'cloth/cloth_sheet.dart';
+import 'cloth/cloth_solver.dart';
 import 'example_action_hint.dart';
 import 'example_overlay.dart';
 import 'example_settings.dart';
@@ -44,6 +50,36 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
   );
   late final CharacterController _character;
   Node? _characterNode;
+
+  // A corridor of simulated cloth beyond the banner curtain, parted by a set
+  // of capsules fitted to Dash's bones (see [CharacterClothBody]).
+  final List<ClothSheet> _clothSheets = [];
+  final List<Node> _clothRails = [];
+  final CharacterClothBody _clothBody = CharacterClothBody();
+  // The shared tuned defaults, with this scene's own contact gap.
+  // Tuned against this scene: six stiff, heavy layers around a walking body,
+  // held well off him in a slow gusty breeze, with self-collision on now that
+  // an uneven frame rate no longer shakes the sheets.
+  final ClothSettings cloth = ClothSettings()
+    ..quality = ClothQuality.high
+    ..substeps = 2
+    ..stretchCompliance = 3.25e-6
+    ..bending = 0.55
+    ..stretchDamping = 0.35
+    ..damping = 0.29
+    ..friction = 0.09
+    ..gravity = 9.8
+    ..airDensity = 3.02
+    ..dragCoefficient = 2.11
+    ..liftCoefficient = 0.00
+    ..contactOffset = 0.300
+    ..thicknessRatio = 0.90
+    ..groundOffset = 0.352
+    ..selfCollision = true
+    ..wind.speed = 3.67
+    ..wind.headingDegrees = 173.6
+    ..wind.gust = 0.41;
+  final ValueNotifier<String> _clothStats = ValueNotifier<String>('');
 
   // A translucent trigger volume Dash can walk into. While Dash is inside,
   // the box glows and a vignette closes in around the view.
@@ -83,6 +119,15 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
 
   static final vm.Vector3 _spawn = vm.Vector3(0, 1.2, 0);
 
+  // Collider wireframes over the simulated world, rebuilt each frame while
+  // the toggle is on. Handy for seeing what the simulation actually holds
+  // (the character capsule, the staircase wedges, the sensor volumes) versus
+  // what the meshes suggest.
+  bool _showColliders = false;
+  bool _colliderDebugDrawn = false;
+  final Node _colliderDebugNode = Node();
+  late final MeshGeometry _colliderDebugGeometry;
+
   // Drives the 2D vignette overlay painted on top of the scene; updated each
   // frame from [_vignette] so the overlay repaints without rebuilding.
   final ValueNotifier<double> _vignetteListenable = ValueNotifier<double>(0.0);
@@ -94,15 +139,11 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
     // A key light that casts shadows across the playfield. Pull the shadow
     // distance in from the default (150) so the cascades concentrate on
     // this compact playground and the cast shadows stay crisp.
-    scene.root.addComponent(
-      DirectionalLightComponent(
-        DirectionalLight(
-          direction: vm.Vector3(-0.6, -1.0, -0.45),
-          intensity: 3.0,
-          castsShadow: true,
-          shadowMaxDistance: 35.0,
-        ),
-      ),
+    scene.directionalLight = DirectionalLight(
+      direction: vm.Vector3(-0.6, -1.0, -0.45),
+      intensity: 3.0,
+      castsShadow: true,
+      shadowMaxDistance: 35.0,
     );
     scene.environmentIntensity = 0.6;
 
@@ -119,9 +160,12 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
     _buildBridge();
     _buildElevator();
     _buildSeesaw();
-    _buildCurtain();
-    _buildRopes();
+    _buildClothCorridor();
     _spawnCharacter();
+
+    _colliderDebugGeometry = DebugDraw.createGeometry();
+    _colliderDebugNode.mesh = Mesh(_colliderDebugGeometry, UnlitMaterial());
+    scene.add(_colliderDebugNode);
 
     // React to Dash entering / leaving the trigger volume. Subscribing
     // adds a listener, which is what makes the world drain its events.
@@ -131,6 +175,7 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
   @override
   void dispose() {
     _collisionSub?.cancel();
+    _clothStats.dispose();
     _vignetteListenable.dispose();
     super.dispose();
   }
@@ -187,13 +232,13 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
     return node;
   }
 
-  void _addStaticBox(
+  Node _addStaticBox(
     vm.Vector3 center,
     vm.Vector3 halfExtents,
     vm.Vector4 color, {
     vm.Quaternion? rotation,
   }) {
-    _addBody(
+    return _addBody(
       position: center,
       type: BodyType.fixed,
       mesh: _boxMesh(halfExtents * 2.0, color),
@@ -292,6 +337,9 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
 
   // A 3-2-1 pyramid of dynamic boxes Dash can clamber onto.
   void _buildStack() {
+    // Off to the -x side: the cloth corridor runs down the middle at this
+    // depth, and the spinner's bar sweeps out to x = -7.
+    const centerX = -5.0;
     const spacing = 1.04;
     final palette = <vm.Vector4>[
       vm.Vector4(0.90, 0.20, 0.22, 1),
@@ -304,7 +352,7 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
       final startX = -(count - 1) / 2 * spacing;
       for (var i = 0; i < count; i++) {
         _addBody(
-          position: vm.Vector3(startX + i * spacing, y, -10.0),
+          position: vm.Vector3(centerX + startX + i * spacing, y, -10.0),
           type: BodyType.dynamic_,
           mesh: _boxMesh(vm.Vector3.all(1.0), palette[row]),
           shape: BoxShape(halfExtents: vm.Vector3.all(0.5)),
@@ -673,141 +721,136 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
     );
   }
 
-  // A curtain of hanging cloth-like banners: several adjacent vertical
-  // strips, each a chain of slats hinged about the horizontal width axis
-  // and anchored to the world at the top. Dash parts them as he runs
-  // through; they swing back and settle (lightly damped, like the bridge).
-  void _buildCurtain() {
-    const cx = 0.0, cz = -6.0, topY = 3.0;
-    const nStrips = 5, nSlats = 4;
-    const stripW = 0.5, slatHalfY = 0.25, slatHalfZ = 0.03;
-    const pitch = stripW + 0.04;
-    final color = vm.Vector4(0.85, 0.33, 0.42, 1);
+  // Six hanging sheets down the middle of the playground, each a full cloth
+  // simulation. They are not rigid bodies: Dash walks through them, and a
+  // capsule set on his bones is what pushes them aside.
+  static const int _clothSheetCount = 6;
+  static const double _clothWidth = 3.6;
+  static const double _clothHeight = 2.9;
+  // Spread down the lane the banner curtain and bead ropes used to occupy,
+  // far enough apart to walk between one sheet and the next.
+  static const double _clothSpacing = 3.2;
+  static const double _clothFirstZ = -6.0;
 
-    // Decorative top rail the banners hang from.
-    scene.add(
-      Node(
-        mesh: _boxMesh(
-          vm.Vector3(nStrips * pitch + 0.3, 0.12, 0.2),
+  double _clothZ(int index) => _clothFirstZ - index * _clothSpacing;
+
+  Future<void> _buildClothCorridor() async {
+    final PreprocessedMaterial fabric;
+    try {
+      fabric = await loadFmatMaterial('assets/cloth_fabric.fmat');
+    } catch (_) {
+      // The rest of the playground stands on its own without the cloth.
+      return;
+    }
+    if (!mounted) return;
+    _clothFabric = fabric;
+    setState(_rebuildClothSheets);
+  }
+
+  /// Rebuilds every sheet, and the rail it hangs from, at the current
+  /// tessellation and ride height.
+  ///
+  /// The ground gap lifts the whole assembly rather than cropping the sheet,
+  /// so the curtains keep their length and the rails rise with them. The base
+  /// resolution is picked so the medium tier lands on the 24 by 20 grid this
+  /// corridor shipped with.
+  void _rebuildClothSheets() {
+    final fabric = _clothFabric;
+    if (fabric == null) return;
+    for (final sheet in _clothSheets) {
+      scene.remove(sheet.node);
+    }
+    for (final rail in _clothRails) {
+      scene.remove(rail);
+    }
+    _clothSheets.clear();
+    _clothRails.clear();
+
+    final columns = cloth.quality.gridSize(32);
+    final rows = cloth.quality.gridSize(26);
+    const height = _clothHeight;
+    final top = cloth.groundOffset + height;
+
+    for (var s = 0; s < _clothSheetCount; s++) {
+      final z = _clothZ(s);
+      final solver = ClothSolver(
+        columns: columns,
+        rows: rows,
+        layout: (c, r) => vm.Vector3(
+          (c / (columns - 1) - 0.5) * _clothWidth,
+          top - (r / (rows - 1)) * height,
+          z,
+        ),
+      );
+      solver.pinTopEdge();
+      solver.groundHeight = 0.0;
+      solver.colliders.add(_clothBody.collider);
+
+      final hue = s / _clothSheetCount;
+      final sheet = ClothSheet(
+        solver: solver,
+        material: fabric,
+        colors: clothColors(
+          solver,
+          (c, r) => _clothColor(hue) * (0.72 + 0.28 * (r / (rows - 1))),
+        ),
+      );
+      _clothSheets.add(sheet);
+      scene.add(sheet.node);
+
+      // The rail it hangs from, which rides up with it.
+      _clothRails.add(
+        _addStaticBox(
+          vm.Vector3(0, top + 0.08, z),
+          vm.Vector3(_clothWidth / 2 + 0.15, 0.06, 0.1),
           vm.Vector4(0.40, 0.40, 0.46, 1),
         ),
-        localTransform: vm.Matrix4.translation(vm.Vector3(cx, topY + 0.06, cz)),
-      ),
+      );
+    }
+  }
+
+  /// Walks the hue around the wheel so each layer reads as its own sheet.
+  vm.Vector3 _clothColor(double t) {
+    final angle = t * 2 * math.pi;
+    return vm.Vector3(
+      0.35 + 0.32 * math.cos(angle),
+      0.30 + 0.26 * math.cos(angle - 2.1),
+      0.38 + 0.30 * math.cos(angle - 4.2),
     );
-
-    final axis = vm.Vector3(1, 0, 0);
-    for (var s = 0; s < nStrips; s++) {
-      final x = cx + (s - (nStrips - 1) / 2) * pitch;
-      Node? prev;
-      for (var i = 0; i < nSlats; i++) {
-        final y = topY - slatHalfY - i * (slatHalfY * 2);
-        final node = Node(
-          mesh: _boxMesh(
-            vm.Vector3(stripW, slatHalfY * 2, slatHalfZ * 2),
-            color,
-          ),
-          localTransform: vm.Matrix4.translation(vm.Vector3(x, y, cz)),
-        );
-        node.addComponent(
-          RigidBody(
-            type: BodyType.dynamic_,
-            // Light and fairly damped so the banners flutter and settle
-            // quickly rather than swinging like heavy slabs.
-            mass: 0.2,
-            linearDamping: 0.9,
-            angularDamping: 1.8,
-          ),
-        );
-        node.addComponent(
-          Collider(
-            shape: BoxShape(
-              halfExtents: vm.Vector3(stripW / 2, slatHalfY, slatHalfZ),
-            ),
-            material: const PhysicsMaterial(friction: 0.6, restitution: 0.0),
-          ),
-        );
-        scene.add(node);
-        node.addComponent(
-          i == 0
-              ? RevoluteJoint(
-                  axis: axis,
-                  localAnchorA: vm.Vector3(0, slatHalfY, 0),
-                  localAnchorB: vm.Vector3(x, topY, cz),
-                )
-              : RevoluteJoint(
-                  otherNode: prev,
-                  axis: axis,
-                  localAnchorA: vm.Vector3(0, slatHalfY, 0),
-                  localAnchorB: vm.Vector3(0, -slatHalfY, 0),
-                ),
-        );
-        prev = node;
-      }
-    }
   }
 
-  // A cluster of free-swinging rope columns: chains of beads linked by
-  // spherical joints, anchored to the world at the top. Dash runs through
-  // and they swing out of the way.
-  void _buildRopes() {
-    const topY = 3.0, nBeads = 7, spacing = 0.34, beadR = 0.16;
-    const halfSpacing = spacing / 2;
-    // Just behind the banner curtain (which is at z = -6), spread across
-    // the same width so Dash hits the banners first, then the ropes.
-    final anchors = <vm.Vector3>[
-      for (final x in [-1.4, -0.7, 0.0, 0.7, 1.4]) vm.Vector3(x, topY, -7.6),
-    ];
-    // Shared geometry / material across every bead.
-    final beadGeometry = SphereGeometry(radius: beadR);
-    final beadMaterial = PhysicallyBasedMaterial()
-      ..baseColorFactor = vm.Vector4(0.55, 0.50, 0.42, 1)
-      ..roughnessFactor = 0.5
-      ..metallicFactor = 0.0;
-
-    for (final anchor in anchors) {
-      Node? prev;
-      for (var i = 0; i < nBeads; i++) {
-        final y = topY - halfSpacing - i * spacing;
-        final node = Node(
-          mesh: Mesh(beadGeometry, beadMaterial),
-          localTransform: vm.Matrix4.translation(
-            vm.Vector3(anchor.x, y, anchor.z),
-          ),
-        );
-        node.addComponent(
-          RigidBody(
-            type: BodyType.dynamic_,
-            // Light and fairly damped: reacts readily to Dash but settles
-            // quickly with small swings, like a lightweight dangling cord
-            // rather than a heavy slow pendulum.
-            mass: 0.1,
-            linearDamping: 0.9,
-            angularDamping: 1.8,
-          ),
-        );
-        node.addComponent(
-          Collider(
-            shape: const SphereShape(radius: beadR),
-            material: const PhysicsMaterial(friction: 0.5, restitution: 0.05),
-          ),
-        );
-        scene.add(node);
-        node.addComponent(
-          i == 0
-              ? SphericalJoint(
-                  localAnchorA: vm.Vector3(0, halfSpacing, 0),
-                  localAnchorB: anchor.clone(),
-                )
-              : SphericalJoint(
-                  otherNode: prev,
-                  localAnchorA: vm.Vector3(0, halfSpacing, 0),
-                  localAnchorB: vm.Vector3(0, -halfSpacing, 0),
-                ),
-        );
-        prev = node;
-      }
+  // Advances every sheet with the character's bone capsules already posed for
+  // this frame.
+  void _stepCloth(double dt) {
+    final fabric = _clothFabric;
+    if (_clothSheets.isEmpty || fabric == null) return;
+    final characterNode = _characterNode;
+    // The model loads a frame or two after the character node exists, so keep
+    // trying until every bone is found.
+    if (!_clothBody.isBound && characterNode != null) {
+      _clothBody.bind(characterNode);
     }
+    _clothBody.update();
+
+    final seconds = _clothSeconds += dt;
+    for (final sheet in _clothSheets) {
+      // Re-applied every frame, so a slider takes effect with no wiring.
+      cloth.applyTo(sheet.solver);
+      cloth.wind.applyTo(sheet.solver, seconds);
+      sheet.solver.advance(dt);
+      sheet.sync();
+    }
+    applyFabricLight(fabric);
+
+    final solver = _clothSheets.first.solver;
+    _clothStats.value =
+        '${_clothSheets.length} sheets, '
+        '${solver.particleCount * _clothSheets.length} particles, '
+        '${(solver.lastStepMilliseconds * _clothSheets.length).toStringAsFixed(1)} ms';
   }
+
+  PreprocessedMaterial? _clothFabric;
+  double _clothSeconds = 0.0;
 
   void _spawnCharacter() {
     final node = Node(localTransform: vm.Matrix4.translation(_spawn));
@@ -849,7 +892,17 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
     scene.add(node);
   }
 
-  void _reset() => _character.teleport(_spawn);
+  void _reset() {
+    _character.teleport(_spawn);
+    _resetCloth();
+  }
+
+  void _resetCloth() {
+    for (final sheet in _clothSheets) {
+      sheet.solver.reset();
+      sheet.sync();
+    }
+  }
 
   // Drives the code-animated kinematic bodies (the lift and the spinner)
   // each frame before the scene updates, so their new poses are carried
@@ -925,6 +978,8 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
     _driveKinematics(dt);
     scene.update(dt);
     _camera.follow(_character.footPosition, dt);
+    // After scene.update, so the bones carry this frame's animated pose.
+    _stepCloth(dt);
 
     // Ease the glow / vignette toward whether Dash is inside the trigger,
     // and push the eased color onto the box material.
@@ -946,7 +1001,22 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
         glow,
       );
 
+    _updateColliderDebug();
+
     exampleSettings.applyTo(scene);
+  }
+
+  // Rebuilds the collider wireframe from the poses this frame settled on,
+  // reusing the geometry's buffers. The frame the toggle goes off flushes
+  // once more, which empties it.
+  void _updateColliderDebug() {
+    if (!_showColliders && !_colliderDebugDrawn) return;
+    DebugDraw.clear();
+    if (_showColliders) {
+      DebugDraw.colliders(scene.root);
+    }
+    DebugDraw.flushInto(_colliderDebugGeometry);
+    _colliderDebugDrawn = _showColliders;
   }
 
   @override
@@ -970,7 +1040,28 @@ class ExamplePhysicsState extends State<ExamplePhysics> {
         // Below the picker so the character remains visible in the scene
         // center, with no overlap with system chrome.
         ExampleOverlay.topCenterAction(
-          child: _PhysicsHeaderActions(onReset: () => setState(_reset)),
+          child: _PhysicsHeaderActions(
+            onReset: () => setState(_reset),
+            showColliders: _showColliders,
+            onToggleColliders: () =>
+                setState(() => _showColliders = !_showColliders),
+          ),
+        ),
+        // Right side: the joystick owns the bottom-left corner and the jump
+        // button the bottom-right.
+        ExampleOverlay.topRightPanel(
+          child: ClothControlPanel(
+            settings: cloth,
+            // The top-right slot is unbounded horizontally, so the panel has
+            // to say how wide it is.
+            width: 300,
+            stats: _clothStats,
+            onChanged: () => setState(() {}),
+            onReset: () => setState(_resetCloth),
+            onRebuild: () => setState(_rebuildClothSheets),
+            showGroundOffset: true,
+            showSelfCollision: true,
+          ),
         ),
       ],
     );
@@ -1010,9 +1101,15 @@ class _VignettePainter extends CustomPainter {
 }
 
 class _PhysicsHeaderActions extends StatelessWidget {
-  const _PhysicsHeaderActions({required this.onReset});
+  const _PhysicsHeaderActions({
+    required this.onReset,
+    required this.showColliders,
+    required this.onToggleColliders,
+  });
 
   final VoidCallback onReset;
+  final bool showColliders;
+  final VoidCallback onToggleColliders;
 
   @override
   Widget build(BuildContext context) {
@@ -1020,6 +1117,14 @@ class _PhysicsHeaderActions extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         const ExampleActionHint(message: 'Move: WASD/arrows  ·  Jump: Space'),
+        const SizedBox(width: 8),
+        ExampleActionButton(
+          tooltip: showColliders
+              ? 'Hide collider wireframes'
+              : 'Show collider wireframes',
+          onPressed: onToggleColliders,
+          icon: showColliders ? Icons.view_in_ar : Icons.view_in_ar_outlined,
+        ),
         const SizedBox(width: 8),
         ExampleActionButton(
           tooltip: 'Respawn character',

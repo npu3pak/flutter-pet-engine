@@ -10,10 +10,21 @@
 /// ```dart
 /// import 'package:flutter_scene/gpu.dart' as gpu;
 ///
-/// final library = await gpu.loadShaderLibraryAsync('my.shaderbundle');
+/// final library = await gpu.loadShaderLibraryAsync(
+///   await gpu.resolveShaderBundleKey('my'),
+/// );
 /// final material = ShaderMaterial(fragmentShader: library!['MyFragment']!);
 /// ```
 library;
+
+export 'src/generated_assets/generated_asset_lookup.dart'
+    show resolveShaderBundleKey;
+export 'src/gpu/external_targets.dart'
+    show
+        externalColorTargetsSupported,
+        nativeGraphicsContext,
+        textureToPlatformImage,
+        wrapExternalColorTarget;
 
 export 'src/gpu/gpu.dart'
     show
@@ -21,7 +32,17 @@ export 'src/gpu/gpu.dart'
         ShaderLibrary,
         loadShaderLibraryAsync,
         Texture,
+        PixelFormat,
+        ExternalTargetHandleKind,
+        // What an ExternalRenderTarget.surfaceFrame leases and reports.
+        GpuSurface,
+        GpuSurfaceFrame,
+        GpuPresentStatus,
         SamplerOptions,
         MinMagFilter,
         MipFilter,
-        SamplerAddressMode;
+        SamplerAddressMode,
+        // Value types a caller-declared vertex layout and index buffer need.
+        IndexType,
+        VertexFormat,
+        VertexStepMode;

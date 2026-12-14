@@ -1,27 +1,63 @@
+import 'dart:async' show Completer, FutureExtensions, Timer;
 import 'dart:developer';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/services.dart' show AssetBundle;
 import 'package:flutter_scene/src/hot_reload/hot_reload_coordinator.dart';
+import 'package:flutter_scene/src/coplanar_overlaps.dart'
+    as coplanar
+    show CoplanarOverlap, CoplanarOverlapScan, describeCoplanarOverlaps;
+import 'package:flutter_scene/src/depth_conflicts.dart'
+    as depth_conflicts
+    show DepthConflictReport, probeDepthConflicts;
+import 'package:flutter_scene/src/render/depth_raster.dart';
+import 'package:flutter_scene/src/render/render_layers.dart';
+import 'package:flutter_scene/src/render/near_fit.dart';
+import 'package:flutter_scene/src/render/viewport_camera.dart';
+import 'package:flutter_scene/src/render/projection_params.dart';
+import 'package:flutter_scene/src/render/region_copy.dart';
+import 'package:flutter_scene/src/render/view_group.dart';
+import 'package:flutter_scene/src/external_render_target.dart';
+import 'package:flutter_scene/src/render/debug_view.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/instance_packing.dart'
+    show beginRetainedInstanceFrame;
+import 'package:flutter_scene/src/render/mip_sampling_probe.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
-import 'package:vector_math/vector_math.dart' show Matrix3, Ray;
+import 'package:flutter_scene/src/gpu/raster_sync.dart';
+import 'package:vector_math/vector_math.dart'
+    show Frustum, Matrix3, Matrix4, Plane, Ray, Vector2, Vector3, Vector4;
+
 import 'ambient_occlusion.dart';
+import 'global_illumination.dart';
 import 'audio/audio_engine.dart';
 import 'auto_exposure.dart';
 import 'camera.dart';
 import 'components/camera_component.dart';
 import 'components/directional_light_component.dart';
+import 'components/irradiance_volume_component.dart';
+import 'components/planar_reflector_component.dart';
+import 'components/reflection_probe_component.dart';
 import 'fog.dart';
 import 'god_rays.dart';
 import 'light.dart';
 import 'material/environment.dart';
 import 'material/material.dart';
+import 'material/physical_material_variant.dart'
+    show
+        initializePhysicalMaterialResources,
+        physicalMaterialResourcesLoad,
+        physicalMaterialResourcesPending;
+import 'material/shader_interface.dart'
+    show stageInterfacesLoad, stageInterfacesPending;
+import 'memory_pressure.dart';
 import 'mesh.dart';
 import 'node.dart';
 import 'raycast.dart';
+import 'scene_tick_listener.dart';
 import 'physics/physics_world.dart';
 import 'environment_settings.dart';
 import 'environment_volume.dart';
@@ -32,30 +68,65 @@ import 'render/bloom_pass.dart';
 import 'render/custom_render_pass.dart';
 import 'render/depth_prepass.dart';
 import 'render/fxaa_pass.dart';
+import 'render/scene_color_blit_pass.dart';
+import 'render/sky_bake.dart'
+    show
+        buildEnvironmentFromFaces,
+        createHdrCaptureTarget,
+        cubeFaceBases,
+        cubeFaceOverscan;
+import 'render/smaa_pass.dart';
 import 'render/post_effect_pass.dart';
+import 'render/irradiance_field.dart';
+import 'render/irradiance_pass.dart';
 import 'render/render_graph.dart';
+import 'render/render_graph_capture.dart';
+import 'render/render_stats.dart';
+import 'scene_encoder.dart'
+    show
+        awaitPipelinesReady,
+        beginDrawFailureFrame,
+        deferredPipelineBuilds,
+        pipelineCacheSize,
+        withPipelineBuildBudget,
+        withUnreadyPipelinesHeld;
 import 'render/render_scene.dart';
+import 'render/planar_reflection.dart';
+import 'render/planar_reflection_pass.dart';
+import 'render/shadow_caster_selection.dart';
 import 'render/punctual_lights.dart';
+import 'render/point_shadow.dart';
 import 'render/spot_shadow.dart';
 import 'render/scene_pass.dart';
+import 'render/render_quality.dart';
+import 'scene_encoder.dart' show maxSceneColorCaptureBatches;
 import 'render/ssr_pass.dart';
 import 'screen_space_reflections.dart';
+import 'render/display_referred_pass.dart';
 import 'render/selection_outline_pass.dart';
 import 'depth_of_field.dart';
 import 'render/dof_pass.dart';
-import 'render/shadow_atlas_retainer.dart';
+import 'material/shadow_catcher_material.dart';
+import 'render/shadow_catcher_bake_pass.dart';
 import 'render/shadow_cache.dart';
+import 'render/shadow_atlas_layout.dart';
 import 'render/shadow_pass.dart';
+import 'render/shadow_receiver_culling.dart';
 import 'render/ssao_pass.dart';
 import 'render/resolve_pass.dart';
 import 'render_texture.dart';
 import 'render_view.dart';
+import 'screen_distortion.dart';
 import 'shaders.dart';
 import 'sky_environment.dart';
 import 'skybox.dart';
 import 'sun_light.dart';
 import 'surface.dart';
 import 'tone_mapping.dart';
+import 'render/temporal_anti_aliasing.dart';
+import 'render/velocity_pass.dart';
+import 'render/taa_pass.dart';
+import 'render/irradiance_bake.dart';
 
 /// Defines a common interface for managing a scene graph, allowing the addition and removal of [Nodes].
 ///
@@ -104,9 +175,117 @@ enum AntiAliasingMode {
   /// where it is available.
   fxaa,
 
+  /// Enhanced subpixel morphological anti-aliasing (SMAA 1x), three
+  /// post-process passes over the tone-mapped image. Supported on every
+  /// backend. Reconstructs edge shapes from their neighborhood, so edges
+  /// come out cleaner than [fxaa] with far less blurring of texture
+  /// detail, at roughly three times the anti-aliasing cost.
+  smaa,
+
+  /// Temporal anti-aliasing. Jitters the camera each frame and resolves
+  /// against a reprojected history, so edges, specular shimmer, and
+  /// screen-space effect noise all resolve. Needs the depth prepass, and
+  /// adds a velocity pass when the scene has moving geometry. Tuned by
+  /// [Scene.temporalAntiAliasing].
+  taa,
+
   /// Selects [msaa] when the backend supports it and [fxaa] otherwise.
   auto,
 }
+
+/// Packs the frame's shadows into the shared atlas: the primary directional
+/// light's cascades, then each casting spot and point light at its own
+/// `shadowMapResolution`. Pure, so every view and capture of a frame plans
+/// the same layout the punctual light rows were stamped with.
+ShadowAtlasLayout? _planShadowAtlas(
+  DirectionalLightComponent? lightComponent,
+  SpotShadowFrame? spotShadowFrame,
+  PointShadowFrame? pointShadowFrame,
+) {
+  final light = lightComponent?.light;
+  final cascaded = light != null && light.castsShadow;
+  return ShadowAtlasLayout.plan(
+    cascadeCount: cascaded ? light.shadowCascadeCount.clamp(1, 4) : 0,
+    cascadeResolution: cascaded ? light.shadowMapResolution : 0,
+    spotResolutions: [
+      for (final caster in spotShadowFrame?.casters ?? const [])
+        caster.light.shadowMapResolution,
+    ],
+    pointFaceResolutions: [
+      for (final caster in pointShadowFrame?.casters ?? const [])
+        caster.light.shadowMapResolution,
+    ],
+  );
+}
+
+/// The default [Scene.maxGpuFramesInFlight] for this platform, 2 on iOS,
+/// macOS, and web, and 1 elsewhere.
+// TODO(gpu-pacing): Re-measure Android Vulkan once Flutter GPU submits off the
+// calling thread (flutter/flutter#194882), and measure Windows.
+@visibleForTesting
+int get defaultMaxGpuFramesInFlight {
+  if (kIsWeb) return 2;
+  return switch (defaultTargetPlatform) {
+    TargetPlatform.iOS || TargetPlatform.macOS => 2,
+    _ => 1,
+  };
+}
+
+/// The region [Scene.warmUp] renders, 64 wide at the presented view's aspect
+/// (16 to 128 tall) so cached shadow cascades stay valid, or 64x64 before any
+/// frame has presented.
+@visibleForTesting
+ui.Rect resolveWarmUpRegion({
+  required int lastSwapchainWidth,
+  required int lastSwapchainHeight,
+}) {
+  if (lastSwapchainWidth > 0 && lastSwapchainHeight > 0) {
+    final scaledH = (64.0 * lastSwapchainHeight / lastSwapchainWidth)
+        .round()
+        .clamp(16, 128)
+        .toDouble();
+    return ui.Rect.fromLTWH(0, 0, 64, scaledH);
+  }
+  return const ui.Rect.fromLTWH(0, 0, 64, 64);
+}
+
+// The frame's view-independent lighting inputs (see _prepareFrameLighting).
+typedef _FrameLighting = ({
+  DirectionalLightComponent? lightComponent,
+  PunctualLighting punctualLighting,
+  SpotShadowFrame? spotShadowFrame,
+  PointShadowFrame? pointShadowFrame,
+});
+
+// What one render group shares among its views this frame.
+typedef _GroupShared = ({
+  Frustum? cullingFrustum,
+  List<ShadowCascade>? cascades,
+  _GroupShadows? shadows,
+});
+
+// A render group's shadow atlas for one frame, rendered by whichever of its
+// views draws first and sampled by the rest.
+class _GroupShadows {
+  _GroupShadows(this.atlas, this.receiverCamera, this.receiverSize);
+
+  final SharedShadowAtlas atlas;
+
+  // A camera whose frustum contains every view's, bounding the receivers the
+  // cascades can shadow. Null when the atlas holds no cascades.
+  final Camera? receiverCamera;
+  final ui.Size receiverSize;
+
+  // What the first view decided, reused by the rest: the static caster
+  // plan, the cascades it samples through, and the receiver culling planes.
+  bool planned = false;
+  ShadowCachePlan? cachePlan;
+  List<ShadowCascade> effectiveCascades = const [];
+  List<List<Plane>>? receiverPlanes;
+}
+
+// A pinhole projection's clip range and widest half-angle tangents.
+typedef _PinholeClip = ({double near, double far, double tanX, double tanY});
 
 /// Represents a 3D scene, which is a collection of nodes that can be rendered onto the screen.
 ///
@@ -115,24 +294,137 @@ enum AntiAliasingMode {
 /// it provides methods for adding and removing nodes from the scene graph.
 /// {@category Scene graph}
 base class Scene implements SceneGraph {
+  int _renderMetadataStructureRevision = -1;
+  int _materialInputStructureRevision = -1;
+  int _materialInputMaterialRevision = -1;
+  int _renderMetadataStaticShadowRevision = -1;
+  Set<RenderInput> _cachedWholeSceneMaterialInputs = const {};
+  int _cachedStaticShadowSignature = 0;
+  bool _cachedHasStaticShadowCasters = false;
+
   Scene() {
-    initializeStaticResources();
+    // Kicked off, not awaited: rendering is gated on isReadyToRender, and a
+    // SceneView shows its loadingBuilder until then. initializeStaticResources
+    // completes with its error for callers that do await it, and has already
+    // logged the failure by the time this handler runs, so this only keeps an
+    // unawaited future from being reported a second time as an unhandled error.
+    initializeStaticResources().ignore();
     root.registerAsRoot(this);
   }
 
   static Future<void>? _initializeStaticResources;
   static bool _readyToRender = false;
+  static Object? _debugNextLoadError;
 
-  /// Whether the engine's shared static resources (the base shader library and
-  /// the material BRDF lookup table) have finished loading, so any scene can
-  /// render this frame.
+  /// Forgets the loaded static resources and fails the next
+  /// [initializeStaticResources] with [error], for tests of a failed load.
+  @visibleForTesting
+  static void debugFailNextStaticResourcesLoad(Object error) {
+    _initializeStaticResources = null;
+    _readyToRender = false;
+    _debugNextLoadError = error;
+  }
+
+  static Future<void> _initializeGpuBackend() {
+    final error = _debugNextLoadError;
+    _debugNextLoadError = null;
+    return error == null
+        ? gpu.initializeGpuBackend()
+        : Future<void>.error(error);
+  }
+
+  /// Whether the engine's shared shader libraries and material lookup
+  /// resources have finished loading, so any scene can render this frame.
   ///
   /// Rendering is gated on this: a `SceneView` shows its loading widget, and a
   /// direct [render] call is skipped, until it is `true`. Await
   /// [initializeStaticResources] (or use a `SceneView` with a `loadingBuilder`)
-  /// to react to it.
+  /// to react to it. Resources that load on first use are not covered; see
+  /// [preload].
   /// {@category Assets and loading}
   static bool get isReadyToRender => _readyToRender;
+
+  /// Loads engine resources that otherwise load the first time something needs
+  /// them, along with [initializeStaticResources], so a loading screen absorbs
+  /// the cost.
+  ///
+  /// [physicalMaterials] loads the shaders behind [PhysicallyBasedMaterial]'s
+  /// extensions (clearcoat, sheen, transmission, and the rest) and
+  /// [ShadowCatcherMaterial]. [smaa] loads the tables [AntiAliasingMode.smaa]
+  /// needs. Without this, a scene holds its last frame while one of its
+  /// materials waits for those shaders, and renders without SMAA until the
+  /// tables arrive. Await it before a one-shot render or capture that uses
+  /// either. It also waits for the shader reflection a [ShaderMaterial]
+  /// created beforehand reads to check its stage interfaces on Apple
+  /// platforms.
+  ///
+  /// Safe to call more than once. Retries a load that failed, and completes
+  /// with its error.
+  /// {@category Assets and loading}
+  static Future<void> preload({
+    bool physicalMaterials = true,
+    bool smaa = false,
+  }) async {
+    await Future.wait([
+      initializeStaticResources(),
+      if (physicalMaterials) initializePhysicalMaterialResources(),
+      if (smaa) SmaaPass.initializeStaticResources(),
+      ?stageInterfacesLoad,
+    ]);
+  }
+
+  // The on-demand loads this scene already repaints for, so a frame that asks
+  // again does not chain another listener.
+  final Set<Future<void>> _repaintOnLoad = {};
+
+  // Repaints once [load] lands, so a scene that paints on demand picks up what
+  // it was waiting for.
+  void _repaintWhenLoaded(Future<void>? load) {
+    if (load == null || !_repaintOnLoad.add(load)) return;
+    load.whenComplete(() {
+      _repaintOnLoad.remove(load);
+      _repaintRequested.notify();
+    });
+  }
+
+  static bool _awaitsDeferredResources(Material material) =>
+      material.awaitsDeferredResources;
+
+  // Whether one of this scene's materials is waiting on the physical bundle.
+  // Only walks the materials while a load is in flight.
+  bool get _awaitingPhysicalResources =>
+      physicalMaterialResourcesPending &&
+      renderScene.anyMaterial(_awaitsDeferredResources);
+
+  // Whether one of this scene's materials is waiting on the shader reflection
+  // a ShaderMaterial's stage interface check reads.
+  bool get _awaitingStageInterfaces =>
+      stageInterfacesPending &&
+      renderScene.anyMaterial(_awaitsDeferredResources);
+
+  /// Completes once the on-demand loads this scene's content and [views] need
+  /// have settled, so a reveal or warm-up sees the frame as it will draw.
+  /// Never fails; a failed load is reported where it started.
+  @internal
+  Future<void> deferredResourcesSettled([
+    List<RenderView> views = const [],
+  ]) async {
+    final physical = _awaitingPhysicalResources
+        ? physicalMaterialResourcesLoad
+        : null;
+    final interfaces = _awaitingStageInterfaces ? stageInterfacesLoad : null;
+    final wantsSmaa =
+        effectiveAntiAliasingMode == AntiAliasingMode.smaa ||
+        [...this.views, ...views].any(
+          (view) =>
+              _resolveAntiAliasingMode(
+                view.antiAliasingMode ?? _antiAliasingMode,
+              ) ==
+              AntiAliasingMode.smaa,
+        );
+    final smaa = wantsSmaa ? SmaaPass.request() : null;
+    await Future.wait([?physical, ?interfaces, ?smaa]);
+  }
 
   /// Computes the linear exposure multiplier for a physical pinhole
   /// camera, the way photographers reason about it: [aperture] (f-stops),
@@ -164,6 +456,11 @@ base class Scene implements SceneGraph {
   AntiAliasingMode _antiAliasingMode = AntiAliasingMode.auto;
   bool _warnedUnsupportedAntiAliasing = false;
 
+  // Latches the "nothing was drawn" diagnostic so a one-frame layout transient
+  // does not spam. Reset whenever a frame draws, so a later regression prints
+  // again. See _reportBlankFrame.
+  bool _warnedBlankFrame = false;
+
   /// The requested anti-aliasing strategy for this [Scene].
   ///
   /// Defaults to [AntiAliasingMode.auto]. The requested mode is always
@@ -175,6 +472,9 @@ base class Scene implements SceneGraph {
   /// [isAntiAliasingModeSupported].
   set antiAliasingMode(AntiAliasingMode value) {
     _antiAliasingMode = value;
+    if (_resolveAntiAliasingMode(value) == AntiAliasingMode.smaa) {
+      _repaintWhenLoaded(SmaaPass.request());
+    }
     final supported = value != AntiAliasingMode.msaa || _offscreenMsaaSupported;
     if (!supported && !_warnedUnsupportedAntiAliasing) {
       _warnedUnsupportedAntiAliasing = true;
@@ -193,10 +493,12 @@ base class Scene implements SceneGraph {
   /// The anti-aliasing technique that actually runs when this [Scene]
   /// renders.
   ///
-  /// Resolves the requested [antiAliasingMode] against backend support:
-  /// [AntiAliasingMode.auto] becomes [AntiAliasingMode.msaa] where
-  /// offscreen MSAA is supported and [AntiAliasingMode.fxaa] otherwise,
-  /// and an unsupported [AntiAliasingMode.msaa] request also resolves to
+  /// Resolves the requested [antiAliasingMode] against the quality tier and
+  /// backend support: [AntiAliasingMode.auto] follows
+  /// [effectiveRenderQualityTier] ([RenderQualityTier.high] picks
+  /// [AntiAliasingMode.msaa] where offscreen MSAA is supported and
+  /// [AntiAliasingMode.fxaa] otherwise, medium picks fxaa, low picks none),
+  /// and an unsupported [AntiAliasingMode.msaa] request resolves to
   /// [AntiAliasingMode.fxaa]. Never returns [AntiAliasingMode.auto].
   AntiAliasingMode get effectiveAntiAliasingMode =>
       _resolveAntiAliasingMode(_antiAliasingMode);
@@ -207,11 +509,25 @@ base class Scene implements SceneGraph {
         return AntiAliasingMode.none;
       case AntiAliasingMode.fxaa:
         return AntiAliasingMode.fxaa;
+      case AntiAliasingMode.smaa:
+        return AntiAliasingMode.smaa;
+      case AntiAliasingMode.taa:
+        return AntiAliasingMode.taa;
       case AntiAliasingMode.msaa:
-      case AntiAliasingMode.auto:
         return _offscreenMsaaSupported
             ? AntiAliasingMode.msaa
             : AntiAliasingMode.fxaa;
+      case AntiAliasingMode.auto:
+        switch (effectiveRenderQualityTier) {
+          case RenderQualityTier.low:
+            return AntiAliasingMode.none;
+          case RenderQualityTier.medium:
+            return AntiAliasingMode.fxaa;
+          case RenderQualityTier.high:
+            return _offscreenMsaaSupported
+                ? AntiAliasingMode.msaa
+                : AntiAliasingMode.fxaa;
+        }
     }
   }
 
@@ -326,34 +642,54 @@ base class Scene implements SceneGraph {
   /// Prepares the rendering resources, such as textures and shaders,
   /// that are used to display models in this [Scene].
   ///
-  /// This method ensures all necessary resources are loaded and ready to be used in the rendering pipeline.
-  /// If the initialization fails, the resources are reset, and the scene
-  /// will not be marked as ready to render.
+  /// This method ensures all necessary resources are loaded and ready to be
+  /// used in the rendering pipeline.
   ///
-  /// Returns a [Future] that completes when the initialization is finished.
+  /// Returns a [Future] that completes when the initialization is finished,
+  /// and that completes with the load's error when it fails. A failure also
+  /// resets the resources and leaves the scene not ready to render, so a
+  /// caller that awaits this without catching gets the error rather than a
+  /// misleading one from the first draw. A later call retries. `SceneView`
+  /// passes it to its `errorBuilder`, or reports it and stays on its loading
+  /// builder.
   static Future<void> initializeStaticResources() {
     if (_initializeStaticResources != null) {
       return _initializeStaticResources!;
     }
-    _initializeStaticResources =
-        Future.wait([
-              loadBaseShaderLibrary(),
-              Material.initializeStaticResources(),
-            ])
-            .then((_) {
-              _readyToRender = true;
-            })
-            .onError((e, stacktrace) {
-              // Only a successful load marks the scene ready to render;
-              // rendering with these resources missing throws mid-frame.
-              // The memoized future is reset so a later call retries.
-              log(
-                'Failed to initialize static Flutter Scene resources',
-                error: e,
-                stackTrace: stacktrace,
-              );
-              _initializeStaticResources = null;
-            });
+    listenForMemoryPressure();
+    _initializeStaticResources = _initializeGpuBackend()
+        .then(
+          (_) => Future.wait([
+            loadBaseShaderLibrary(),
+            Material.initializeStaticResources(),
+            // The physical material shaders and the SMAA tables load on
+            // first use or through preload, so a scene using neither never
+            // pays for them.
+          ]),
+        )
+        // Needs the shader library, so it runs after the load and before
+        // rendering unblocks (environment radiance builds consult it).
+        .then((_) => probePlatformMipSampling())
+        .then((_) {
+          _readyToRender = true;
+        })
+        .onError<Object>((e, stacktrace) {
+          // Only a successful load marks the scene ready to render;
+          // rendering with these resources missing throws mid-frame.
+          // The memoized future is reset so a later call retries.
+          log(
+            'Failed to initialize static Flutter Scene resources',
+            error: e,
+            stackTrace: stacktrace,
+          );
+          _initializeStaticResources = null;
+          // Rethrow so an awaiting caller sees the real cause. Completing
+          // normally here left the failure visible only through
+          // `dart:developer` log(), which web does not surface, and sent
+          // the developer to the baseShaderLibrary getter's "await
+          // initializeStaticResources()" instead, the call they just made.
+          Error.throwWithStackTrace(e, stacktrace);
+        });
     return _initializeStaticResources!;
   }
 
@@ -373,6 +709,246 @@ base class Scene implements SceneGraph {
   // extra directional lights. Rebuilt once per frame in [render].
   final PunctualLightBuffer _punctualLightBuffer = PunctualLightBuffer();
 
+  /// How many drawable items (or, under clustered lighting, screen froxels)
+  /// dropped punctual lights last frame because more lights reached them than
+  /// the per-slice budget can shade. Zero when everything fit. A persistent
+  /// nonzero value means light ranges need authoring (an unranged light
+  /// reaches everything) or large meshes need splitting.
+  /// {@category Lighting and environment}
+  int get punctualLightOverflowCount =>
+      _punctualLightBuffer.overflowedItemCount;
+
+  // The lights that held a shadow slot last frame, and the in-view ones that
+  // asked for one and missed, by identity. Refreshed once per frame alongside
+  // the caster selection; empty until the first frame renders.
+  final Set<Object> _grantedShadowCasters = Set.identity();
+  final Set<Object> _droppedShadowCasters = Set.identity();
+
+  /// How many lights asked to cast a shadow last frame but got no slot in the
+  /// shared shadow atlas, which caps shadow-casting spots and point lights
+  /// separately (see `kMaxSpotShadows` and `kMaxPointShadows`).
+  ///
+  /// Only lights whose range reaches what a view sees compete; the slots go
+  /// to the ones that appear largest. The losers still light the scene; they
+  /// just throw no shadow, silently. A nonzero value means more shadowed
+  /// local lights are in view than the atlas holds, so some authored shadows
+  /// are not being drawn.
+  /// {@category Lighting and environment}
+  int get shadowCasterOverflowCount => _droppedShadowCasters.length;
+
+  /// Whether [lightComponent] (a `SpotLightComponent` or
+  /// `PointLightComponent`) held a shadow slot last frame.
+  ///
+  /// False for a light that does not cast at all, one whose range misses
+  /// every view (its shadow could not be seen), and one that lost the slot to
+  /// the budget. [isShadowCasterDropped] picks out only the last.
+  /// {@category Lighting and environment}
+  bool isShadowCasterGranted(Object lightComponent) =>
+      _grantedShadowCasters.contains(lightComponent);
+
+  /// Whether [lightComponent] (a `SpotLightComponent` or
+  /// `PointLightComponent`) asked for a shadow last frame, was in view, and
+  /// got no slot, one of the lights [shadowCasterOverflowCount] counts.
+  ///
+  /// Unlike a false [isShadowCasterGranted], this excludes lights whose
+  /// shadow could not have been seen anyway, so editors can flag exactly the
+  /// shadows the budget is hiding.
+  /// {@category Lighting and environment}
+  bool isShadowCasterDropped(Object lightComponent) =>
+      _droppedShadowCasters.contains(lightComponent);
+
+  // Records this frame's caster selection for the two queries above.
+  void _recordShadowCasterBudget({
+    required SpotShadowFrame? spotShadows,
+    required PointShadowFrame? pointShadows,
+  }) {
+    _grantedShadowCasters.clear();
+    _droppedShadowCasters.clear();
+    if (spotShadows != null) {
+      _grantedShadowCasters.addAll(spotShadows.casters);
+      _droppedShadowCasters.addAll(spotShadows.dropped);
+    }
+    if (pointShadows != null) {
+      _grantedShadowCasters.addAll(pointShadows.casters);
+      _droppedShadowCasters.addAll(pointShadows.dropped);
+    }
+  }
+
+  // The union of what this frame's views see: every screen, external and
+  // texture view, their planar reflections, and any pending reflection-probe
+  // capture (which sees everything). [viewSizeOf] sizes a view without a
+  // render texture.
+  ShadowViewVolumes _shadowViewVolumes(
+    List<RenderView> views,
+    ui.Size Function(RenderView view) viewSizeOf,
+  ) {
+    final eyes = <Vector3>[];
+    final frustums = <Frustum>[];
+    void add(Camera camera, ui.Size size) {
+      if (size.isEmpty) return;
+      eyes.add(camera.position);
+      frustums.add(cullingFrustumOf(camera, size));
+    }
+
+    for (final view in this.views) {
+      final target = view.target;
+      if (target == null) continue;
+      add(
+        view.camera,
+        ui.Size(target.width.toDouble(), target.height.toDouble()),
+      );
+    }
+    for (final view in views) {
+      final target = view.target;
+      add(
+        view.camera,
+        target != null
+            ? ui.Size(target.width.toDouble(), target.height.toDouble())
+            : viewSizeOf(view),
+      );
+    }
+    var omnidirectional = false;
+    for (final probe in renderScene.reflectionProbeComponents) {
+      if (!probe.capturePending) continue;
+      omnidirectional = true;
+      eyes.add(probe.worldCenter);
+    }
+    return ShadowViewVolumes(
+      eyes: eyes,
+      frustums: omnidirectional ? null : frustums,
+      mirrors: [
+        for (final reflector in renderScene.planarReflectorComponents)
+          if (reflector.enabled && reflector.node.internalEffectiveVisible)
+            reflector.worldPlane(),
+      ],
+    );
+  }
+
+  /// Whether punctual lights shade through per-view froxel clustering (the
+  /// view frustum subdivided into screen tiles and depth slices, each shading
+  /// only the lights that reach it) instead of per-object light lists. On by
+  /// default for perspective and orthographic views; frames using light
+  /// channel masks fall back to the per-object path. Clustering removes the per-object light cap, so a large mesh
+  /// reached by many lights shades them all. Disable to compare, or to force
+  /// the per-object path.
+  /// {@category Lighting and environment}
+  bool punctualLightClustering = true;
+
+  /// How many frames of GPU work may be outstanding before a screen view
+  /// presents its previous image again instead of encoding a new frame.
+  ///
+  /// The Vulkan and Metal backends encode and queue GPU work on the thread
+  /// that calls [render]. Once the GPU falls behind, Android's Vulkan drivers
+  /// block that thread for the backlog (the queue is serialized with the
+  /// raster thread's own submissions), so a GPU-bound scene stalls the UI
+  /// thread and everything else on it. Pacing instead re-presents the last frame
+  /// once [maxGpuFramesInFlight] frames are still running; the scene updates
+  /// at the rate the GPU finishes frames, which it did anyway. Scene time
+  /// still advances on a paced frame.
+  ///
+  /// Defaults to 2 on iOS and macOS, where Metal queues a second frame
+  /// without stalling either thread. There a limit of 1 can halve the frame
+  /// rate of a scene the GPU has room for, since the GPU clocks down until
+  /// each frame barely fits a vsync and a held frame then misses the next.
+  /// It is also 2 on web, where completion is only seen after a trip through
+  /// the event loop, so a limit of 1 holds frames the GPU has already finished.
+  /// Elsewhere it defaults to 1. On Android's Vulkan backend a second frame
+  /// blocks this thread or the raster thread once the GPU falls behind, which
+  /// slows the whole app, and on GLES it gains little. An Android game whose
+  /// 3D view matters more than the rest of its UI can still set 2. Set to 0 to
+  /// always encode. Only screen views pace; render-to-texture views always
+  /// render.
+  /// {@category Rendering}
+  int maxGpuFramesInFlight = defaultMaxGpuFramesInFlight;
+
+  // The frame's shared spot and point shadow tiles while render() runs.
+  SharedShadowAtlas? _sharedShadowAtlas;
+  RenderView? _sharedShadowAnchor;
+
+  /// Frames a screen view has presented from its previous image because the
+  /// GPU was [maxGpuFramesInFlight] frames behind. A diagnostic counter.
+  /// {@category Rendering}
+  int get pacedFrameCount => _pacedFrameCount;
+  int _pacedFrameCount = 0;
+
+  /// Images each screen view handed to a canvas, oldest first.
+  final List<List<ui.Image>> _presentedImages = [];
+
+  /// Images kept per view before the oldest is disposed. Rasterization trails
+  /// painting (a web frame may still be queued when the next one paints), so
+  /// the newest few may still be drawn; anything older belongs to a picture
+  /// that has been replaced. Disposing frees a web image's bitmap without
+  /// waiting for the collector.
+  static const int _keptPresentedImages = 3;
+
+  /// [texture] as a `ui.Image` for view [viewIndex]'s canvas, disposing that
+  /// view's images older than [_keptPresentedImages].
+  ui.Image _presentImage(gpu.Texture texture, int viewIndex) {
+    final image = gpu.gpuHost.textureToImage(texture);
+    while (_presentedImages.length <= viewIndex) {
+      _presentedImages.add([]);
+    }
+    final images = _presentedImages[viewIndex]..add(image);
+    while (images.length > _keptPresentedImages) {
+      images.removeAt(0).dispose();
+    }
+    return image;
+  }
+
+  /// Notifies when the scene wants painting again outside any repaint the
+  /// app drives: a screen view held its previous image because the GPU was
+  /// [maxGpuFramesInFlight] frames behind, and that work has now finished.
+  /// [SceneView] listens. A custom painter that repaints only on demand
+  /// should pass this as its `repaint`, or the held frame never shows.
+  /// {@category Rendering}
+  Listenable get repaintRequested => _repaintRequested;
+  final _RepaintRequest _repaintRequested = _RepaintRequest();
+  bool _paceHeld = false;
+
+  // Asks for a repaint once the GPU work that paced a frame completes. The
+  // listener lives only while a frame is held.
+  void _holdPace() {
+    if (_paceHeld) return;
+    _paceHeld = true;
+    rendererSubmissions.addCompletionListener(_onPaceRelease);
+  }
+
+  void _onPaceRelease() {
+    if (rendererSubmissions.framesInFlight >= maxGpuFramesInFlight) return;
+    rendererSubmissions.removeCompletionListener(_onPaceRelease);
+    _paceHeld = false;
+    _repaintRequested.notify();
+  }
+
+  /// How many overlap-safe scene color captures a frame may open for
+  /// materials that read the opaque scene behind them (transmission), from 1
+  /// to [maxSceneColorCaptureBatches]. Readers whose screen bounds overlap
+  /// each get a fresh capture of everything drawn before them, and each
+  /// capture is a full-resolution copy plus a new render pass. Once the cap
+  /// is reached the remaining readers share the last snapshot, so they stop
+  /// seeing each other through glass. Null (the default) follows
+  /// [effectiveRenderQualityTier]: the full budget on high, two on medium,
+  /// one on low (every reader shares one capture, the cost of a single
+  /// reader). See [effectiveSceneColorCaptureBatches].
+  /// {@category Rendering}
+  int? sceneColorCaptureBatches;
+
+  /// The capture budget in effect, [sceneColorCaptureBatches] clamped, or the
+  /// tier's default when it is null.
+  /// {@category Rendering}
+  int get effectiveSceneColorCaptureBatches {
+    final explicit = sceneColorCaptureBatches;
+    if (explicit != null) return explicit.clamp(1, maxSceneColorCaptureBatches);
+    switch (effectiveRenderQualityTier) {
+      case RenderQualityTier.low:
+        return 1;
+      case RenderQualityTier.medium:
+        return 2;
+      case RenderQualityTier.high:
+        return maxSceneColorCaptureBatches;
+    }
+  }
+
   /// The scene's primary camera.
   ///
   /// A `SceneView` with no `camera`, `cameraBuilder`, or `viewsBuilder`
@@ -390,6 +966,75 @@ base class Scene implements SceneGraph {
 
   /// Handles the creation and management of render targets for this [Scene].
   final Surface surface = Surface();
+
+  bool _disposed = false;
+
+  /// Whether [dispose] has run.
+  bool get isDisposed => _disposed;
+
+  /// Releases the render targets this scene keeps across frames: each view's
+  /// output ring and transient attachment pool, and the history textures of
+  /// temporal anti-aliasing, global illumination, auto exposure,
+  /// screen-space indirect light, cached shadows, punctual lights, probe
+  /// captures, and planar reflections.
+  ///
+  /// The textures become unreachable from the scene at this call, even if the
+  /// scene object lives on. The GPU memory itself frees once those textures
+  /// are collected. The scene graph is left as it is.
+  ///
+  /// A pending [captureRenderGraph] completes with a [StateError], and a
+  /// [warmUp] in progress stops. A later [render], [renderViews], [warmUp],
+  /// [captureRenderGraph], [captureEnvironment], [bakeIrradianceField], or a
+  /// bake stepper taken before the call throws a [StateError]. Calling dispose
+  /// again does nothing.
+  void dispose() {
+    if (_disposed) {
+      return;
+    }
+    _disposed = true;
+    // Not disposed, since the last pictures may still be on screen.
+    _presentedImages.clear();
+    surface.dispose();
+    _externalSurface.dispose();
+    _disposeTaaStates();
+    _irradianceField.dispose();
+    _punctualLightBuffer.releaseTextures();
+    _autoExposureState = null;
+    _directionalShadowCache = null;
+    _ssgiHistoryColor = null;
+    _ssgiHistoryViewProjection = null;
+    _probeCapturePool?.clear();
+    _probeCapturePool = null;
+    for (final reflector in renderScene.planarReflectorComponents) {
+      reflector.internalDistributeFrame(null);
+    }
+    _planarCaptureResources.clear();
+    debugLastPlanarCapturePasses = const [];
+    final pending = _pendingGraphCapture;
+    _pendingGraphCapture = null;
+    pending?.completer.completeError(
+      StateError('The scene was disposed before a frame was captured'),
+    );
+  }
+
+  /// The history holders that keep textures across frames, by name.
+  @visibleForTesting
+  Set<String> get debugHeldHistoryTargets => {
+    if (_liveTaaStates.isNotEmpty) 'taa',
+    if (_irradianceField.layout != null) 'irradiance',
+    if (_autoExposureState != null) 'autoExposure',
+    if (_directionalShadowCache != null) 'shadowCache',
+    if (_ssgiHistoryColor != null) 'ssgi',
+    if (_punctualLightBuffer.debugHoldsTextures) 'punctualLights',
+    if (_probeCapturePool != null) 'probe',
+    if (_planarCaptureResources.isNotEmpty) 'planar',
+  };
+
+  void _checkNotDisposed(String operation) {
+    if (_disposed) {
+      throw StateError('Scene.$operation called after Scene.dispose');
+    }
+  }
 
   /// Transient-uniform allocator, created once and reused every frame.
   /// The image-based-lighting environment, or null to use the engine's
@@ -535,8 +1180,9 @@ base class Scene implements SceneGraph {
   /// a node: the light is attached to [root] (so its direction is the
   /// light's own [DirectionalLight.direction], unaffected by any node
   /// transform). For lights that should move or aim with a node, attach a
-  /// [DirectionalLightComponent] to that node instead. The renderer shades
-  /// the first directional light it finds in the graph.
+  /// [DirectionalLightComponent] to that node instead. The renderer selects
+  /// the highest-priority directional light for cascaded shadows and other
+  /// single-sun features; all directional lights contribute direct lighting.
   DirectionalLight? get directionalLight => _directionalLightComponent?.light;
 
   set directionalLight(DirectionalLight? value) {
@@ -546,11 +1192,59 @@ base class Scene implements SceneGraph {
       _directionalLightComponent = null;
     }
     if (value != null) {
-      final component = DirectionalLightComponent(value);
+      final component = DirectionalLightComponent.fromLightDirection(value);
       root.addComponent(component);
       _directionalLightComponent = component;
     }
   }
+
+  /// Whether camera passes store depth reversed, 1 at the near plane and 0 at
+  /// the far plane.
+  ///
+  /// A float depth buffer has fine steps near zero, and reversing puts them
+  /// in the distance, where the standard mapping is coarsest. With float
+  /// depth (Metal, and the web on browsers with clip control) this spreads
+  /// precision almost evenly over distance, so distant surfaces a few
+  /// centimetres apart stay distinct instead of flickering (z-fighting). On
+  /// 24-bit depth it changes nothing. Shadow maps, the public projection,
+  /// and every depth effect read the same values either way.
+  ///
+  /// It costs nothing per frame. Turn it off only for a custom
+  /// `ShaderMaterial` vertex shader that writes clip-space depth assuming the
+  /// standard mapping (a sky drawn at `z = w`, say). Defaults to true.
+  bool reversedDepth = true;
+
+  /// Whether exactly coplanar surfaces of different materials resolve to a
+  /// stable winner instead of flickering (z-fighting).
+  ///
+  /// Each material without an explicit `Material.depthLayer` gets an
+  /// automatic rank from its creation order, and each instance one from its
+  /// position, and is pushed back from the camera by up to half a pixel of
+  /// its depth slope by rank, so overlapping faces in one plane stop trading
+  /// pixels as the camera moves. Positive layers always draw over every rank.
+  /// The rank is arbitrary, so an overlay that should show can end up
+  /// consistently hidden, and surfaces a sliver apart (a road a centimetre
+  /// above the ground, far off) can swap. Prefer fixing the overlap or
+  /// setting `depthLayer`, and use this as a safety net for generated
+  /// content. Experimental. Defaults to false.
+  bool coplanarTieBreak = false;
+
+  /// Whether perspective views rasterize with a near plane fitted to the
+  /// content they draw, each frame.
+  ///
+  /// Depth precision scales with the near plane, so a camera that never gets
+  /// close to anything (a chase, orbit, or aerial camera) wastes most of it on
+  /// the default `0.1`, and surfaces a few centimetres apart flicker
+  /// (z-fighting) in the distance. With this on, the projection's `near` is a
+  /// floor: the engine raises the plane it rasterizes with to just short of
+  /// the nearest thing the view draws, judged from bounds, so nothing visible
+  /// is ever clipped and the image changes only in precision. Picking, the
+  /// public projection, and shadow cascades keep the authored plane.
+  ///
+  /// Costs one bounds query per view per frame. Turn it off when something
+  /// draws near the camera outside the scene's bounds (a custom pass, or a
+  /// vertex shader that moves geometry beyond its bounds). Defaults to true.
+  bool fitNearPlane = true;
 
   /// Linear exposure multiplier applied to the HDR scene color before
   /// tone mapping. `1.0` (the default) is neutral; see
@@ -561,9 +1255,57 @@ base class Scene implements SceneGraph {
   /// display image. Defaults to [ToneMappingMode.pbrNeutral].
   ToneMappingMode toneMapping = ToneMappingMode.pbrNeutral;
 
+  /// AgX reference white. Only used by [ToneMappingMode.agx].
+  double agxWhite = 16.29;
+
+  /// AgX curve contrast. Only used by [ToneMappingMode.agx].
+  double agxContrast = 1.25;
+
   /// Built-in post-processing settings, such as color grading. Every
   /// effect is off by default.
   final PostProcessSettings postProcess = PostProcessSettings();
+
+  /// Surface debug views: show a resolved material channel, a geometry
+  /// attribute, an identity color, or a validation flag in place of the lit
+  /// result, optionally split against it, plus overlays such as wireframe.
+  ///
+  /// Works in every build. While anything here is active the frame skips
+  /// its post effects, temporal and post anti-aliasing, so the pixels on
+  /// screen are the values the materials produced. A `Node.debugView`
+  /// overrides [SceneDebugSettings.view] for its subtree.
+  /// {@category Rendering}
+  final SceneDebugSettings debug = SceneDebugSettings();
+
+  /// The id of the active surface debug view in [DebugViewRegistry], or
+  /// `none`. Setting an unknown id throws an [ArgumentError].
+  /// {@category Rendering}
+  String get debugViewId => debug.viewId;
+  set debugViewId(String id) {
+    final entry = DebugViewRegistry.byId(id);
+    if (entry == null) {
+      throw ArgumentError.value(id, 'id', 'Not a registered debug view');
+    }
+    debug.view = entry.view;
+  }
+
+  // The per-frame debug view state, or null when nothing debug-related is
+  // active (the common case, which costs nothing).
+  DebugViewFrame? _debugViewFrame(ui.Size pixelSize) {
+    final hasOverrides = Node.debugViewOverrideCount > 0;
+    if (!debug.isActive && !hasOverrides) return null;
+    final split = debug.split;
+    return DebugViewFrame(
+      sceneView: debug.view,
+      splitPixels: split == null
+          ? -1.0
+          : split.clamp(0.0, 1.0) * pixelSize.width,
+      splitView: debug.splitView?.isActive == true ? debug.splitView : null,
+      hasNodeOverrides: hasOverrides,
+      overlays: Set.of(debug.overlays),
+      splitOverlays: split == null ? const {} : Set.of(debug.splitOverlays),
+      wireframeColor: debug.wireframeColor,
+    );
+  }
 
   /// The scene's blendable look (image-based lighting, exposure, tone mapping,
   /// and post-processing) as a copyable value.
@@ -592,8 +1334,417 @@ base class Scene implements SceneGraph {
   // live [environment] toward it this frame, resolved from the volume blend so
   // reflections and ambient cross-fade instead of switching. Null/0 when a
   // single environment is in effect. Read by the render path into ScenePass.
+  // Last frame's scene color, held one frame for the screen-space
+  // indirect-light gather (the transient pool's two-frame ring keeps the
+  // texture valid until then).
+  gpu.Texture? _ssgiHistoryColor;
+
+  // The view-projection that rendered [_ssgiHistoryColor], so the gather can
+  // reproject its radiance taps to where each point sat last frame. Null
+  // until the first indirect-light frame stores one.
+  Matrix4? _ssgiHistoryViewProjection;
+
   EnvironmentMap? _crossfadeEnvironment;
   double _crossfadeBlend = 0.0;
+
+  // Reused across probe-capture faces; each face's beginFrame recycles the
+  // previous face's intermediate attachments, which is safe on one
+  // submission queue (the GPU executes the faces in submission order).
+  TransientTexturePool? _probeCapturePool;
+
+  // Cross-frame planar reflection capture targets, one per active reflection
+  // group, keyed by the shared group id (or the reflector component for an
+  // ungrouped one). Pruned as groups disappear.
+  final Map<Object, _PlanarCaptureResources> _planarCaptureResources = {};
+
+  /// The planar reflection capture passes built for the most recent capturing
+  /// view, for tests that assert graph composition. Empty when no reflector
+  /// captured.
+  @visibleForTesting
+  List<PlanarReflectionCapturePass> debugLastPlanarCapturePasses = const [];
+
+  // Builds this frame's planar reflection capture passes for the primary
+  // view: groups the visible reflectors, allocates or reuses each group's
+  // capture target, routes the resulting frame to the mirror surfaces'
+  // materials, and returns one capture pass per group. Distributes a null
+  // frame to reflectors that do not capture this frame so their surfaces
+  // fall back to the base look.
+  List<PlanarReflectionCapturePass> _buildPlanarCapturePasses({
+    required RenderView view,
+    required Camera camera,
+    required ui.Size pixelSize,
+    required EnvironmentMap environmentMap,
+    required DirectionalLightComponent? lightComponent,
+    required PunctualLighting punctualLighting,
+    required List<ShadowCascade> cascades,
+    required double time,
+  }) {
+    final reflectors = renderScene.planarReflectorComponents;
+    if (reflectors.isEmpty) {
+      _planarCaptureResources.clear();
+      debugLastPlanarCapturePasses = const [];
+      return const [];
+    }
+    final orthographic = ProjectionParams.of(
+      camera.projection,
+      pixelSize,
+    ).orthographic;
+    final groups = <Object, List<PlanarReflectorComponent>>{};
+    Frustum? frustum;
+    for (final reflector in reflectors) {
+      var active =
+          reflector.enabled &&
+          reflector.node.internalEffectiveVisible &&
+          (reflector.node.layers & view.layerMask) != 0;
+      if (active) {
+        // A camera on or behind the mirror plane sees the surface's back (or
+        // nothing), so there is no reflection to capture. Parallel view rays
+        // all share one direction, so an orthographic camera faces the mirror
+        // exactly when it looks against the plane normal.
+        final plane = reflector.worldPlane();
+        final facesBack = orthographic
+            ? plane.normal.dot(camera.forward) >= 0.0
+            : plane.normal.dot(camera.position) + plane.constant <= 0.0;
+        if (facesBack) {
+          active = false;
+        }
+      }
+      if (active) {
+        final bounds = reflector.node.combinedWorldBounds;
+        if (bounds != null) {
+          frustum ??= camera.getFrustum(pixelSize);
+          if (!frustum.intersectsWithAabb3(bounds)) {
+            active = false;
+          }
+        }
+      }
+      if (!active) {
+        reflector.internalDistributeFrame(null);
+        continue;
+      }
+      final Object key = reflector.reflectionGroupId >= 0
+          ? reflector.reflectionGroupId
+          : reflector;
+      groups.putIfAbsent(key, () => []).add(reflector);
+    }
+    _planarCaptureResources.removeWhere((key, _) => !groups.containsKey(key));
+    if (groups.isEmpty) {
+      debugLastPlanarCapturePasses = const [];
+      return const [];
+    }
+
+    final light = lightComponent?.light;
+    final lightDirection = lightComponent?.worldDirection;
+    final passes = <PlanarReflectionCapturePass>[];
+    groups.forEach((key, members) {
+      // Members of a shared group are co-planar by contract; the first one
+      // supplies the plane and capture settings.
+      final lead = members.first;
+      final plane = lead.worldPlane();
+      final scale = lead.resolutionScale.clamp(0.1, 1.0);
+      final width = math.max(1, (pixelSize.width * scale).round());
+      final height = math.max(1, (pixelSize.height * scale).round());
+      final captureSize = ui.Size(width.toDouble(), height.toDouble());
+      final resources = _planarCaptureResources.putIfAbsent(
+        key,
+        _PlanarCaptureResources.new,
+      );
+      final texture = resources.acquire(width, height);
+      final reflectedCamera = PlanarReflectionCamera(
+        source: camera,
+        plane: plane,
+        clipBias: lead.clipBias,
+      );
+      // The capture rasterizes with the view's depth convention; its oblique
+      // projection replaces the near plane, so no fitted near applies.
+      final viewRaster = depthRasterOf(camera);
+      final captureCamera = ViewportBoundCamera(
+        reflectedCamera,
+        captureSize,
+        raster: DepthRaster(
+          reversed: viewRaster.reversed,
+          floatDepth: viewRaster.floatDepth,
+          tieBreak: viewRaster.tieBreak,
+        ),
+      );
+      final frame = PlanarReflectionFrame(
+        texture: texture,
+        viewProjection: reflectedCamera.getViewTransform(captureSize),
+      );
+      for (final member in members) {
+        member.internalDistributeFrame(frame);
+      }
+      passes.add(
+        PlanarReflectionCapturePass(
+          scenePass: ScenePass(
+            camera: captureCamera,
+            renderScene: renderScene,
+            dimensions: captureSize,
+            environmentMap: environmentMap,
+            environmentMapB: _crossfadeEnvironment,
+            environmentBlend: _crossfadeBlend,
+            environmentIntensity: environmentIntensity,
+            environmentTransform: environmentTransform,
+            skybox: skybox,
+            enableMsaa: false,
+            directionalLight: light,
+            directionalLightDirection: lightDirection,
+            punctualLighting: punctualLighting,
+            cascades: cascades,
+            layerMask: lead.layerMask,
+            fog: fog,
+            time: time,
+            // Rejects whole objects behind the mirror on the CPU; the
+            // oblique projection clips whatever straddles the plane.
+            cullingPlanes: [
+              Plane.normalconstant(
+                plane.normal,
+                plane.constant - lead.clipBias,
+              ),
+            ],
+            suppressPlanarReflections: true,
+          ),
+          output: texture,
+          pool: resources.pool,
+          groupKey: key,
+          layerMask: lead.layerMask,
+          dimensions: captureSize,
+        ),
+      );
+    });
+    debugLastPlanarCapturePasses = passes;
+    return passes;
+  }
+
+  /// Captures the scene's linear HDR lighting at [position] into a new
+  /// [EnvironmentMap]: renders the scene into six cube faces (with shadows
+  /// and analytic lights, without screen-space effects or post-processing),
+  /// then prefilters the result like any other environment.
+  ///
+  /// The returned environment reflects the scene at the moment of capture;
+  /// nothing re-captures it. For a node-anchored probe with
+  /// parallax-corrected sampling and automatic blending, use
+  /// [ReflectionProbeComponent] instead.
+  ///
+  /// The engine resources must be loaded ([isReadyToRender]); throws
+  /// [StateError] otherwise.
+  /// {@category Lighting and environment}
+  EnvironmentMap captureEnvironment({
+    required Vector3 position,
+    int faceResolution = 128,
+    int equirectWidth = 512,
+    int layerMask = 0xFFFFFFFF,
+  }) {
+    _checkNotDisposed('captureEnvironment');
+    if (!isReadyToRender) {
+      throw StateError(
+        'Scene.captureEnvironment requires the engine resources; await '
+        'Scene.initializeStaticResources() first.',
+      );
+    }
+    assert(() {
+      if (_awaitingPhysicalResources) {
+        debugPrint(
+          'Scene.captureEnvironment ran while the physical material shaders '
+          'were still loading, so materials that need them drew without '
+          'them. Await Scene.preload() first.',
+        );
+      }
+      if (_awaitingStageInterfaces) {
+        debugPrint(
+          'Scene.captureEnvironment ran while the shader reflection a '
+          'ShaderMaterial is checked against was still loading, so its '
+          'draws were skipped. Await Scene.preload() first.',
+        );
+      }
+      return true;
+    }());
+    renderScene.rebuildIfDirty();
+    final lightComponent = renderScene.primaryDirectionalLight;
+    // The capture sees every direction, so only distance ranks the casters.
+    final captureViews = ShadowViewVolumes(eyes: [position]);
+    final spotShadowFrame = collectSpotShadows(
+      renderScene.spotLights,
+      views: captureViews,
+    );
+    final pointShadowFrame = collectPointShadows(
+      renderScene.pointLights,
+      views: captureViews,
+    );
+    final shadowAtlas = _planShadowAtlas(
+      lightComponent,
+      spotShadowFrame,
+      pointShadowFrame,
+    );
+    final punctualLighting = _punctualLightBuffer.build(
+      directionals: renderScene.directionalLights,
+      primaryDirectional: lightComponent,
+      points: renderScene.pointLights,
+      spots: renderScene.spotLights,
+      areas: renderScene.rectAreaLights,
+      items: renderScene.items,
+      bvh: renderScene.bvh,
+      spotShadows: spotShadowFrame,
+      pointShadows: pointShadowFrame,
+      shadowAtlas: shadowAtlas,
+      enableFroxels: punctualLightClustering,
+    );
+    return _captureEnvironmentAt(
+      position: position,
+      faceResolution: faceResolution,
+      equirectWidth: equirectWidth,
+      layerMask: layerMask,
+      environmentMap: environment ?? Material.getDefaultEnvironmentMap(),
+      transientsBuffer: uniformTransients,
+      lightComponent: lightComponent,
+      punctualLighting: punctualLighting,
+      spotShadowFrame: spotShadowFrame,
+      pointShadowFrame: pointShadowFrame,
+    );
+  }
+
+  EnvironmentMap _captureEnvironmentAt({
+    required Vector3 position,
+    required int faceResolution,
+    required int equirectWidth,
+    required int layerMask,
+    required EnvironmentMap environmentMap,
+    required TransientWriter transientsBuffer,
+    required DirectionalLightComponent? lightComponent,
+    required PunctualLighting punctualLighting,
+    required SpotShadowFrame? spotShadowFrame,
+    required PointShadowFrame? pointShadowFrame,
+  }) {
+    final pool = _probeCapturePool ??= TransientTexturePool();
+    // Faces render with the cube-seam overscan widening so the assembled
+    // equirect's edge texel centers land on the cube-edge directions.
+    final fov = 2.0 * math.atan(1.0 / cubeFaceOverscan(faceResolution));
+    final size = ui.Size(faceResolution.toDouble(), faceResolution.toDouble());
+    final faces = <gpu.Texture>[];
+    for (final (forward, up) in cubeFaceBases) {
+      final face = createHdrCaptureTarget(faceResolution);
+      pool.beginFrame();
+      _renderViewToTexture(
+        view: RenderView(
+          camera: PerspectiveCamera(
+            fovRadiansY: fov,
+            position: position,
+            target: position + forward,
+            up: up,
+          ),
+          layerMask: layerMask,
+        ),
+        outputColor: face,
+        pixelSize: size,
+        pool: pool,
+        environmentMap: environmentMap,
+        transientsBuffer: transientsBuffer,
+        lightComponent: lightComponent,
+        punctualLighting: punctualLighting,
+        spotShadowFrame: spotShadowFrame,
+        pointShadowFrame: pointShadowFrame,
+        captureLinearColor: true,
+      );
+      faces.add(face);
+    }
+    return buildEnvironmentFromFaces(
+      faces,
+      faceResolution,
+      equirectWidth: equirectWidth,
+    );
+  }
+
+  /// Bakes the irradiance field by rendering the scene from every probe in the
+  /// active volume.
+  ///
+  /// Runs [probesPerStep] probes per call to the returned stepper so a load
+  /// screen can stay responsive.
+  /// {@category Lighting and environment}
+  IrradianceFieldBakeStepper bakeIrradianceField({
+    int faceResolution = 16,
+    int probesPerStep = 8,
+    int layerMask = 0xFFFFFFFF,
+  }) {
+    _checkNotDisposed('bakeIrradianceField');
+    if (!isReadyToRender) {
+      throw StateError(
+        'Scene.bakeIrradianceField requires the engine resources; await '
+        'Scene.initializeStaticResources() first.',
+      );
+    }
+    assert(() {
+      if (_awaitingPhysicalResources) {
+        debugPrint(
+          'Scene.bakeIrradianceField ran while the physical material shaders '
+          'were still loading, so materials that need them drew without '
+          'them. Await Scene.preload() first.',
+        );
+      }
+      if (_awaitingStageInterfaces) {
+        debugPrint(
+          'Scene.bakeIrradianceField ran while the shader reflection a '
+          'ShaderMaterial is checked against was still loading, so its '
+          'draws were skipped. Await Scene.preload() first.',
+        );
+      }
+      return true;
+    }());
+    renderScene.rebuildIfDirty();
+    final lightComponent = renderScene.primaryDirectionalLight;
+    final spotShadowFrame = collectSpotShadows(renderScene.spotLights);
+    final pointShadowFrame = collectPointShadows(renderScene.pointLights);
+    final shadowAtlas = _planShadowAtlas(
+      lightComponent,
+      spotShadowFrame,
+      pointShadowFrame,
+    );
+    final punctualLighting = _punctualLightBuffer.build(
+      directionals: renderScene.directionalLights,
+      primaryDirectional: lightComponent,
+      points: renderScene.pointLights,
+      spots: renderScene.spotLights,
+      areas: renderScene.rectAreaLights,
+      items: renderScene.items,
+      bvh: renderScene.bvh,
+      spotShadows: spotShadowFrame,
+      pointShadows: pointShadowFrame,
+      shadowAtlas: shadowAtlas,
+      enableFroxels: punctualLightClustering,
+    );
+    final chosen = renderScene.irradianceVolumeComponents.isNotEmpty
+        ? renderScene.irradianceVolumeComponents.first
+        : null;
+    final center = chosen != null ? chosen.worldCenter : Vector3.zero();
+    final extents = chosen != null
+        ? chosen.extents * 2.0
+        : globalIllumination.extents;
+    final resolution = chosen != null
+        ? chosen.resolution
+        : globalIllumination.resolution;
+    final layout = IrradianceFieldLayout(resolution);
+    final origin = center - extents * 0.5;
+    final spacing = Vector3(
+      resolution.x > 1 ? extents.x / (resolution.x - 1) : extents.x,
+      resolution.y > 1 ? extents.y / (resolution.y - 1) : extents.y,
+      resolution.z > 1 ? extents.z / (resolution.z - 1) : extents.z,
+    );
+    return IrradianceFieldBakeStepper(
+      layout: layout,
+      origin: origin,
+      spacing: spacing,
+      faceResolution: faceResolution,
+      probesPerStep: probesPerStep,
+      layerMask: layerMask,
+      renderScene: renderScene,
+      environmentMap: environment ?? Material.getDefaultEnvironmentMap(),
+      transientsBuffer: uniformTransients,
+      lightComponent: lightComponent,
+      punctualLighting: punctualLighting,
+      spotShadowFrame: spotShadowFrame,
+      pointShadowFrame: pointShadowFrame,
+      renderView: _renderViewToTexture,
+    );
+  }
 
   // Applies the camera-position blend of the manual [environmentVolumes] and
   // the mounted environment-volume components over [baseEnvironment] to the
@@ -602,7 +1753,12 @@ base class Scene implements SceneGraph {
   void _applyEnvironmentVolumes(Camera camera) {
     final base = baseEnvironment;
     final components = renderScene.environmentVolumeComponents;
-    if (base == null || (environmentVolumes.isEmpty && components.isEmpty)) {
+    final probes = <ReflectionProbeComponent>[
+      for (final p in renderScene.reflectionProbeComponents)
+        if (p.internalCrossfadeSettings != null) p,
+    ];
+    final hasVolumes = environmentVolumes.isNotEmpty || components.isNotEmpty;
+    if ((base == null && probes.isEmpty) || (!hasVolumes && probes.isEmpty)) {
       _crossfadeEnvironment = null;
       _crossfadeBlend = 0.0;
       return;
@@ -622,13 +1778,34 @@ base class Scene implements SceneGraph {
           c.priority,
         ),
     ];
-    blendEnvironmentContributions(base, contributions).applyTo(this);
+    if (base != null && contributions.isNotEmpty) {
+      blendEnvironmentContributions(base, contributions).applyTo(this);
+    }
+    // Reflection probes join only the image-based-lighting cross-fade; their
+    // settings carry nothing but the captured environment, so they never
+    // drag the scene's other look fields. Without a base environment
+    // snapshot, the current environment stands in as the cross-fade base.
+    final crossfadeBase =
+        base ??
+        EnvironmentSettings(
+          environment: environment ?? Material.getDefaultEnvironmentMap(),
+          skyEnvironment: skyEnvironment,
+        );
+    final crossfadeContributions = <EnvironmentContribution>[
+      ...contributions,
+      for (final p in probes)
+        EnvironmentContribution(
+          p.internalCrossfadeSettings!,
+          (p.coverage(position) * p.weight).clamp(0.0, 1.0),
+          p.priority,
+        ),
+    ];
     // Keep the image-based lighting continuous across the midpoint: hold the
     // primary environment and pass the secondary plus a blend factor to the
     // material, rather than letting applyTo switch it.
     final crossfade = resolveEnvironmentCrossfadeFromContributions(
-      base,
-      contributions,
+      crossfadeBase,
+      crossfadeContributions,
     );
     if (crossfade.secondary != null) {
       environment = crossfade.primary;
@@ -666,21 +1843,212 @@ base class Scene implements SceneGraph {
   /// {@category Rendering}
   bool removeRenderPass(CustomRenderPass pass) => _renderPasses.remove(pass);
 
+  /// Steady-state rendering statistics: the last frame's draw, culling,
+  /// batching, and pipeline counters broken down by view and by pass, with
+  /// CPU times, plus a bounded history. Always collected.
+  /// {@category Debugging and profiling}
+  final RenderStats renderStats = RenderStats();
+
+  /// Opt-in for [captureRenderGraph] and the render-graph debug hooks.
+  /// False (the shipping default) keeps the capture branch tree-shakeable;
+  /// an editor or debugging host sets it at startup.
+  /// {@category Rendering}
+  static bool get debugAllowRenderGraphCapture => RenderGraphDebug.enabled;
+  static set debugAllowRenderGraphCapture(bool value) =>
+      RenderGraphDebug.enabled = value;
+
+  ({
+    int viewIndex,
+    RenderGraphCaptureRequest request,
+    Completer<RenderGraphCaptureResult> completer,
+  })?
+  _pendingGraphCapture;
+
+  /// Captures the next rendered frame of screen view [viewIndex]: the pass
+  /// list with CPU timings, the blackboard data flow, and (per [request])
+  /// GPU copies of the textures each pass wrote. Resolves after that frame's
+  /// graph executes; the caller must ensure a frame renders (schedule one).
+  ///
+  /// Requires [debugAllowRenderGraphCapture]. A second call before the
+  /// pending one resolves replaces it, and a capture no frame fulfills
+  /// within [timeout] (the view hidden, zero-sized, or the scene not ready)
+  /// fails instead of hanging its caller; either way the first future
+  /// completes with an error.
+  /// {@category Rendering}
+  Future<RenderGraphCaptureResult> captureRenderGraph({
+    int viewIndex = 0,
+    RenderGraphCaptureRequest request = const RenderGraphCaptureRequest(),
+    Duration timeout = const Duration(seconds: 5),
+  }) {
+    _checkNotDisposed('captureRenderGraph');
+    if (!debugAllowRenderGraphCapture) {
+      throw StateError(
+        'Render graph capture is disabled; set '
+        'Scene.debugAllowRenderGraphCapture first.',
+      );
+    }
+    final pending = _pendingGraphCapture;
+    if (pending != null) {
+      _pendingGraphCapture = null;
+      pending.completer.completeError(
+        StateError('Superseded by a newer render graph capture'),
+      );
+    }
+    final completer = Completer<RenderGraphCaptureResult>();
+    final armed = (
+      viewIndex: viewIndex,
+      request: request,
+      completer: completer,
+    );
+    _pendingGraphCapture = armed;
+    Timer(timeout, () {
+      if (!identical(_pendingGraphCapture, armed)) return;
+      _pendingGraphCapture = null;
+      completer.completeError(
+        StateError(
+          'Render graph capture timed out; no frame rendered view '
+          '$viewIndex (is the viewport visible and the scene ready?)',
+        ),
+      );
+    });
+    return completer.future;
+  }
+
   Iterable<CustomRenderPass> _passesAt(RenderStage stage) =>
       _renderPasses.where((p) => p.enabled && p.stage == stage);
 
+  // The enabled passes whose [CustomRenderPass.inputs] the engine produces:
+  // every stage but [RenderStage.beforeScene], which runs before any of them
+  // exists.
+  Iterable<CustomRenderPass> get _passesWithInputs => _renderPasses.where(
+    (p) => p.enabled && p.stage != RenderStage.beforeScene,
+  );
+
   /// Screen-space ambient occlusion settings. Off by default; set
-  /// [AmbientOcclusionSettings.enabled] to turn it on. Requires a
-  /// [PerspectiveCamera] (the occlusion is reconstructed from the camera's
-  /// perspective depth); it is skipped for other camera types.
+  /// [AmbientOcclusionSettings.enabled] to turn it on. Works with perspective
+  /// and orthographic cameras.
   final AmbientOcclusionSettings ambientOcclusion = AmbientOcclusionSettings();
 
   /// Screen-space reflection settings. Off by default; set
-  /// [ScreenSpaceReflectionsSettings.enabled] to turn it on. Requires a
-  /// [PerspectiveCamera] (the reflection trace is reconstructed from the
-  /// camera's perspective depth); it is skipped for other camera types.
+  /// [ScreenSpaceReflectionsSettings.enabled] to turn it on. Works with
+  /// perspective and orthographic cameras.
   final ScreenSpaceReflectionsSettings screenSpaceReflections =
       ScreenSpaceReflectionsSettings();
+
+  /// World-space global illumination settings. Off by default; set
+  /// [GlobalIlluminationSettings.enabled] to turn the irradiance field on.
+  /// Works with perspective and orthographic cameras, and forces the depth
+  /// prepass with normals on.
+  final GlobalIlluminationSettings globalIllumination =
+      GlobalIlluminationSettings();
+
+  final IrradianceFieldState _irradianceField = IrradianceFieldState();
+
+  /// The probe lattice the global-illumination field is filling this frame,
+  /// or null when the field is off or has not run a frame yet.
+  ///
+  /// The placement depends on the volume mode, the camera, and the scene
+  /// bounds, and is resolved per frame inside the renderer, so this is the
+  /// only reliable source for drawing where the probes actually are.
+  /// {@category Lighting and environment}
+  IrradianceProbeGrid? get globalIlluminationProbeGrid {
+    final placement = _irradianceField.placement;
+    final layout = _irradianceField.layout;
+    if (placement == null || layout == null) return null;
+    return IrradianceProbeGrid(
+      origin: placement.origin,
+      spacing: placement.spacing,
+      counts: layout.resolution,
+    );
+  }
+
+  /// Discards the accumulated irradiance field so it refills from scratch,
+  /// for a hard camera cut or a wholesale lighting change that should not
+  /// converge in over the hysteresis tail.
+  void invalidateGlobalIllumination() => _irradianceField.invalidate();
+
+  /// Where this scene's automatic settings sit on the quality ladder, and
+  /// whether the renderer may lower them itself when frames overrun a
+  /// target. See [RenderQualitySettings]; [effectiveRenderQualityTier] and
+  /// [adaptiveRenderScale] report what is in effect.
+  /// {@category Rendering}
+  final RenderQualitySettings renderQuality = RenderQualitySettings();
+
+  late final AdaptiveQualityController _adaptiveQuality =
+      AdaptiveQualityController(renderQuality);
+  final Stopwatch _frameClock = Stopwatch();
+
+  /// The quality tier in effect: [RenderQualitySettings.tier] (or the
+  /// platform default), lowered by any steps the adaptive controller took.
+  /// {@category Rendering}
+  RenderQualityTier get effectiveRenderQualityTier =>
+      _adaptiveQuality.effectiveTier(
+        renderQuality.tier ?? RenderQualitySettings.platformDefaultTier,
+      );
+
+  /// The multiplier the adaptive controller currently applies on top of
+  /// [renderScale]; 1.0 unless [RenderQualitySettings.adaptive] has stepped
+  /// it down.
+  /// {@category Rendering}
+  double get adaptiveRenderScale =>
+      renderQuality.adaptive ? _adaptiveQuality.scale : 1.0;
+
+  // Feeds the adaptive controller one frame period, measured between
+  // consecutive frames on this thread (a GPU-bound frame stalls it too).
+  void _tickAdaptiveQuality() {
+    if (!renderQuality.adaptive) {
+      _adaptiveQuality.reset();
+      _frameClock.reset();
+      return;
+    }
+    if (!_frameClock.isRunning) {
+      _frameClock.start();
+      return;
+    }
+    final seconds = _frameClock.elapsedMicroseconds / 1e6;
+    _frameClock.reset();
+    _frameClock.start();
+    _adaptiveQuality.update(seconds);
+  }
+
+  /// Temporal anti-aliasing settings. Active when [antiAliasingMode] is
+  /// [AntiAliasingMode.taa].
+  final TemporalAntiAliasingSettings temporalAntiAliasing =
+      TemporalAntiAliasingSettings();
+
+  /// SMAA quality settings. Active when [antiAliasingMode] is
+  /// [AntiAliasingMode.smaa].
+  final SmaaSettings smaa = SmaaSettings();
+
+  // TODO(taa-multiview): track TAA history and jitter per view rather than
+  // per scene so multiview configurations do not share history.
+  // Temporal anti-aliasing history, one per view (see _taaStateFor). Two
+  // views sharing one would reproject each other's frames.
+  final Map<int, TaaHistoryState> _screenTaaStates = {};
+  final Expando<TaaHistoryState> _offscreenTaaStates = Expando('taa');
+  final List<TaaHistoryState> _liveTaaStates = [];
+
+  TaaHistoryState _taaStateFor(RenderView view, int viewIndex) {
+    if (viewIndex >= 0) {
+      return _screenTaaStates.putIfAbsent(viewIndex, _newTaaState);
+    }
+    final Object key = view.target ?? view.camera;
+    return _offscreenTaaStates[key] ??= _newTaaState();
+  }
+
+  TaaHistoryState _newTaaState() {
+    final state = TaaHistoryState();
+    _liveTaaStates.add(state);
+    return state;
+  }
+
+  void _disposeTaaStates() {
+    for (final state in _liveTaaStates) {
+      state.dispose();
+    }
+    _liveTaaStates.clear();
+    _screenTaaStates.clear();
+  }
 
   /// Distance fog. Off by default; set [Fog.enabled] and a [Fog.mode] to turn it
   /// on. Applied per-fragment by every material in linear HDR before tone
@@ -694,10 +2062,17 @@ base class Scene implements SceneGraph {
   final GodRaysSettings godRays = GodRaysSettings();
   late final GodRaysPass _godRaysPass = GodRaysPass(godRays);
 
+  /// Parametric radial screen distortion pulses. Off by default; set
+  /// [ScreenDistortionSettings.enabled] and add a [DistortionPulse] to turn
+  /// it on. Runs on the display-referred image after tone mapping.
+  final ScreenDistortionSettings screenDistortion = ScreenDistortionSettings();
+  late final ScreenDistortionPass _screenDistortionPass = ScreenDistortionPass(
+    screenDistortion,
+  );
+
   /// Depth of field with bokeh. Off by default; set [DepthOfField.enabled]
   /// to turn it on. Requires a [PerspectiveCamera] (it reconstructs blur from
-  /// the camera depth prepass, which it forces while enabled); skipped
-  /// otherwise.
+  /// camera depth); skipped otherwise.
   final DepthOfField depthOfField = DepthOfField();
 
   /// Automatic exposure (eye adaptation). Off by default; set
@@ -715,14 +2090,6 @@ base class Scene implements SceneGraph {
   // first frame any visible caster is `shadowStatic` and dropped when none
   // are (or the light stops casting). See DirectionalShadowCache.
   DirectionalShadowCache? _directionalShadowCache;
-
-  // Retains the composed shadow atlas across frames so a frame whose shadow
-  // inputs (light, camera pose, caster set and transforms, spot shadows) are
-  // bitwise identical to the last render skips the shadow pass entirely and
-  // every view samples the previous content. Also lets several views of one
-  // frame share the single pass. Created lazily on the first shadow frame.
-  // See ShadowAtlasRetainer.
-  ShadowAtlasRetainer? _shadowRetainer;
 
   @override
   void add(Node child) {
@@ -761,8 +2128,22 @@ base class Scene implements SceneGraph {
   // physics driver can take an integer number of steps per frame.
   double _physicsAccumulator = 0;
 
+  final SceneTickListeners _tickListeners = SceneTickListeners();
+
+  /// Registers [listener] to run at the start of every tick and before every
+  /// fixed step, ahead of all components. Listeners run in the order added.
+  ///
+  /// Adding a listener that is already registered does nothing.
+  void addTickListener(SceneTickListener listener) =>
+      _tickListeners.add(listener);
+
+  /// Unregisters [listener]. Returns whether it was registered.
+  bool removeTickListener(SceneTickListener listener) =>
+      _tickListeners.remove(listener);
+
   void _tick(double deltaSeconds) {
     _lastTickMillis = DateTime.now().millisecondsSinceEpoch;
+    _tickListeners.beforeTick(deltaSeconds);
     _stepPhysics(deltaSeconds);
     root.scenePrePass(deltaSeconds);
     _syncAudio(deltaSeconds);
@@ -774,7 +2155,7 @@ base class Scene implements SceneGraph {
   void _syncAudio(double frameDt) {
     root.getComponent<AudioEngine>()?.frameSync(
       frameDt,
-      fallbackCamera: camera,
+      fallbackCamera: renderScene.listenerCamera,
     );
   }
 
@@ -789,10 +2170,15 @@ base class Scene implements SceneGraph {
     }
     _physicsAccumulator = advancePhysics(
       world: world,
-      fixedUpdateWalk: root.sceneFixedPass,
+      fixedUpdateWalk: _fixedStep,
       accumulator: _physicsAccumulator,
       frameDt: frameDt,
     );
+  }
+
+  void _fixedStep(double fixedDt) {
+    _tickListeners.beforeFixedStep(fixedDt);
+    root.sceneFixedPass(fixedDt);
   }
 
   /// Fixed-step substepping driver. Adds [frameDt] to [accumulator],
@@ -886,28 +2272,173 @@ base class Scene implements SceneGraph {
   ///
   /// A `SceneView` with `warmUp: true` calls this before it reveals the scene.
   /// Awaiting it is optional and safe to repeat. It awaits
-  /// [initializeStaticResources] first. On backends that compile pipelines
-  /// lazily on first draw (the common case) this front-loads that cost; on a
-  /// backend that compiles asynchronously it kicks compilation off without
-  /// blocking on completion.
+  /// [initializeStaticResources] first, and whatever on-demand shaders and
+  /// tables the scene and [views] have started loading (see [preload]). On backends that compile pipelines
+  /// lazily on first draw (the common case) this front-loads that cost. On a
+  /// backend that compiles in parallel (WebGL2 with
+  /// `KHR_parallel_shader_compile`), it starts every compile before drawing
+  /// with any, then waits for them without blocking, so the warm-up takes
+  /// about as long as the slowest one rather than their sum.
+  ///
+  /// Set [includeOffscreen] to encode every render item once. This costs more
+  /// during loading, but avoids later pipeline stalls as a moving camera first
+  /// reaches parts of a large scene.
+  ///
+  /// With [sliceBudget], the warm-up builds new pipelines for at most that
+  /// long per offscreen frame, skips the draws that still need one, and
+  /// yields to the event loop before the next, until nothing is left. A slow
+  /// device then keeps answering input and animating its loading screen
+  /// instead of blocking for the whole compile (Android declares an app
+  /// that ignores input for ten seconds not responding). A single build
+  /// longer than the budget still runs whole.
+  ///
+  /// Lit materials draw with a lean shader while the scene uses none of the
+  /// features it leaves out (ambient occlusion, rect area lights, the
+  /// irradiance field, environment cross-fades, parallax reflection boxes, and
+  /// point-light shadows), and with the full shader otherwise. Set
+  /// [allShadingTiers] to compile both now, so turning one of those features
+  /// on or off later does not stall a frame on its first draw. It roughly
+  /// doubles the lit pipelines warm-up compiles.
+  ///
+  /// [extraNodes] draw in the warm-up frames as if the scene held them, so
+  /// content added later (a spawned prefab, an editor's new primitive)
+  /// compiles now. Each frame attaches them in front of the first view's
+  /// camera and detaches them before it ends, so they never show in a visible
+  /// frame. Pass nodes no scene holds.
   /// {@category Assets and loading}
-  Future<void> warmUp(List<RenderView> views) async {
+  Future<void> warmUp(
+    List<RenderView> views, {
+    bool includeOffscreen = false,
+    Duration? sliceBudget,
+    bool allShadingTiers = false,
+    List<Node> extraNodes = const [],
+  }) async {
+    _checkNotDisposed('warmUp');
     await initializeStaticResources();
-    if (views.isEmpty) {
+    if (views.isEmpty || _disposed) {
       return;
     }
-    // Advance a zero step so the warm-up frame does not move the scene's clock
-    // forward before the first real frame (render then skips its implicit
-    // wall-clock tick).
-    update(0.0);
-    // Encode one real frame into a discarded recording. The GPU passes (and so
-    // the pipeline compilations and resource uploads) are submitted during
-    // rendering; only the final canvas blit is thrown away. A small area is
-    // enough because pipeline identity is resolution-independent.
-    final recorder = ui.PictureRecorder();
-    final canvas = ui.Canvas(recorder);
-    renderViews(views, canvas, region: const ui.Rect.fromLTWH(0, 0, 64, 64));
-    recorder.endRecording().dispose();
+    // A frame held for on-demand shaders compiles nothing.
+    await deferredResourcesSettled(views);
+    // On GLES the engine compiles a pipeline on the raster thread and blocks
+    // this thread on the result
+    // (`flutter::gpu::RenderPass::GetOrCreatePipeline`), so a raster thread
+    // parked in `eglSwapBuffers` would freeze Dart for the whole swap. Await
+    // it first so the compiles find it idle.
+    await awaitRasterThread();
+    if (_disposed) return;
+    // Encode real frames into a scratch surface that is never presented, so
+    // the live surface keeps its targets. A small area is enough because
+    // pipeline identity is resolution-independent.
+    final warmUpRegion = resolveWarmUpRegion(
+      lastSwapchainWidth: surface.lastSwapchainColorTexture(0)?.width ?? 0,
+      lastSwapchainHeight: surface.lastSwapchainColorTexture(0)?.height ?? 0,
+    );
+    final warmUpSurface = Surface();
+    void encode() {
+      _warmUpIncludeOffscreen = includeOffscreen;
+      _inWarmUp = true;
+      // The tier frames follow the first while its GPU work still runs, and a
+      // paced frame encodes nothing, so pacing is off while they encode.
+      final framesInFlight = maxGpuFramesInFlight;
+      if (allShadingTiers) maxGpuFramesInFlight = 0;
+      final holder = extraNodes.isEmpty
+          ? null
+          : (Node(
+              name: 'warm-up',
+              localTransform: _warmUpPlacement(views.first.camera),
+            )..addAll(extraNodes));
+      if (holder != null) add(holder);
+      try {
+        // With allShadingTiers, the frame encodes once under each lit tier
+        // (one of them is the frame's own), so a later feature toggle that
+        // switches tiers finds its pipelines built.
+        for (final tier
+            in allShadingTiers ? const [true, false] : const [null]) {
+          shadingTierOverride = tier;
+          // A zero step, so warm-up frames never move the scene's clock
+          // before the first real frame (render then skips its wall-clock
+          // tick).
+          update(0.0);
+          _renderViewGroupsInternal(
+            [
+              for (final view in views) RenderViewGroup([view]),
+            ],
+            null,
+            region: warmUpRegion,
+            pixelRatio: 1.0,
+            surfaceOverride: warmUpSurface,
+          );
+        }
+      } finally {
+        if (holder != null) {
+          remove(holder);
+          extraNodes.forEach(holder.remove);
+        }
+        shadingTierOverride = null;
+        maxGpuFramesInFlight = framesInFlight;
+        _warmUpIncludeOffscreen = false;
+        _inWarmUp = false;
+      }
+    }
+
+    try {
+      // Draws whose pipeline is still compiling are skipped, so one frame
+      // starts every compile it needs before any draw waits on one; the next
+      // frame, after they finish, draws with them.
+      if (sliceBudget == null) {
+        for (var frame = 0; frame < 100; frame++) {
+          if (frame > 0) await awaitRasterThread();
+          if (_disposed) return;
+          final paced = _pacedFrameCount;
+          final held = withUnreadyPipelinesHeld(encode);
+          if (held.isEmpty && _pacedFrameCount == paced) return;
+          await awaitPipelinesReady(held);
+        }
+        return;
+      }
+      // Each slice is a whole offscreen frame; stop once one encodes every view
+      // and skips nothing, or after a generous cap if something never finishes
+      // building. A view paced by GPU backpressure re-presents its last image
+      // and resolves no pipelines, so it proves nothing.
+      for (var slice = 0; slice < 1000; slice++) {
+        // Each slice compiles pipelines after a yield, so rendezvous again.
+        if (slice > 0) await awaitRasterThread();
+        if (_disposed) return;
+        final paced = _pacedFrameCount;
+        final held = withUnreadyPipelinesHeld(
+          () => withPipelineBuildBudget(sliceBudget, encode),
+        );
+        if (_pacedFrameCount == paced && deferredPipelineBuilds == 0) return;
+        if (held.isNotEmpty) await awaitPipelinesReady(held);
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+      }
+    } finally {
+      warmUpSurface.dispose();
+      _warmUpTaaState?.dispose();
+      _warmUpTaaState = null;
+      if (_warmUpSsgiHistoryColor != null) {
+        gpu.gpuHost.releaseTexture(_warmUpSsgiHistoryColor!);
+        _warmUpSsgiHistoryColor = null;
+      }
+    }
+  }
+
+  bool _warmUpIncludeOffscreen = false;
+  bool _inWarmUp = false;
+  TaaHistoryState? _warmUpTaaState;
+  gpu.Texture? _warmUpSsgiHistoryColor;
+
+  // Just past the camera's near plane on its view axis, so every pass that
+  // culls to the view draws warm-up's extra nodes.
+  static Matrix4 _warmUpPlacement(Camera camera) {
+    final near = switch (camera.projection) {
+      PerspectiveProjection(:final near) => near,
+      OrthographicProjection(:final near) => near,
+      OffAxisProjection(:final near) => near,
+      _ => 0.0,
+    };
+    return Matrix4.translation(camera.position + camera.forward * (near + 2.0));
   }
 
   /// Renders a list of [views] of this scene onto [canvas].
@@ -934,8 +2465,45 @@ base class Scene implements SceneGraph {
     ui.Canvas canvas, {
     ui.Rect? region,
     double? pixelRatio,
+  }) => renderViewGroups(
+    [
+      for (final view in views) RenderViewGroup([view]),
+    ],
+    canvas,
+    region: region,
+    pixelRatio: pixelRatio,
+  );
+
+  /// Renders [groups] of views onto [canvas], each group sharing the work
+  /// that does not depend on which of its views looks (see
+  /// [RenderViewGroup]).
+  ///
+  /// Otherwise [renderViews], which is this with one group per view.
+  void renderViewGroups(
+    List<RenderViewGroup> groups,
+    ui.Canvas canvas, {
+    ui.Rect? region,
+    double? pixelRatio,
   }) {
-    if (!_readyToRender) {
+    _checkNotDisposed('renderViewGroups');
+    _renderViewGroupsInternal(
+      groups,
+      canvas,
+      region: region,
+      pixelRatio: pixelRatio,
+    );
+  }
+
+  void _renderViewGroupsInternal(
+    List<RenderViewGroup> groups,
+    ui.Canvas? canvas, {
+    ui.Rect? region,
+    double? pixelRatio,
+    Surface? surfaceOverride,
+  }) {
+    final views = <RenderView>[for (final group in groups) ...group.views];
+    renderScene.recordRenderedViews(views);
+    if (!isReadyToRender) {
       debugPrint('Flutter Scene is not ready to render. Skipping frame.');
       debugPrint(
         'You may wait on the Future returned by Scene.initializeStaticResources() before rendering.',
@@ -943,10 +2511,21 @@ base class Scene implements SceneGraph {
       return;
     }
 
-    final drawArea = region ?? canvas.getLocalClipBounds();
+    final drawArea = region ?? canvas!.getLocalClipBounds();
     if (drawArea.isEmpty || views.isEmpty) {
+      assert(() {
+        _reportBlankFrame(
+          const <RenderView>[],
+          regionEmpty: drawArea.isEmpty,
+          noViews: views.isEmpty,
+        );
+        return true;
+      }());
       return;
     }
+
+    renderStats.beginFrame();
+    beginDrawFailureFrame();
 
     // Blend the environment volumes over the base by the primary view's camera
     // position, before the environment, sky bake, and sun light are read.
@@ -957,6 +2536,126 @@ base class Scene implements SceneGraph {
         ui.PlatformDispatcher.instance.implicitView?.devicePixelRatio ??
         1.0;
 
+    final environmentMap = _resolveFrameEnvironment();
+
+    final transientsBuffer = _beginFrameTransients();
+
+    // A frame whose screen views will all re-present their previous images
+    // (the held frame below) skips the texture views too. Rendering them
+    // anyway keeps the GPU a frame behind, so the screen views would pace
+    // indefinitely.
+    final pacingFrame =
+        maxGpuFramesInFlight > 0 &&
+        _hasPresentedFrame &&
+        _pendingGraphCapture == null &&
+        views.any((view) => view.target == null) &&
+        rendererSubmissions.priorFramesInFlight >= maxGpuFramesInFlight;
+    // When every screen view can re-present, the frame holds before any
+    // per-frame upload: on Vulkan each texture upload is a synchronous submit
+    // that waits for the GPU backlog, which pacing exists to avoid.
+    final holdFrame = pacingFrame && _canPresentHeldFrame(views, drawArea, dpr);
+
+    _tickFrame();
+
+    // A material waiting on the physical shaders would draw with the wrong
+    // one, and one waiting on its interface check would draw a pairing that
+    // may crash, so hold the previous frame until they land. After the tick,
+    // which can give a material a feature that needs them.
+    if (_awaitingPhysicalResources || _awaitingStageInterfaces) {
+      _repaintWhenLoaded(physicalMaterialResourcesLoad);
+      _repaintWhenLoaded(stageInterfacesLoad);
+      if (canvas != null) {
+        _presentHeldFrame(views, canvas, drawArea);
+      }
+      renderStats.endFrame(pipelineCacheSize: pipelineCacheSize);
+      rendererSubmissions.endFrame();
+      return;
+    }
+
+    if (holdFrame) {
+      for (final view in views) {
+        if (view.target == null) _pacedFrameCount++;
+      }
+      _holdPace();
+      if (canvas != null) {
+        _presentHeldFrame(views, canvas, drawArea);
+      }
+      renderStats.endFrame(pipelineCacheSize: pipelineCacheSize);
+      rendererSubmissions.endFrame();
+      return;
+    }
+
+    final lighting = _prepareFrameLighting(
+      views,
+      viewSizeOf: (view) => _viewDrawArea(drawArea, view.viewport).size,
+      environmentMap: environmentMap,
+      transientsBuffer: transientsBuffer,
+      pacingFrame: pacingFrame,
+    );
+    final (
+      :lightComponent,
+      :punctualLighting,
+      :spotShadowFrame,
+      :pointShadowFrame,
+    ) = lighting;
+    final shared = _prepareGroupShared(
+      groups,
+      lighting,
+      (view) => _viewDrawArea(drawArea, view.viewport).size,
+    );
+
+    final planarCaptureView = _renderTextureViews(
+      views,
+      environmentMap: environmentMap,
+      transientsBuffer: transientsBuffer,
+      lighting: lighting,
+    );
+
+    // Composite lower-order screen views first.
+    final screenViews = [
+      for (final view in views)
+        if (view.target == null) view,
+    ];
+    final ordered = screenViews.length == 1
+        ? screenViews
+        : (screenViews..sort((a, b) => a.order.compareTo(b.order)));
+
+    for (var i = 0; i < ordered.length; i++) {
+      final view = ordered[i];
+      final viewArea = _viewDrawArea(drawArea, view.viewport);
+      if (viewArea.isEmpty) {
+        continue;
+      }
+      _renderViewToCanvas(
+        view: view,
+        canvas: canvas,
+        drawArea: viewArea,
+        dpr: dpr,
+        viewIndex: i,
+        environmentMap: environmentMap,
+        transientsBuffer: transientsBuffer,
+        lightComponent: lightComponent,
+        punctualLighting: punctualLighting,
+        spotShadowFrame: spotShadowFrame,
+        pointShadowFrame: pointShadowFrame,
+        capturePlanarReflections: identical(view, planarCaptureView),
+        groupShared: shared[view],
+        surfaceOverride: surfaceOverride,
+      );
+    }
+
+    _endFrame();
+
+    assert(() {
+      _reportBlankFrame(ordered, regionEmpty: false, noViews: false);
+      _maybeReportCoplanarOverlaps();
+      return true;
+    }());
+  }
+
+  // The environment this frame lights with, after the sky re-bake, the sun
+  // aim, the web context warm-up, and the lazy default environment.
+  EnvironmentMap _resolveFrameEnvironment() {
     // Re-bake the sky-driven environment when its refresh policy says one is
     // due. The bake submits its own passes, so like the lazy default-prefilter
     // below it must run before this frame's render graph is built.
@@ -1003,15 +2702,31 @@ base class Scene implements SceneGraph {
     // render passes. Doing this in the constructor instead would break the
     // OpenGL ES backend, which sets up its context lazily on the raster
     // thread only after the first frame.
-    final environmentMap = environment ?? Material.getDefaultEnvironmentMap();
+    return environment ?? Material.getDefaultEnvironmentMap();
+  }
 
+  // Advances the per-frame transient arenas and the submission tracker, and
+  // returns the writer every view's passes emplace uniforms into.
+  TransientWriter _beginFrameTransients() {
     // Advance the per-frame transient arenas (uniform blocks and
     // instance-rate vertex data): recycle blocks whose GPU work completed
     // and reset the frame stats. Shared by every view this frame.
     uniformTransients.beginFrame();
     instanceTransients.beginFrame();
-    final TransientWriter transientsBuffer = uniformTransients;
+    beginRetainedInstanceFrame();
+    // Scenes painting in one display frame pace together, so one does not
+    // count another's work this frame as a frame behind and starve.
+    final scheduler = SchedulerBinding.instance;
+    rendererSubmissions.beginFrame(
+      scheduler.schedulerPhase == SchedulerPhase.persistentCallbacks
+          ? scheduler.currentSystemFrameTimeStamp
+          : null,
+    );
+    return uniformTransients;
+  }
 
+  // Ticks the scene once for this frame unless update() already did.
+  void _tickFrame() {
     // Advance the scene once per frame (not once per view): tick components
     // and animations and refresh the flat render list before the passes
     // iterate it. Skipped when update() already ran the tick this frame.
@@ -1021,33 +2736,171 @@ base class Scene implements SceneGraph {
       _tick((nowMillis - lastMillis) / 1000.0);
     }
     _tickedThisFrame = false;
+  }
+
+  // The frame's view-independent lighting work: joint uploads, the spatial
+  // structure, the visible lights, the shadow-casting spots and points, the
+  // shared shadow atlas anchor, the punctual light buffer, and pending
+  // reflection-probe captures. Once per frame, before any view renders.
+  _FrameLighting _prepareFrameLighting(
+    List<RenderView> views, {
+    required ui.Size Function(RenderView view) viewSizeOf,
+    required EnvironmentMap environmentMap,
+    required TransientWriter transientsBuffer,
+    required bool pacingFrame,
+  }) {
+    // The frame draws from here on, so the joint matrices the tick computed
+    // (here or in update()) upload now, not on frames held above.
+    renderScene.flushJointUploads();
+
+    // A paced frame renders nothing, so the adaptive controller measures the
+    // period between rendered frames rather than the vsync it ticks at.
+    if (!pacingFrame) _tickAdaptiveQuality();
 
     // Rebuild the spatial culling structure once if the pre-pass changed the
     // scene, before the views' render passes query it.
     renderScene.rebuildIfDirty();
 
-    // The renderer shades a single directional light: the first one
-    // registered in the graph (the [directionalLight] convenience, or a
-    // [DirectionalLightComponent] attached to any node).
-    final lightComponent = renderScene.directionalLights.isEmpty
-        ? null
-        : renderScene.directionalLights.first;
+    // A hidden node's lights stop contributing, matching its meshes.
+    final visibleDirectionals = [
+      for (final light in renderScene.directionalLights)
+        if (light.node.internalEffectiveVisible) light,
+    ];
+    final visiblePoints = [
+      for (final light in renderScene.pointLights)
+        if (light.node.internalEffectiveVisible) light,
+    ];
+    final visibleSpots = [
+      for (final light in renderScene.spotLights)
+        if (light.node.internalEffectiveVisible) light,
+    ];
+    final visibleAreas = [
+      for (final light in renderScene.rectAreaLights)
+        if (light.node.internalEffectiveVisible) light,
+    ];
 
-    // Select this frame's shadow-casting spots (view-independent).
-    final spotShadowFrame = collectSpotShadows(renderScene.spotLights);
+    // Cascaded shadows and other single-sun features use the selected primary.
+    // All other directional lights remain in the additional-light buffer.
+    final lightComponent = renderScene.primaryDirectionalLight;
+
+    // Select this frame's shadow-casting spots and point lights. Every view
+    // shares the selection, so it favors lights any of them can see.
+    // Built only when a light asks, so scenes without local shadows skip it.
+    final shadowViews =
+        visibleSpots.any((spot) => spot.light.castsShadow) ||
+            visiblePoints.any((point) => point.light.castsShadow)
+        ? _shadowViewVolumes(views, viewSizeOf)
+        : null;
+    final spotShadowFrame = collectSpotShadows(
+      visibleSpots,
+      views: shadowViews,
+      previous: _grantedShadowCasters,
+    );
+    final pointShadowFrame = collectPointShadows(
+      visiblePoints,
+      views: shadowViews,
+      previous: _grantedShadowCasters,
+    );
+    final shadowAtlas = _planShadowAtlas(
+      lightComponent,
+      spotShadowFrame,
+      pointShadowFrame,
+    );
+
+    // Without directional cascades the atlas holds only spot and point tiles,
+    // so the texture views and the first screen view share one render of it,
+    // with casters drawn from that screen view's camera (the first texture
+    // view's in a frame with no screen view). Other screen views render their
+    // own.
+    RenderView? anchor;
+    for (final view in views) {
+      if (view.target == null) {
+        anchor = view;
+        break;
+      }
+    }
+    if (anchor == null) {
+      for (final view in [...this.views, ...views]) {
+        if (view.target == null) continue;
+        if (anchor == null || view.order < anchor.order) anchor = view;
+      }
+    }
+    _sharedShadowAnchor = anchor;
+    _sharedShadowAtlas =
+        !debugDisableSharedShadowTiles &&
+            anchor != null &&
+            lightComponent?.light.castsShadow != true &&
+            (spotShadowFrame != null || pointShadowFrame != null)
+        ? SharedShadowAtlas(anchor.camera.position)
+        : null;
+
+    _recordShadowCasterBudget(
+      spotShadows: spotShadowFrame,
+      pointShadows: pointShadowFrame,
+    );
 
     // The additional analytic lights (point, spot, and directional lights past
     // the first) are view-independent, so build their shared data texture once
     // per frame here rather than per view.
     final punctualLighting = _punctualLightBuffer.build(
-      directionals: renderScene.directionalLights,
-      points: renderScene.pointLights,
-      spots: renderScene.spotLights,
+      directionals: visibleDirectionals,
+      primaryDirectional: lightComponent,
+      points: visiblePoints,
+      spots: visibleSpots,
+      areas: visibleAreas,
       items: renderScene.items,
       bvh: renderScene.bvh,
       spotShadows: spotShadowFrame,
+      pointShadows: pointShadowFrame,
+      shadowAtlas: shadowAtlas,
+      enableFroxels: punctualLightClustering,
     );
 
+    // Pending reflection-probe captures render before any view. The frame's
+    // cross-fade was resolved before this point, so a probe's very first
+    // capture reaches the lighting one frame later.
+    for (final probe in renderScene.reflectionProbeComponents) {
+      if (!probe.capturePending) {
+        continue;
+      }
+      probe.internalStoreCapture(
+        _captureEnvironmentAt(
+          position: probe.worldCenter,
+          faceResolution: probe.faceResolution,
+          equirectWidth: 512,
+          layerMask: 0xFFFFFFFF,
+          environmentMap: environmentMap,
+          transientsBuffer: transientsBuffer,
+          lightComponent: lightComponent,
+          punctualLighting: punctualLighting,
+          spotShadowFrame: spotShadowFrame,
+          pointShadowFrame: pointShadowFrame,
+        ),
+      );
+    }
+    return (
+      lightComponent: lightComponent,
+      punctualLighting: punctualLighting,
+      spotShadowFrame: spotShadowFrame,
+      pointShadowFrame: pointShadowFrame,
+    );
+  }
+
+  // Renders the render-texture views (this scene's and the call's) before the
+  // on-screen or external views that composite them, and picks the view whose
+  // camera drives this frame's planar reflection captures.
+  RenderView? _renderTextureViews(
+    List<RenderView> views, {
+    required EnvironmentMap environmentMap,
+    required TransientWriter transientsBuffer,
+    required _FrameLighting lighting,
+  }) {
+    final (
+      :lightComponent,
+      :punctualLighting,
+      :spotShadowFrame,
+      :pointShadowFrame,
+    ) = lighting;
     // Texture-target views render first so screen views (and the HUD)
     // composite this frame's captures, the simple form of the
     // produce-before-consume rule.
@@ -1059,12 +2912,29 @@ base class Scene implements SceneGraph {
       for (final view in views)
         if (view.target != null) view,
     ]..sort((a, b) => a.order.compareTo(b.order));
+
+    // Planar reflection captures follow one view's camera: the first screen
+    // view, or the first texture view of a frame with no screen views.
+    // Texture views render before the screen views' captures, so they
+    // composite the previous frame's capture.
+    RenderView? planarCaptureView;
+    for (final view in views) {
+      if (view.target == null) {
+        planarCaptureView = view;
+        break;
+      }
+    }
+    planarCaptureView ??= textureViews.isNotEmpty ? textureViews.first : null;
+
     final now = DateTime.now();
     for (final view in textureViews) {
       final target = view.target!;
+      // A frame that gets here is not held, so its texture views render even
+      // while a screen view of it re-presents.
       if (!target.shouldUpdate(now)) {
         continue;
       }
+      final deferred = deferredPipelineBuilds;
       _renderViewToTexture(
         view: view,
         outputColor: target.acquireNextTexture(),
@@ -1075,43 +2945,562 @@ base class Scene implements SceneGraph {
         lightComponent: lightComponent,
         punctualLighting: punctualLighting,
         spotShadowFrame: spotShadowFrame,
+        pointShadowFrame: pointShadowFrame,
+        captureLinearColor: target.linearColor,
+        capturePlanarReflections:
+            !target.linearColor && identical(view, planarCaptureView),
       );
-      target.markUpdated(now);
-    }
-
-    // Composite lower-order screen views first.
-    final screenViews = [
-      for (final view in views)
-        if (view.target == null) view,
-    ];
-    final ordered = screenViews.length == 1
-        ? screenViews
-        : (screenViews..sort((a, b) => a.order.compareTo(b.order)));
-
-    for (var i = 0; i < ordered.length; i++) {
-      final view = ordered[i];
-      final viewArea = _viewDrawArea(drawArea, view.viewport);
-      if (viewArea.isEmpty) {
+      // A sliced warm-up skipped draws still waiting on pipelines, so keep
+      // the last image and render this target again next frame.
+      if (deferredPipelineBuilds > deferred) {
+        target.requestUpdate();
         continue;
       }
-      _renderViewToCanvas(
+      target.markUpdated(now);
+    }
+    return planarCaptureView;
+  }
+
+  // Closes the frame's bookkeeping after the last view has rendered.
+  void _endFrame() {
+    _sharedShadowAtlas = null;
+    _sharedShadowAnchor = null;
+    renderStats.endFrame(pipelineCacheSize: pipelineCacheSize);
+    rendererSubmissions.endFrame();
+    // A frame has now been submitted; the next one runs on a warm context (see
+    // the rebuild in _resolveFrameEnvironment).
+    _hasPresentedFrame = true;
+  }
+
+  /// Renders [groups] of views into the targets their views own, for a frame
+  /// loop that is not Flutter's (an XR session handing out swapchain images,
+  /// a headless capture).
+  ///
+  /// Every view must carry a [RenderView.externalTarget]; its
+  /// [RenderView.viewport] selects the region of that target it fills. The
+  /// scene's own render-texture views ([views]) render first, as in
+  /// [renderViewGroups]. Nothing here touches a canvas, Flutter's frame
+  /// scheduler, or GPU pacing, so it may be called from any callback; the
+  /// runtime owns the cadence. [pixelRatio] is the view's logical size per
+  /// target pixel, which only size-dependent projections and picking read.
+  ///
+  /// A target built around a surface frame
+  /// ([ExternalRenderTarget.surfaceFrame]) is presented on the frame's last
+  /// GPU submission, or discarded when the frame is skipped or throws, so
+  /// the surface always gets its image back.
+  ///
+  /// Returns at once. The result says whether the frame drew and completes
+  /// when its GPU work has finished, which is when a runtime may release the
+  /// targets. A frame whose shaders are still loading is skipped and the
+  /// targets keep their previous contents.
+  FrameCompletion renderViewsToTargets(
+    List<RenderViewGroup> groups, {
+    double pixelRatio = 1.0,
+  }) {
+    _checkNotDisposed('renderViewsToTargets');
+    final views = <RenderView>[for (final group in groups) ...group.views];
+    // The distinct targets, in first-use order.
+    final targets = <ExternalRenderTarget>[];
+    for (final view in views) {
+      final target = view.externalTarget;
+      if (target != null && !targets.any((other) => identical(other, target))) {
+        targets.add(target);
+      }
+    }
+    try {
+      for (final view in views) {
+        if (view.externalTarget == null) {
+          throw ArgumentError(
+            'renderViewsToTargets needs an externalTarget on every view; use '
+            'renderViews or renderViewGroups for views drawn to a canvas.',
+          );
+        }
+      }
+      for (final target in targets) {
+        if (target.isSpent) {
+          throw StateError(
+            'An ExternalRenderTarget.surfaceFrame renders once; build a new '
+            'target around the next frame the surface vends.',
+          );
+        }
+      }
+      return _renderViewsToTargets(groups, views, targets, pixelRatio);
+    } finally {
+      // Whatever was not presented (a skipped frame, a throw) goes back to
+      // its surface.
+      for (final target in targets) {
+        target.discardSurfaceFrame();
+      }
+    }
+  }
+
+  FrameCompletion _renderViewsToTargets(
+    List<RenderViewGroup> groups,
+    List<RenderView> views,
+    List<ExternalRenderTarget> targets,
+    double pixelRatio,
+  ) {
+    renderScene.recordRenderedViews(views);
+    if (!isReadyToRender) {
+      debugPrint('Flutter Scene is not ready to render. Skipping frame.');
+      return FrameCompletion.skipped();
+    }
+    if (views.isEmpty) {
+      return FrameCompletion.skipped();
+    }
+
+    renderStats.beginFrame();
+    beginDrawFailureFrame();
+    _applyEnvironmentVolumes(views.first.camera);
+    final environmentMap = _resolveFrameEnvironment();
+    final transientsBuffer = _beginFrameTransients();
+    _tickFrame();
+
+    if (_awaitingPhysicalResources || _awaitingStageInterfaces) {
+      _repaintWhenLoaded(physicalMaterialResourcesLoad);
+      _repaintWhenLoaded(stageInterfacesLoad);
+      renderStats.endFrame(pipelineCacheSize: pipelineCacheSize);
+      rendererSubmissions.endFrame();
+      return FrameCompletion.skipped();
+    }
+
+    final lighting = _prepareFrameLighting(
+      views,
+      viewSizeOf: (view) => _externalPixelRect(view).size / pixelRatio,
+      environmentMap: environmentMap,
+      transientsBuffer: transientsBuffer,
+      pacingFrame: false,
+    );
+    final shared = _prepareGroupShared(
+      groups,
+      lighting,
+      (view) => _externalPixelRect(view).size / pixelRatio,
+    );
+    final planarCaptureView = _renderTextureViews(
+      views,
+      environmentMap: environmentMap,
+      transientsBuffer: transientsBuffer,
+      lighting: lighting,
+    );
+
+    for (var i = 0; i < views.length; i++) {
+      final view = views[i];
+      _renderViewToExternal(
         view: view,
-        canvas: canvas,
-        drawArea: viewArea,
-        dpr: dpr,
         viewIndex: i,
+        pixelRatio: pixelRatio,
         environmentMap: environmentMap,
         transientsBuffer: transientsBuffer,
-        lightComponent: lightComponent,
-        punctualLighting: punctualLighting,
-        spotShadowFrame: spotShadowFrame,
+        lighting: lighting,
+        capturePlanarReflections: identical(view, planarCaptureView),
+        groupShared: shared[view],
       );
     }
 
-    // A frame has now been submitted; the next one runs on a warm context (see
-    // the rebuild near the environment resolution above).
-    _hasPresentedFrame = true;
+    _endFrame();
+    return FrameCompletion.afterSubmissions(present: targets);
   }
+
+  // The pixel rectangle of [view]'s external target that the view fills.
+  ui.Rect _externalPixelRect(RenderView view) {
+    final target = view.externalTarget!;
+    final whole = ui.Rect.fromLTWH(
+      0,
+      0,
+      target.width.toDouble(),
+      target.height.toDouble(),
+    );
+    final viewport = view.viewport;
+    if (viewport == null) return whole;
+    return ui.Rect.fromLTWH(
+      (viewport.left * whole.width).roundToDouble(),
+      (viewport.top * whole.height).roundToDouble(),
+      (viewport.width * whole.width).roundToDouble(),
+      (viewport.height * whole.height).roundToDouble(),
+    );
+  }
+
+  // Renders [view] into the region of its external target. A view filling
+  // the whole target at its native size renders straight into it; any other
+  // renders into a ring texture of the region's size and copies into place,
+  // so views sharing one image never clear each other. The copy is also
+  // where a background goes under the image and where an sRGB target gets
+  // linear color, so a target wanting either always takes it.
+  // TODO(xr-output-fold): fold the background and the sRGB decode into the
+  // last display step, so a full-size sRGB target renders without the copy.
+  void _renderViewToExternal({
+    required RenderView view,
+    required int viewIndex,
+    required double pixelRatio,
+    required EnvironmentMap environmentMap,
+    required TransientWriter transientsBuffer,
+    required _FrameLighting lighting,
+    required bool capturePlanarReflections,
+    required _GroupShared? groupShared,
+  }) {
+    final target = view.externalTarget!;
+    final region = _externalPixelRect(view);
+    if (region.isEmpty) return;
+    final scale = (view.renderScale ?? _renderScale) * adaptiveRenderScale;
+    final pixelSize = ui.Size(
+      math.max(1.0, (region.width * scale).ceilToDouble()),
+      math.max(1.0, (region.height * scale).ceilToDouble()),
+    );
+    final viewportSize = region.size / pixelRatio;
+    final background = target.backgroundColor;
+    final decodeSrgb = target.encodesSrgb;
+    final direct =
+        background == null &&
+        !decodeSrgb &&
+        region.left == 0 &&
+        region.top == 0 &&
+        region.width == target.width &&
+        region.height == target.height &&
+        pixelSize.width == region.width &&
+        pixelSize.height == region.height;
+    final pool = _externalSurface.transientTexturePool(viewIndex);
+    final gpu.Texture output = direct
+        ? target.color
+        : _externalSurface.getNextSwapchainColorTexture(pixelSize, viewIndex);
+    _renderViewToTexture(
+      view: view,
+      outputColor: output,
+      pixelSize: pixelSize,
+      viewportSize: viewportSize,
+      pool: pool,
+      environmentMap: environmentMap,
+      transientsBuffer: transientsBuffer,
+      lightComponent: lighting.lightComponent,
+      punctualLighting: lighting.punctualLighting,
+      spotShadowFrame: lighting.spotShadowFrame,
+      pointShadowFrame: lighting.pointShadowFrame,
+      viewIndex: viewIndex,
+      capturePlanarReflections: capturePlanarReflections,
+      groupShared: groupShared,
+    );
+    if (!direct) {
+      copyTextureToRegion(
+        output,
+        target.color,
+        region,
+        background: background,
+        decodeSrgb: decodeSrgb,
+      );
+    }
+  }
+
+  // Render targets and transient pools for the external-target path, one
+  // ring per view index, kept apart from the screen rings so a frame that
+  // renders both never shares an attachment between them.
+  final Surface _externalSurface = Surface();
+
+  // What each view of a multi-view group shares this frame, keyed by view.
+  // Single-view groups share nothing and are left out.
+  Map<RenderView, _GroupShared> _prepareGroupShared(
+    List<RenderViewGroup> groups,
+    _FrameLighting lighting,
+    ui.Size Function(RenderView view) viewSizeOf,
+  ) {
+    final shared = <RenderView, _GroupShared>{};
+    for (final group in groups) {
+      if (group.views.length < 2) continue;
+      if (!group.sharedCulling && !group.sharedShadows) continue;
+      final cameras = [for (final view in group.views) view.camera];
+      final sizes = [for (final view in group.views) viewSizeOf(view)];
+      if (sizes.any((size) => size.isEmpty)) continue;
+      final frustum = group.sharedCulling
+          ? combinedCullingFrustum(cameras, sizes)
+          : null;
+      List<ShadowCascade>? cascades;
+      Camera? combined;
+      final light = lighting.lightComponent?.light;
+      final castsDirectional = light != null && light.castsShadow;
+      if (group.sharedShadows && castsDirectional) {
+        combined = combinedViewCamera(cameras, sizes);
+        if (combined != null) {
+          // The combined projection ignores the aspect ratio, so any will do.
+          cascades = light.computeCascades(
+            combined,
+            1.0,
+            lighting.lightComponent!.worldDirection,
+          );
+        }
+      }
+      // One atlas serves the group when its cascades were fitted to every
+      // view, or when it holds only spot and point tiles, which fit any.
+      _GroupShadows? shadows;
+      final spotOrPointOnly =
+          !castsDirectional &&
+          (lighting.spotShadowFrame != null ||
+              lighting.pointShadowFrame != null);
+      if (group.sharedShadows &&
+          !debugDisableSharedShadowTiles &&
+          (cascades != null || spotOrPointOnly)) {
+        // The frame's own spot and point atlas already serves its anchor
+        // view, so a group holding the anchor joins it.
+        final frameAtlas = _sharedShadowAtlas;
+        final atlas =
+            spotOrPointOnly &&
+                frameAtlas != null &&
+                group.views.any((view) => identical(view, _sharedShadowAnchor))
+            ? frameAtlas
+            : SharedShadowAtlas(cameras.first.position);
+        shadows = _GroupShadows(atlas, combined, sizes.first);
+      }
+      if (frustum == null && cascades == null && shadows == null) continue;
+      for (final view in group.views) {
+        shared[view] = (
+          cullingFrustum: frustum,
+          cascades: cascades,
+          shadows: shadows,
+        );
+      }
+    }
+    return shared;
+  }
+
+  /// Whether a debug build checks the scene for surfaces that overlap in one
+  /// plane once it has held still for a moment, and prints what it finds
+  /// (see [findCoplanarOverlaps]). The check runs a couple of milliseconds
+  /// per frame until it is through the scene, and again whenever nodes are
+  /// added or removed. Debug builds only; defaults to true.
+  bool debugCheckCoplanarOverlaps = true;
+
+  // The render-scene structure the coplanar check last ran on, the frames it
+  // has held still since, the check in progress, and the report it printed.
+  int _coplanarCheckedRevision = -1;
+  int _coplanarStableFrames = 0;
+  int _coplanarWatchedRevision = -1;
+  coplanar.CoplanarOverlapScan? _coplanarScan;
+  String? _coplanarLastReport;
+
+  // How long the coplanar check may run per frame.
+  static const Duration _coplanarSlice = Duration(milliseconds: 2);
+
+  // Debug-only. Runs the coplanar check after the scene's structure has held
+  // for a second of frames, a slice per frame so a large scene never stalls
+  // one.
+  void _maybeReportCoplanarOverlaps() {
+    if (!debugCheckCoplanarOverlaps) return;
+    final revision = renderScene.structureRevision;
+    if (revision != _coplanarWatchedRevision) {
+      _coplanarWatchedRevision = revision;
+      _coplanarStableFrames = 0;
+      _coplanarScan = null;
+      return;
+    }
+    if (revision == _coplanarCheckedRevision) return;
+    if (++_coplanarStableFrames < 60) return;
+    final scan = _coplanarScan ??= _coplanarOverlapScan();
+    if (!scan.advance(_coplanarSlice)) return;
+    _coplanarScan = null;
+    _coplanarCheckedRevision = revision;
+    final report = coplanar.describeCoplanarOverlaps(scan.result!);
+    if (report == null || report == _coplanarLastReport) return;
+    _coplanarLastReport = report;
+    debugPrint(report);
+  }
+
+  /// Finds surfaces that overlap in one plane and so flicker against each
+  /// other (z-fighting), from the scene's geometry, without rendering.
+  ///
+  /// Compares the faces of every drawn mesh and instance (meshes that keep
+  /// their CPU data, up to 20,000 triangles each) and reports pairs from
+  /// different nodes or instances that face the same way and overlap by
+  /// more than 0.01 m² in one plane. From a [camera] (the last on-screen
+  /// view's, then the primary camera, when omitted), it also reports pairs
+  /// whose planes sit closer than the depth buffer can separate at their
+  /// distance from it, given the scene's depth settings. Pairs whose
+  /// `Material.depthLayer` differs are left out, since the layer resolves
+  /// them; pairs sharing a material are not, since vertex colors, texture
+  /// coordinates, or normals can still tell their pixels apart.
+  ///
+  /// Each overlap names its nodes and, for repeated pieces longer than their
+  /// spacing, the fix. [probeDepthConflicts] finds the same fights by
+  /// rendering, including ones in meshes this skips.
+  List<coplanar.CoplanarOverlap> findCoplanarOverlaps({Camera? camera}) {
+    final scan = _coplanarOverlapScan(camera: camera);
+    scan.advance();
+    return scan.result!;
+  }
+
+  coplanar.CoplanarOverlapScan _coplanarOverlapScan({Camera? camera}) {
+    final view = camera ?? _probeCamera;
+    double Function(double)? separationAt;
+    if (view != null && view.projection.runtimeType == PerspectiveProjection) {
+      final projection = view.projection as PerspectiveProjection;
+      final raster = DepthRaster(
+        reversed: reversedDepth,
+        floatDepth:
+            DepthRaster.depthStencilFormatFor(reversed: reversedDepth) ==
+            gpu.PixelFormat.d32FloatS8UInt,
+      );
+      final near = fitNearPlane
+          ? (debugFittedNearPlane() ?? projection.near)
+          : projection.near;
+      separationAt = (distance) =>
+          kDepthLayerSteps * raster.worldStepAt(distance, near);
+    }
+    return coplanar.CoplanarOverlapScan(
+      renderScene.items,
+      eye: view?.position,
+      separationAt: separationAt,
+    );
+  }
+
+  // Debug-only. Detects a frame that issued zero draw calls and, once per
+  // occurrence, prints a message naming the causes it can tell apart, so a
+  // blank frame is not left unexplained. The latch resets whenever a frame
+  // draws, so a later regression prints again. Called only inside asserts, so
+  // it never runs in a release build; even in debug it stops at the first
+  // visible on-layer node, doing no extra work on a frame that draws.
+  void _reportBlankFrame(
+    List<RenderView> screenViews, {
+    required bool regionEmpty,
+    required bool noViews,
+  }) {
+    // Cheap draw test. A skybox fills the frame; otherwise a frame draws when
+    // some on-screen view has a visible node on its layer mask. A blank frame
+    // from a degenerate camera basis or a frustum-excluded camera aim is left
+    // to the camera asserts (a per-frame frustum cull here would tax the
+    // drawing path), so this test intentionally ignores the frustum.
+    var drewSomething = false;
+    if (!regionEmpty && !noViews && screenViews.isNotEmpty) {
+      if (skybox != null) {
+        drewSomething = true;
+      } else {
+        outer:
+        for (final view in screenViews) {
+          if (view.layerMask == 0) continue;
+          for (final item in renderScene.items) {
+            if (item.visible && (item.layers & view.layerMask) != 0) {
+              drewSomething = true;
+              break outer;
+            }
+          }
+        }
+      }
+    }
+
+    // Only tallied when nothing drew (the broken case); skipped entirely on a
+    // frame that drew.
+    var visibleMeshCount = 0;
+    var visibleLayersUnion = 0;
+    if (!drewSomething) {
+      for (final item in renderScene.items) {
+        if (item.visible) {
+          visibleMeshCount++;
+          visibleLayersUnion |= item.layers;
+        }
+      }
+    }
+
+    final result = debugEmptyFrameDiagnosis(
+      warned: _warnedBlankFrame,
+      drewSomething: drewSomething,
+      regionEmpty: regionEmpty,
+      noViews: noViews,
+      noScreenViews: !regionEmpty && !noViews && screenViews.isEmpty,
+      meshCount: renderScene.items.length,
+      visibleMeshCount: visibleMeshCount,
+      anyLayerMaskZero: screenViews.any((v) => v.layerMask == 0),
+      screenViewMasks: [for (final v in screenViews) v.layerMask],
+      visibleLayersUnion: visibleLayersUnion,
+    );
+    _warnedBlankFrame = result.warned;
+    final message = result.message;
+    if (message != null) debugPrint(message);
+  }
+
+  /// Diagnoses a frame that issued zero draw calls, for [renderViews].
+  ///
+  /// Returns the message to print (null when nothing should print) and the
+  /// next state of the once-only latch. A frame that drew ([drewSomething])
+  /// clears the latch so a later regression prints again; a blank frame prints
+  /// one message the first time and stays silent until a frame draws. The
+  /// caller invokes this inside an assert, so neither it nor the scan feeding
+  /// it costs anything in a release build.
+  @visibleForTesting
+  static ({String? message, bool warned}) debugEmptyFrameDiagnosis({
+    required bool warned,
+    required bool drewSomething,
+    required bool regionEmpty,
+    required bool noViews,
+    required bool noScreenViews,
+    required int meshCount,
+    required int visibleMeshCount,
+    required bool anyLayerMaskZero,
+    required List<int> screenViewMasks,
+    required int visibleLayersUnion,
+  }) {
+    if (drewSomething) return (message: null, warned: false);
+    if (warned) return (message: null, warned: true);
+    final cause = _blankFrameCause(
+      regionEmpty: regionEmpty,
+      noViews: noViews,
+      noScreenViews: noScreenViews,
+      meshCount: meshCount,
+      visibleMeshCount: visibleMeshCount,
+      anyLayerMaskZero: anyLayerMaskZero,
+      screenViewMasks: screenViewMasks,
+      visibleLayersUnion: visibleLayersUnion,
+    );
+    return (
+      message: 'Flutter Scene rendered a blank frame (zero draw calls). $cause',
+      warned: true,
+    );
+  }
+
+  // Names the most specific blank-frame cause that the given facts pin down.
+  // Every rung is a fact the diagnostic actually checked, in priority order,
+  // so the message never guesses. A degenerate camera basis and a
+  // frustum-excluded camera aim are handled by the camera asserts, not here.
+  static String _blankFrameCause({
+    required bool regionEmpty,
+    required bool noViews,
+    required bool noScreenViews,
+    required int meshCount,
+    required int visibleMeshCount,
+    required bool anyLayerMaskZero,
+    required List<int> screenViewMasks,
+    required int visibleLayersUnion,
+  }) {
+    if (noViews) {
+      return 'No RenderViews were supplied. Pass at least one RenderView to '
+          'renderViews, or use render for the single-camera case.';
+    }
+    if (regionEmpty) {
+      return 'The draw region is zero-sized, so there is nowhere to draw. Pass '
+          'an explicit region to renderViews, or check the widget constraints '
+          '(a collapsed or unconstrained layout gives an empty canvas clip).';
+    }
+    if (noScreenViews) {
+      return 'Every RenderView has a target, so nothing composites to the '
+          'screen. Add a RenderView whose target is null for the on-screen '
+          'view.';
+    }
+    if (meshCount == 0) {
+      return 'The scene graph holds no meshes. Add a Node with a Mesh under '
+          'the scene root before rendering.';
+    }
+    if (visibleMeshCount == 0) {
+      return 'Every mesh in the scene is hidden. Node.visible is false on each '
+          'mesh or on an ancestor; set visible to true on the nodes to draw.';
+    }
+    if (anyLayerMaskZero) {
+      return 'A RenderView.layerMask is 0, which matches no Node.layers, so '
+          'that view draws nothing. Use kRenderLayerAll to see every layer, or '
+          'a bitmask such as (1 << 2) to select layer 2.';
+    }
+    final masks = screenViewMasks.map(_hexMask).join(', ');
+    return 'No visible node is on any view layerMask (view masks $masks, node '
+        'layers ${_hexMask(visibleLayersUnion)}). Node.layers is not inherited '
+        'by children, so set it on each node the view should see, or widen the '
+        'view mask.';
+  }
+
+  static String _hexMask(int mask) =>
+      '0x${(mask & 0xFFFFFFFF).toRadixString(16)}';
 
   // Whether at least one frame has been rendered and presented, so the web
   // GL context is warm enough for a correct radiance prefilter.
@@ -1129,6 +3518,64 @@ base class Scene implements SceneGraph {
     );
   }
 
+  // Whether every screen view has a previous image at the size it would
+  // render this frame, so the whole frame can re-present (see
+  // _renderViewToCanvas, which paces per view by the same test).
+  bool _canPresentHeldFrame(
+    List<RenderView> views,
+    ui.Rect drawArea,
+    double dpr,
+  ) {
+    final screenViews = [
+      for (final view in views)
+        if (view.target == null) view,
+    ]..sort((a, b) => a.order.compareTo(b.order));
+    for (var i = 0; i < screenViews.length; i++) {
+      final view = screenViews[i];
+      final viewArea = _viewDrawArea(drawArea, view.viewport);
+      if (viewArea.isEmpty) continue;
+      final scale =
+          dpr * (view.renderScale ?? _renderScale) * adaptiveRenderScale;
+      final previous = surface.lastSwapchainColorTexture(i);
+      if (previous == null ||
+          previous.width != (viewArea.width * scale).ceil() ||
+          previous.height != (viewArea.height * scale).ceil()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Draws each screen view's previous image in place of a new frame, or
+  // nothing for a view that has not drawn one yet. Texture views keep theirs.
+  void _presentHeldFrame(
+    List<RenderView> views,
+    ui.Canvas canvas,
+    ui.Rect drawArea,
+  ) {
+    final screenViews = [
+      for (final view in views)
+        if (view.target == null) view,
+    ]..sort((a, b) => a.order.compareTo(b.order));
+    for (var i = 0; i < screenViews.length; i++) {
+      final view = screenViews[i];
+      final previous = surface.lastSwapchainColorTexture(i);
+      final viewArea = _viewDrawArea(drawArea, view.viewport);
+      if (previous == null || viewArea.isEmpty) continue;
+      canvas.drawImageRect(
+        _presentImage(previous, i),
+        ui.Rect.fromLTWH(
+          0,
+          0,
+          previous.width.toDouble(),
+          previous.height.toDouble(),
+        ),
+        viewArea,
+        ui.Paint()..filterQuality = view.filterQuality ?? filterQuality,
+      );
+    }
+  }
+
   // Renders one [view] into [drawArea] on [canvas], using that view's own
   // swapchain texture and transient texture pool (so simultaneous views in a
   // frame do not share render targets). The per-frame work (tick, spatial
@@ -1137,7 +3584,7 @@ base class Scene implements SceneGraph {
   // the result.
   void _renderViewToCanvas({
     required RenderView view,
-    required ui.Canvas canvas,
+    required ui.Canvas? canvas,
     required ui.Rect drawArea,
     required double dpr,
     required int viewIndex,
@@ -1146,7 +3593,12 @@ base class Scene implements SceneGraph {
     required DirectionalLightComponent? lightComponent,
     required PunctualLighting punctualLighting,
     required SpotShadowFrame? spotShadowFrame,
+    required PointShadowFrame? pointShadowFrame,
+    bool capturePlanarReflections = false,
+    _GroupShared? groupShared,
+    Surface? surfaceOverride,
   }) {
+    final activeSurface = surfaceOverride ?? surface;
     // Allocate the offscreen render target at physical-pixel resolution so
     // the rasterized 3D content matches Flutter's framebuffer density.
     // Without this, the texture is sized in logical pixels and the
@@ -1154,7 +3606,8 @@ base class Scene implements SceneGraph {
     // high-DPI devices). See: https://github.com/bdero/flutter_scene/issues/60
     // The render scale multiplies on top, trading resolution for fragment
     // work (or supersampling above 1.0).
-    final scale = dpr * (view.renderScale ?? _renderScale);
+    final scale =
+        dpr * (view.renderScale ?? _renderScale) * adaptiveRenderScale;
     final pixelSize = ui.Size(
       (drawArea.width * scale).ceilToDouble(),
       (drawArea.height * scale).ceilToDouble(),
@@ -1163,27 +3616,329 @@ base class Scene implements SceneGraph {
       return;
     }
 
-    final gpu.Texture swapchainColor = surface.getNextSwapchainColorTexture(
-      pixelSize,
-      viewIndex,
-    );
+    final pendingCapture = _pendingGraphCapture;
+    final captureThisView =
+        pendingCapture != null && pendingCapture.viewIndex == viewIndex;
+
+    // Pace the GPU: with enough frames still running, present the previous
+    // image rather than queue work the calling thread would block on. A
+    // pending capture must observe a rendered frame, so it is never paced.
+    final previous = activeSurface.lastSwapchainColorTexture(viewIndex);
+    if (!captureThisView &&
+        maxGpuFramesInFlight > 0 &&
+        previous != null &&
+        previous.width == pixelSize.width.toInt() &&
+        previous.height == pixelSize.height.toInt() &&
+        rendererSubmissions.priorFramesInFlight >= maxGpuFramesInFlight) {
+      _pacedFrameCount++;
+      _holdPace();
+      if (canvas != null) {
+        final srcRect = ui.Rect.fromLTWH(
+          0,
+          0,
+          pixelSize.width,
+          pixelSize.height,
+        );
+        final paint = ui.Paint()
+          ..filterQuality = view.filterQuality ?? filterQuality;
+        canvas.drawImageRect(
+          _presentImage(previous, viewIndex),
+          srcRect,
+          drawArea,
+          paint,
+        );
+      }
+      return;
+    }
+
+    // Consume a pending render-graph capture aimed at this screen view.
+    RenderGraphCapturer? capturer;
+    if (captureThisView) {
+      _pendingGraphCapture = null;
+      capturer = RenderGraphCapturer(request: pendingCapture.request);
+    }
+    final gpu.Texture swapchainColor = activeSurface
+        .getNextSwapchainColorTexture(pixelSize, viewIndex);
     _renderViewToTexture(
       view: view,
       outputColor: swapchainColor,
       pixelSize: pixelSize,
-      pool: surface.transientTexturePool(viewIndex),
+      viewportSize: drawArea.size,
+      pool: activeSurface.transientTexturePool(viewIndex),
       environmentMap: environmentMap,
       transientsBuffer: transientsBuffer,
       lightComponent: lightComponent,
       punctualLighting: punctualLighting,
       spotShadowFrame: spotShadowFrame,
+      pointShadowFrame: pointShadowFrame,
+      capturer: capturer,
+      viewIndex: viewIndex,
+      capturePlanarReflections: capturePlanarReflections,
+      groupShared: groupShared,
     );
+    if (capturer != null) {
+      pendingCapture!.completer.complete(
+        capturer.finish(
+          pixelWidth: pixelSize.width.toInt(),
+          pixelHeight: pixelSize.height.toInt(),
+        ),
+      );
+    }
 
-    final image = swapchainColor.asImage();
+    if (canvas == null) {
+      return;
+    }
+
+    final image = _presentImage(swapchainColor, viewIndex);
     final srcRect = ui.Rect.fromLTWH(0, 0, pixelSize.width, pixelSize.height);
     final paint = ui.Paint()
       ..filterQuality = view.filterQuality ?? filterQuality;
     canvas.drawImageRect(image, srcRect, drawArea, paint);
+  }
+
+  // How [view]'s passes rasterize depth for a view of [viewportSize] logical
+  // pixels: the depth convention, and a near plane fitted to its content.
+  DepthRaster _depthRasterFor(
+    RenderView view,
+    ui.Size viewportSize,
+    int viewIndex, [
+    Frustum? cullingFrustum,
+  ]) {
+    final projection = view.camera.projection;
+    final clip = viewportSize.width > 0 && viewportSize.height > 0
+        ? _pinholeClipOf(projection, viewportSize)
+        : null;
+    final fittable = clip != null;
+    final state = _nearFitStateFor(view, viewIndex);
+    final near = fitNearPlane && fittable
+        ? _fitNear(view, viewportSize, state, clip, cullingFrustum)
+        : null;
+    final floatDepth =
+        DepthRaster.depthStencilFormatFor(reversed: reversedDepth) ==
+        gpu.PixelFormat.d32FloatS8UInt;
+    if (fittable) {
+      assert(() {
+        if (!fitNearPlane) {
+          // Measure what a fit would gain, for the advisory only.
+          final previous = state.fitted;
+          _fitNear(view, viewportSize, state, clip, cullingFrustum);
+          state.fitted = previous;
+        }
+        final fit = state.last;
+        if (fit != null) {
+          _reportNearPlane(
+            fit,
+            fitEnabled: fitNearPlane,
+            reversedFloatDepth: reversedDepth && floatDepth,
+          );
+        }
+        return true;
+      }());
+    }
+    final raster = DepthRaster(
+      reversed: reversedDepth,
+      near: near,
+      floatDepth: floatDepth,
+      tieBreak: coplanarTieBreak,
+    );
+    assert(() {
+      if (fittable && viewIndex >= 0 && _reportedPrecision.add(viewIndex)) {
+        debugPrint(
+          depthPrecisionSummary(
+            reversed: raster.reversed,
+            floatDepth: raster.floatDepth,
+            authoredNear: clip.near,
+            fittedNear: near,
+          ),
+        );
+      }
+      return true;
+    }());
+    return raster;
+  }
+
+  // Debug-only. The screen views whose depth precision line has printed, once
+  // each.
+  final Set<int> _reportedPrecision = {};
+
+  // Near-plane fit state that persists across frames for one view. Apps
+  // often build a new camera and view every frame, so screen views are
+  // keyed by index and offscreen views by their render target (or camera).
+  final Map<int, _NearFitState> _screenNearFits = {};
+  final Expando<_NearFitState> _offscreenNearFits = Expando('near fit');
+
+  _NearFitState _nearFitStateFor(RenderView view, int viewIndex) {
+    if (viewIndex >= 0) {
+      return _screenNearFits.putIfAbsent(viewIndex, _NearFitState.new);
+    }
+    final Object key = view.target ?? view.camera;
+    return _offscreenNearFits[key] ??= _NearFitState();
+  }
+
+  /// Finds the surfaces that flicker against each other (z-fighting) in
+  /// [camera]'s view, and reports them by node.
+  ///
+  /// Renders an object-id image of the view several times, changing the
+  /// depth mapping by amounts too small to move anything on screen, nudging
+  /// surfaces two depth steps toward or away from the camera, and reversing
+  /// the draw order, and reports each pair of nodes whose pixels change
+  /// hands: what camera motion does to surfaces closer together than the
+  /// depth buffer can tell apart. It uses this scene's depth settings, so
+  /// `Material.depthLayer`, [reversedDepth], [fitNearPlane], and
+  /// [coplanarTieBreak] all count and a reported pair still flickers. A
+  /// single screenshot cannot show this, since a fight can resolve one way in
+  /// any one frame. Every image is drawn from one snapshot of the scene, so
+  /// motion while the probe waits for the GPU does not count. Alpha-masked
+  /// materials cover only what they show. Blended surfaces, which never hide
+  /// what is behind them, and a `.fmat` whose own `Surface()` cuts it are
+  /// listed in `DepthConflictReport.untested` instead.
+  ///
+  /// Call it after the scene has rendered at least one frame. It renders
+  /// offscreen at [width] by [height] (the view's aspect ratio is [width] over
+  /// [height]) and waits for the GPU, so it takes a few frames' time; it is a
+  /// verification tool, not something to run every frame. [camera] defaults
+  /// to the camera of the last view drawn on screen, then the scene's
+  /// primary camera.
+  Future<depth_conflicts.DepthConflictReport> probeDepthConflicts({
+    Camera? camera,
+    int width = 960,
+    int height = 540,
+    int layerMask = kRenderLayerAll,
+    int minPixels = 4,
+  }) async {
+    await initializeStaticResources();
+    renderScene.rebuildIfDirty();
+    final view = RenderView(
+      camera: camera ?? _probeCamera ?? PerspectiveCamera(),
+      layerMask: layerMask,
+    );
+    final size = ui.Size(width.toDouble(), height.toDouble());
+    final bound = ViewportBoundCamera(
+      view.camera,
+      size,
+      raster: _depthRasterFor(view, size, -1),
+    );
+    return depth_conflicts.probeDepthConflicts(
+      renderScene: renderScene,
+      camera: bound,
+      width: width,
+      height: height,
+      transients: uniformTransients,
+      layerMask: layerMask,
+      minPixels: minPixels,
+    );
+  }
+
+  // The camera the depth checks look through by default: the last on-screen
+  // view's, since an app that hands `SceneView` a camera leaves [camera]
+  // unset, then the primary camera.
+  Camera? get _probeCamera {
+    final last = renderScene.lastViewCamera;
+    if (last is ViewportBoundCamera) return last.inner;
+    return last ?? camera;
+  }
+
+  /// The near plane screen view [viewIndex] last rasterized with under
+  /// [fitNearPlane], or null before its first frame.
+  @visibleForTesting
+  double? debugFittedNearPlane([int viewIndex = 0]) =>
+      _screenNearFits[viewIndex]?.last?.fittedNear;
+
+  // The largest near plane, at least the authored one, that clips nothing
+  // [view] draws, or null to keep the authored plane.
+  // The clip range and the widest half-angle tangents of a pinhole projection
+  // the near fit can reason about, or null for a parallel or custom one.
+  _PinholeClip? _pinholeClipOf(CameraProjection projection, ui.Size size) {
+    if (projection.runtimeType == PerspectiveProjection) {
+      final perspective = projection as PerspectiveProjection;
+      final tanY = math.tan(perspective.fovRadiansY * 0.5);
+      return (
+        near: perspective.near,
+        far: perspective.far,
+        tanX: tanY * size.width / size.height,
+        tanY: tanY,
+      );
+    }
+    if (projection.runtimeType == OffAxisProjection) {
+      final offAxis = projection as OffAxisProjection;
+      return (
+        near: offAxis.near,
+        far: offAxis.far,
+        tanX: math.max(offAxis.tanLeft.abs(), offAxis.tanRight.abs()),
+        tanY: math.max(offAxis.tanDown.abs(), offAxis.tanUp.abs()),
+      );
+    }
+    return null;
+  }
+
+  double? _fitNear(
+    RenderView view,
+    ui.Size viewportSize,
+    _NearFitState state,
+    _PinholeClip projection,
+    Frustum? cullingFrustum,
+  ) {
+    final camera = view.camera;
+    final tanX = projection.tanX;
+    final tanY = projection.tanY;
+    final cosHalfAngle = 1.0 / math.sqrt(1.0 + tanX * tanX + tanY * tanY);
+    final result = renderScene.nearestVisibleDepth(
+      frustum: cullingFrustum ?? cullingFrustumOf(camera, viewportSize),
+      eye: camera.position,
+      forward: camera.forward,
+      cosHalfAngle: cosHalfAngle,
+      layerMask: view.layerMask,
+      additionalPlanes: view.cullingPlanes,
+      // Nearer than this the fit keeps the authored plane anyway.
+      floor: projection.near / kNearFitSafety,
+    );
+    final fitted = fittedNearPlane(
+      visibleDepth: result.depth,
+      authoredNear: projection.near,
+      far: projection.far,
+      previous: state.fitted,
+    );
+    state.fitted = fitted;
+    final nearestBounds = result.nearest?.worldBounds;
+    final fit = NearPlaneFit(
+      authoredNear: projection.near,
+      fittedNear: fitted,
+      visibleDepth: result.depth,
+      nearestNode: result.nearest?.sourceNode,
+      nearestContainsEye:
+          nearestBounds != null &&
+          nearestBounds.containsVector3(camera.position),
+      nearestExtent: nearestBounds == null
+          ? 0.0
+          : (nearestBounds.max - nearestBounds.min).storage.reduce(math.max),
+    );
+    state.last = fit;
+    return fitted > projection.near ? fitted : null;
+  }
+
+  // Near-plane advisories already printed, by kind (and node), so each
+  // prints once per scene however often views and cameras are rebuilt.
+  final Set<String> _warnedNearPlane = {};
+
+  // Debug-only. Prints the near-plane advisory for [fit] once.
+  void _reportNearPlane(
+    NearPlaneFit fit, {
+    required bool fitEnabled,
+    required bool reversedFloatDepth,
+  }) {
+    final node = fit.nearestNode;
+    final nodeName = node is Node ? node.name : null;
+    final latch = fitEnabled ? 'pinned:${nodeName ?? ''}' : 'unfitted';
+    if (_warnedNearPlane.contains(latch)) return;
+    final message = nearPlaneAdvisory(
+      fit,
+      fitEnabled: fitEnabled,
+      nodeName: nodeName,
+      reversedFloatDepth: reversedFloatDepth,
+    );
+    if (message == null) return;
+    _warnedNearPlane.add(latch);
+    debugPrint(message);
   }
 
   // Builds and submits one view's render graph into [outputColor] (a
@@ -1194,81 +3949,182 @@ base class Scene implements SceneGraph {
     required RenderView view,
     required gpu.Texture outputColor,
     required ui.Size pixelSize,
+    // The view's logical size, which the camera projection resolves against
+    // (see CameraProjection.getProjectionMatrixForViewport). Defaults to
+    // [pixelSize] for views with no logical size (render textures, probes).
+    ui.Size? viewportSize,
     required TransientTexturePool pool,
     required EnvironmentMap environmentMap,
     required TransientWriter transientsBuffer,
     required DirectionalLightComponent? lightComponent,
     required PunctualLighting punctualLighting,
     required SpotShadowFrame? spotShadowFrame,
+    required PointShadowFrame? pointShadowFrame,
+    RenderGraphCapturer? capturer,
+    // The screen view index for stats attribution, or -1 for an offscreen
+    // render (a render texture, a probe, a warm-up frame).
+    int viewIndex = -1,
+    // A linear-HDR capture (environment probes): the graph stops after the
+    // scene pass and blits the lit scene color into [outputColor], with no
+    // reflections, indirect-light history, post-processing, anti-aliasing,
+    // or display-referred chain.
+    bool captureLinearColor = false,
+    // Whether this view renders the frame's planar reflection captures (the
+    // primary view only; captures follow its camera and other views reuse
+    // its result). Never set for a linear-color capture.
+    bool capturePlanarReflections = false,
+    // What the view's render group shares with it: a culling frustum
+    // containing every view in the group, and cascades fitted once for all
+    // of them. Null when the view renders alone.
+    _GroupShared? groupShared,
   }) {
-    final camera = view.camera;
-    final effectiveAa = _resolveAntiAliasingMode(
-      view.antiAliasingMode ?? _antiAliasingMode,
+    // The entry points check first with their own names; this catches a bake
+    // stepper taken before dispose.
+    if (_disposed) {
+      throw StateError('A disposed Scene cannot render');
+    }
+    // A capture frame observes the pool from graph construction on, so
+    // display-chain and custom-pass destinations acquired before execute are
+    // attributed and identified by their descriptor debug names.
+    if (capturer != null) {
+      pool = ObservedTexturePool(pool, capturer);
+    }
+    final viewStats = renderStats.beginView(
+      viewIndex: viewIndex,
+      width: pixelSize.width.toInt(),
+      height: pixelSize.height.toInt(),
+      offscreen: viewIndex < 0,
     );
+    final viewWatch = viewStats == null ? null : (Stopwatch()..start());
+    // Bound to the logical size so every pass renders the volume picking
+    // hits, whatever render-target size it passes.
+    // The view's own frustum override wins over the group's.
+    final cullingFrustum = view.cullingFrustum ?? groupShared?.cullingFrustum;
+    final camera = ViewportBoundCamera(
+      view.camera,
+      viewportSize ?? pixelSize,
+      raster: _depthRasterFor(
+        view,
+        viewportSize ?? pixelSize,
+        viewIndex,
+        cullingFrustum,
+      ),
+    );
+    // A linear capture skips every resampling pass, but multisampling
+    // resolves inside the scene pass, so a view that asks for it keeps it.
+    final effectiveAa = captureLinearColor
+        ? (view.antiAliasingMode == AntiAliasingMode.msaa
+              ? _resolveAntiAliasingMode(AntiAliasingMode.msaa)
+              : AntiAliasingMode.none)
+        : _resolveAntiAliasingMode(view.antiAliasingMode ?? _antiAliasingMode);
+    // A surface debug view or overlay turns the frame into a measurement:
+    // every post effect and every anti-aliasing pass that resamples the
+    // image is skipped so the pixels are the values the materials wrote
+    // (multisampling stays, it never moves a value between pixels).
+    final debugFrame = _debugViewFrame(pixelSize);
+    final debugActive = debugFrame != null;
+    final wantDof = depthOfField.enabled && !debugActive;
+    // Translucent depth-writing surfaces (glass, fish) join the linear depth
+    // after the opaque-only consumers (occlusion, reflections) and before
+    // everything that wants the visible surface: custom passes that read
+    // depth at any stage (a water composite fogs to the nearest surface, so
+    // a translucent fish must be in it) and depth of field.
+    final patchTranslucentDepth =
+        wantDof ||
+        _passesWithInputs.any(
+          (pass) => pass.inputs.contains(RenderInput.depth),
+        );
     final enableMsaa = effectiveAa == AntiAliasingMode.msaa;
-    final enableFxaa = effectiveAa == AntiAliasingMode.fxaa;
+    final enableFxaa = effectiveAa == AntiAliasingMode.fxaa && !debugActive;
+    if (effectiveAa == AntiAliasingMode.smaa) {
+      _repaintWhenLoaded(SmaaPass.request());
+    }
+    final enableSmaa =
+        effectiveAa == AntiAliasingMode.smaa &&
+        SmaaPass.isInitialized &&
+        !debugActive;
 
     final light = lightComponent?.light;
     final lightDirection = lightComponent?.worldDirection;
-    // Cascaded shadows fit the camera frustum, so they require a
-    // perspective projection; other projections render without shadows.
-    final cascades =
-        light != null &&
-            light.castsShadow &&
-            camera.projection is PerspectiveProjection
-        ? light.computeCascades(
-            camera,
-            pixelSize.width / pixelSize.height,
-            lightDirection,
-          )
+    // Every depth-reconstructing effect reads the projection through these
+    // terms, so perspective, orthographic, and custom projections all take
+    // the same paths. A degenerate projection (zero extent) skips them.
+    final projection = ProjectionParams.of(camera.projection, pixelSize);
+    final projectionValid =
+        projection.scaleX > 0.0 &&
+        projection.scaleY > 0.0 &&
+        projection.far > projection.near;
+    final cascades = light != null && light.castsShadow && projectionValid
+        ? groupShared?.cascades ??
+              light.computeCascades(
+                camera,
+                pixelSize.width / pixelSize.height,
+                lightDirection,
+              )
         : const <ShadowCascade>[];
 
     // God rays march the cascaded shadow map against the camera depth, so they
     // need both and a shadow-casting directional light.
     final wantGodRays =
         godRays.enabled &&
-        camera.projection is PerspectiveProjection &&
-        cascades.isNotEmpty;
+        projectionValid &&
+        cascades.isNotEmpty &&
+        !debugActive;
+
+    // A pure display-referred image warp; no depth, shadow, or camera
+    // projection needed.
+    final wantScreenDistortion =
+        screenDistortion.enabled &&
+        screenDistortion.pulses.isNotEmpty &&
+        !debugActive;
 
     // The geometry buffers the enabled custom passes (and god rays) request, so
     // the engine produces depth/normals even without AO/SSR and publishes the
     // shadow uniform for depth-aware passes.
     final customInputs = <RenderInput>{};
-    for (final pass in _renderPasses) {
-      if (pass.enabled) customInputs.addAll(pass.inputs);
+    for (final pass in _passesWithInputs) {
+      customInputs.addAll(pass.inputs);
     }
     if (wantGodRays) customInputs.addAll(_godRaysPass.inputs);
 
-    // Scene inputs requested by materials (Material.sceneInputs): depth
-    // forces the prepass like a custom pass would, and opaqueSceneColor
-    // splits the scene pass around an opaque color snapshot. Scenes whose
-    // materials request nothing skip all of it. The same walk fingerprints
-    // the static shadow casters (geometry identity + full world transform),
-    // so the shadow cache notices content appearing, vanishing, moving, or
-    // rotating. It also records the exact shadow-caster content (visible
-    // opaque items and their transforms) into the shadow retainer, so a
-    // frame whose shadow inputs are unchanged can skip the shadow pass.
-    final retainer = cascades.isNotEmpty || spotShadowFrame != null
-        ? (_shadowRetainer ??= ShadowAtlasRetainer())
-        : null;
-    retainer?.beginProbe();
-    final materialInputs = <RenderInput>{};
-    var staticShadowSignature = 0;
-    var hasStaticShadowCasters = false;
-    for (final item in renderScene.items) {
-      final inputs = item.material.sceneInputs;
-      if (inputs.isNotEmpty) materialInputs.addAll(inputs);
-      if (item.visible && item.material.isOpaque()) {
-        // A visible opaque item can render into the shadow atlas this frame.
-        retainer?.addCaster(item);
-        if (item.shadowStatic) {
+    // Most scenes request no material scene inputs. Cache that whole-scene
+    // answer across movement, then cull per view only when at least one
+    // material can need an attachment. Opaque occlusion remains a GPU
+    // depth-test concern because an AABB cannot prove a mesh is hidden.
+    // TODO(occlusion-culling): use a previous-frame hierarchical depth buffer
+    // to reject fully hidden render items and scene-input requests.
+    final structureRevision = renderScene.structureRevision;
+    final materialRevision = materialSceneInputsRevision;
+    if (_materialInputStructureRevision != structureRevision ||
+        _materialInputMaterialRevision != materialRevision) {
+      _cachedWholeSceneMaterialInputs = renderScene.collectAllMaterialInputs();
+      _materialInputStructureRevision = structureRevision;
+      _materialInputMaterialRevision = materialRevision;
+    }
+    final wholeSceneMaterialInputs = _cachedWholeSceneMaterialInputs;
+    final materialInputs = wholeSceneMaterialInputs.isEmpty
+        ? wholeSceneMaterialInputs
+        : renderScene.collectMaterialInputs(
+            cullingFrustum ?? camera.getFrustum(pixelSize),
+            layerMask: view.layerMask,
+            additionalPlanes: view.cullingPlanes,
+            includeOffscreen: _warmUpIncludeOffscreen,
+          );
+
+    // The retained metadata below fingerprints static shadow casters.
+    final staticShadowRevision = renderScene.staticShadowRevision;
+    final refreshStaticShadows =
+        _renderMetadataStructureRevision != structureRevision ||
+        _renderMetadataStaticShadowRevision != staticShadowRevision;
+    if (refreshStaticShadows) {
+      var staticShadowSignature = _cachedStaticShadowSignature;
+      var hasStaticShadowCasters = _cachedHasStaticShadowCasters;
+      staticShadowSignature = 0;
+      hasStaticShadowCasters = false;
+      for (final item in renderScene.items) {
+        if (item.shadowStatic && item.castsShadows && item.visible) {
           hasStaticShadowCasters = true;
           final t = item.worldTransform.storage;
-          var transformHash = 0;
-          for (var k = 0; k < 16; k++) {
-            transformHash =
-                0x3fffffff & (transformHash * 31 + t[k].hashCode * (k + 1));
-          }
           staticShadowSignature =
               0x3fffffff &
               (staticShadowSignature * 31 +
@@ -1278,131 +4134,347 @@ base class Scene implements SceneGraph {
                   // casters render through the masked depth shader), so a
                   // swapped material must invalidate cached static tiles.
                   identityHashCode(item.material) +
-                  transformHash);
+                  // A caster's channels decide which lights it casts into.
+                  item.lightChannelMask +
+                  t[12].hashCode * 3 +
+                  t[13].hashCode * 7 +
+                  t[14].hashCode * 13);
         }
       }
+      _cachedStaticShadowSignature = staticShadowSignature;
+      _cachedHasStaticShadowCasters = hasStaticShadowCasters;
+      _renderMetadataStaticShadowRevision = staticShadowRevision;
+      _renderMetadataStructureRevision = structureRevision;
     }
-    final captureOpaqueColor = materialInputs.contains(
-      RenderInput.opaqueSceneColor,
-    );
+    final staticShadowSignature = _cachedStaticShadowSignature;
+    final hasStaticShadowCasters = _cachedHasStaticShadowCasters;
+    // A display-referred surface pays for an extra layer and forces the
+    // scene depth to be stored, so the frame checks for one up front.
+    final displayReferredActive = sceneHasDisplayReferred(renderScene);
+    final captureOpaqueColor =
+        materialInputs.contains(RenderInput.opaqueSceneColor) ||
+        materialInputs.contains(RenderInput.filteredSceneColor);
     final bindSceneDepth = materialInputs.contains(RenderInput.depth);
     if (bindSceneDepth) customInputs.add(RenderInput.depth);
-    // Depth of field reconstructs blur from the camera depth, so it forces
-    // the prepass like a depth-consuming custom pass would.
-    if (depthOfField.enabled) customInputs.add(RenderInput.depth);
+    // Depth of field reconstructs blur from camera depth.
+    if (wantDof) customInputs.add(RenderInput.depth);
 
     // When any visible caster is static, route the cascades through the
     // shadow cache: static casters render into persistent tiles only when
     // coverage or content changes, and every consumer samples through the
     // cached matrices. Without static casters the cache is dropped and the
     // shadow pass renders everything per frame, exactly as before.
+    // The group's atlas applies when this view samples exactly what it
+    // holds: the group's cascades, or none on either side.
+    final groupCascades = groupShared?.cascades;
+    final groupShadows =
+        (groupCascades == null
+            ? cascades.isEmpty
+            : identical(cascades, groupCascades))
+        ? groupShared?.shadows
+        : null;
     ShadowCachePlan? shadowCachePlan;
     var effectiveCascades = cascades;
-    if (cascades.isNotEmpty && hasStaticShadowCasters) {
-      shadowCachePlan = (_directionalShadowCache ??= DirectionalShadowCache())
-          .plan(
-            light: light!,
-            lightDirection: lightDirection ?? light.direction,
-            idealCascades: cascades,
-            staticSignature: staticShadowSignature,
-          );
-      effectiveCascades = shadowCachePlan.cascades;
+    if (groupShadows != null && groupShadows.planned) {
+      // A sibling view planned the group's tiles this frame. Its refreshes
+      // are that view's to render, so this one carries none.
+      final plan = groupShadows.cachePlan;
+      shadowCachePlan = plan == null
+          ? null
+          : ShadowCachePlan(plan.cascades, const [], plan.entries, plan.cache);
+      effectiveCascades = groupShadows.effectiveCascades;
     } else {
-      _directionalShadowCache = null;
+      if (cascades.isNotEmpty &&
+          hasStaticShadowCasters &&
+          light != null &&
+          light.cacheStaticShadows) {
+        shadowCachePlan = (_directionalShadowCache ??= DirectionalShadowCache())
+            .plan(
+              light: light,
+              lightDirection: lightDirection ?? light.direction,
+              idealCascades: cascades,
+              staticSignature: staticShadowSignature,
+            );
+        effectiveCascades = shadowCachePlan.cascades;
+      } else {
+        _directionalShadowCache = null;
+      }
+      groupShadows
+        ?..planned = true
+        ..cachePlan = shadowCachePlan
+        ..effectiveCascades = effectiveCascades;
+    }
+
+    // Baked shadow catchers refresh their footprint caches right after the
+    // atlas renders, so the scene pass samples a current cache this frame.
+    // Live catchers may widen their own shadow filter, which the receiver
+    // culling margin must cover.
+    List<RenderItem>? catcherBakes;
+    var maxReceiverSoftness = light?.shadowSoftness ?? 0.0;
+    for (final item in renderScene.items) {
+      final material = item.material;
+      if (!item.visible || material is! ShadowCatcherMaterial) continue;
+      if (material.needsBakedShadowRefresh) {
+        (catcherBakes ??= []).add(item);
+      }
+      maxReceiverSoftness = math.max(maxReceiverSoftness, material.softness);
+    }
+
+    // Cull cascade casters that cannot shadow anything this view shades. Only
+    // when every atlas reader is bounded by this camera: catcher bakes,
+    // planar captures, and custom passes can sample off-screen receivers.
+    // TODO(shadow-receiver-culling): fold the reflected cameras' frustums
+    // into the receiver volume instead of skipping frames with planar
+    // captures, and cull spot and point shadow tiles the same way.
+    var cascadeReceiverPlanes = const <List<Plane>>[];
+    final sharedReceiverPlanes = groupShadows?.receiverPlanes;
+    if (sharedReceiverPlanes != null) {
+      cascadeReceiverPlanes = sharedReceiverPlanes;
+    } else {
+      // A shared atlas serves every view of its group, whichever of them
+      // captures the planar reflections.
+      final planarReaders = groupShadows != null
+          ? renderScene.planarReflectorComponents.isNotEmpty
+          : capturePlanarReflections &&
+                !captureLinearColor &&
+                renderScene.planarReflectorComponents.isNotEmpty;
+      final receiverCullingAllowed =
+          !debugDisableShadowReceiverCulling &&
+          effectiveCascades.isNotEmpty &&
+          catcherBakes == null &&
+          !planarReaders &&
+          !_passesWithInputs.any(
+            (pass) => pass.inputs.contains(RenderInput.shadowMap),
+          );
+      if (receiverCullingAllowed) {
+        // Receivers past the last cascade never sample the atlas, so an
+        // infinite far plane can stop there. A group's receivers are bounded
+        // by the camera containing all of its views.
+        final receiverCamera = groupShadows?.receiverCamera ?? camera;
+        final receiverSize = groupShadows?.receiverSize ?? pixelSize;
+        final receiverFrustum = shadowReceiverFrustum(
+          finiteViewTransformOf(
+            receiverCamera,
+            receiverSize,
+            light!.shadowMaxDistance,
+          ),
+          receiverSize,
+        );
+        cascadeReceiverPlanes = [
+          for (final cascade in effectiveCascades)
+            shadowReceiverCullingPlanes(
+                  receiverFrustum: receiverFrustum,
+                  lightSpaceMatrix: cascade.lightSpaceMatrix,
+                  margin: shadowReceiverMargin(
+                    light,
+                    cascade.boxSize,
+                    maxReceiverSoftness,
+                  ),
+                ) ??
+                const <Plane>[],
+        ];
+      }
+      groupShadows?.receiverPlanes = cascadeReceiverPlanes;
     }
 
     final graph = RenderGraph();
-    // Directional cascades and shadow-casting spots share one atlas (and so one
-    // sampler in the lit shader). All tiles use one resolution, the directional
-    // light's when it casts, otherwise the spots'.
-    if (cascades.isNotEmpty || spotShadowFrame != null) {
-      final tileResolution = cascades.isNotEmpty
-          ? light!.shadowMapResolution
-          : spotShadowFrame!.tileResolution;
-      final casterFaces = cascades.isNotEmpty
-          ? light!.shadowCasterFaces
-          : ShadowCasterFaces.front;
-      final totalTiles =
-          cascades.length + (spotShadowFrame?.matrices.length ?? 0);
-      // PostShadowInfo describes the directional cascades, so publish it
-      // only when they exist (a spot-only atlas has no directional light).
-      final shadowUniform = cascades.isNotEmpty &&
-              customInputs.contains(RenderInput.shadowMap)
-          ? packPostShadowInfo(
-              effectiveCascades,
-              lightDirection ?? light!.direction,
-              light!.color * light.intensity,
-            )
-          : null;
-      final atlasRetainer = retainer!;
-      // An amortized static-tile refresh (at most one cascade per frame) must
-      // render even when the probe above matches: the refreshed tile's
-      // content changes while the entry matrices and caster probes stay put.
-      final forceShadowRender =
-          shadowCachePlan?.refreshes.isNotEmpty ?? false;
-      final contentMatches = !forceShadowRender &&
-          atlasRetainer.contentMatches(
-            cameraPosition: camera.position,
-            tileResolution: tileResolution,
-            totalTiles: totalTiles,
-            casterFaces: casterFaces,
-            spotFaces: spotShadowFrame?.casterFaces ?? ShadowCasterFaces.front,
-            cascades: effectiveCascades,
-            spotMatrices: spotShadowFrame?.matrices ?? const [],
-          );
-      // Reuse the retained atlas when it already holds bitwise-identical
-      // content: within this frame (a previous view of the same camera just
-      // rendered it) or across frames (nothing changed since the last
-      // render). The pass is then skipped and its blackboard entries are
-      // seeded from the retained texture.
-      if (contentMatches) {
-        graph.addPass(
-          BlackboardSeedPass(<Object, Object?>{
-            kShadowMapBlackboardKey: atlasRetainer.atlas,
-            if (shadowUniform != null)
-              kShadowUniformBlackboardKey: shadowUniform,
-          }),
-        );
-      } else {
-        final atlas = atlasRetainer.ensureAtlas(
-          tileResolution * totalTiles,
-          tileResolution,
-        );
-        graph.addPass(
-          ShadowPass(
-            renderScene: renderScene,
-            cascades: effectiveCascades,
-            tileResolution: tileResolution,
-            casterFaces: casterFaces,
-            cameraPosition: camera.position,
-            spotShadows: spotShadowFrame,
-            cachePlan: shadowCachePlan,
-            shadowUniform: shadowUniform,
-            persistentColor: atlas,
-          ),
-        );
-        // The pass overwrites the whole atlas, so record the inputs it was
-        // rendered with for the reuse decision of later views and frames.
-        atlasRetainer.recordRendered();
+    final postTime =
+        DateTime.now().millisecondsSinceEpoch.remainder(100000) / 1000.0;
+
+    // Custom passes whose output this frame's own draws read, before any of
+    // them (shadows, depth prepass, scene). They have no color chain, so they
+    // get no destination.
+    var beforeSceneIndex = 0;
+    for (final pass in _passesAt(RenderStage.beforeScene)) {
+      graph.addPass(
+        UserRenderGraphPass(
+          pass: pass,
+          camera: camera,
+          dimensions: pixelSize,
+          destination: null,
+          renderScene: renderScene,
+          viewLayerMask: view.layerMask,
+          passIndex: beforeSceneIndex++,
+          time: postTime,
+        ),
+      );
+    }
+
+    // Directional cascades, shadow-casting spots, and shadow-casting point
+    // lights share one atlas (and so one sampler in the lit shader), each
+    // light at its own resolution.
+    final shadowAtlas = _planShadowAtlas(
+      lightComponent,
+      spotShadowFrame,
+      pointShadowFrame,
+    );
+    if (shadowAtlas != null &&
+        (cascades.isNotEmpty ||
+            spotShadowFrame != null ||
+            pointShadowFrame != null)) {
+      graph.addPass(
+        ShadowPass(
+          renderScene: renderScene,
+          cascades: effectiveCascades,
+          cascadeReceiverPlanes: cascadeReceiverPlanes,
+          layout: shadowAtlas,
+          casterFaces: cascades.isNotEmpty
+              ? light!.shadowCasterFaces
+              : ShadowCasterFaces.front,
+          casterChannelMask: cascades.isNotEmpty
+              ? light!.shadowCasterChannelMask
+              : 0xFF,
+          cameraPosition: camera.position,
+          spotShadows: spotShadowFrame,
+          pointShadows: pointShadowFrame,
+          cachePlan: shadowCachePlan,
+          shared:
+              groupShadows?.atlas ??
+              (cascades.isEmpty &&
+                      (view.target != null ||
+                          identical(view, _sharedShadowAnchor))
+                  ? _sharedShadowAtlas
+                  : null),
+          // PostShadowInfo describes the directional cascades, so publish it
+          // only when they exist (a spot-only atlas has no directional light).
+          shadowUniform:
+              cascades.isNotEmpty &&
+                  customInputs.contains(RenderInput.shadowMap)
+              ? packPostShadowInfo(
+                  effectiveCascades,
+                  lightDirection ?? light!.direction,
+                  light!.color * light.intensity,
+                  atlas: shadowAtlas,
+                )
+              : null,
+        ),
+      );
+    }
+    if (catcherBakes != null) {
+      graph.addPass(
+        ShadowCatcherBakePass(
+          items: catcherBakes,
+          environmentMap: environmentMap,
+          directionalLight: light,
+          directionalLightDirection: lightDirection,
+          punctualLighting: punctualLighting,
+          cascades: effectiveCascades,
+        ),
+      );
+    }
+
+    // Planar reflection captures render right after the shadow atlas they
+    // reuse and before the view's own scene work, so mirror surfaces sample
+    // this frame's captures. A frame without reflectors adds nothing here.
+    if (capturePlanarReflections && !captureLinearColor) {
+      final capturePasses = _buildPlanarCapturePasses(
+        view: view,
+        camera: camera,
+        pixelSize: pixelSize,
+        environmentMap: environmentMap,
+        lightComponent: lightComponent,
+        punctualLighting: punctualLighting,
+        cascades: effectiveCascades,
+        time: DateTime.now().millisecondsSinceEpoch.remainder(100000) / 1000.0,
+      );
+      for (final pass in capturePasses) {
+        graph.addPass(pass);
       }
     }
-    // Ambient occlusion and screen-space reflections are both reconstructed
-    // from a camera depth prepass, so they need a perspective projection
-    // (others render without them) and share the one prepass.
-    final perspective = camera.projection;
-    final perspectiveCamera = perspective is PerspectiveProjection
-        ? perspective
+    // Ambient occlusion, screen-space reflections, normals, and materials
+    // that sample scene depth need the geometry prepass. Depth-only post
+    // effects reuse the stored main-pass depth when it is single-sampled.
+    final enableTaa =
+        effectiveAa == AntiAliasingMode.taa &&
+        projectionValid &&
+        !captureLinearColor &&
+        !debugActive;
+
+    Vector2 currentJitterNdc = Vector2.zero();
+    Vector2 currentJitterUv = Vector2.zero();
+    Vector2 prevJitterNdc = Vector2.zero();
+    TaaHistoryState? taaState;
+    if (enableTaa) {
+      taaState = _inWarmUp
+          ? (_warmUpTaaState ??= TaaHistoryState())
+          : _taaStateFor(view, viewIndex);
+      final haltonPt = halton23(
+        (taaState.frameIndex % temporalAntiAliasing.jitterSequenceLength) + 1,
+      );
+      taaState.frameIndex++;
+      currentJitterNdc = Vector2(
+        (2 * haltonPt.x - 1) /
+            pixelSize.width *
+            temporalAntiAliasing.jitterScale,
+        (2 * haltonPt.y - 1) /
+            pixelSize.height *
+            temporalAntiAliasing.jitterScale,
+      );
+      currentJitterUv = Vector2(
+        currentJitterNdc.x * 0.5,
+        -currentJitterNdc.y * 0.5,
+      );
+      prevJitterNdc = taaState.previousJitterNdc;
+      taaState.previousJitterNdc = currentJitterNdc;
+      taaState.previousJitterUv = currentJitterUv;
+    }
+
+    // The jittered raster view-projection the depth prepass, scene pass, and
+    // velocity pass all draw with, so their depths match exactly.
+    final currentJitteredViewProjection = enableTaa
+        ? camera.rasterViewTransform(jitter: currentJitterNdc)
         : null;
+
     // Reflections run after the scene is drawn (they sample the lit color),
     // so capture whether they apply here and add the pass below.
-    final wantSsr = perspectiveCamera != null && screenSpaceReflections.enabled;
+    final wantSsr =
+        !captureLinearColor &&
+        !debugActive &&
+        projectionValid &&
+        screenSpaceReflections.enabled;
     // A custom pass may request depth/normals; normals imply depth.
     final wantCustomNormals = customInputs.contains(RenderInput.normals);
     final wantCustomDepth =
         wantCustomNormals || customInputs.contains(RenderInput.depth);
-    if (perspectiveCamera != null) {
-      final wantAo = ambientOcclusion.enabled;
-      if (wantAo || wantSsr || wantCustomDepth) {
+    // Flutter GPU does not expose whether a stored depth/stencil attachment is
+    // shader-readable, so its readability cannot be assumed.
+    // TODO(flutter-gpu): Reuse stored depth once that capability is exposed.
+    final wantIndirectLight =
+        !captureLinearColor &&
+        ambientOcclusionCarriesIndirectLight(ambientOcclusion);
+    // The irradiance field scatters from the depth prepass' normals and from
+    // the previous frame's lit color, so it forces both on.
+    final wantIrradianceField =
+        !captureLinearColor && projectionValid && globalIllumination.enabled;
+    final wantSceneColorHistory = wantIndirectLight || wantIrradianceField;
+    // The occlusion texture's channels carry radiance while indirect light
+    // is on, so the contact-shadow term has nowhere to ride.
+    // TODO(sampler-budget): lift this exclusivity with a dedicated sampler
+    // once flutter/flutter#189332 raises the practical fragment budget.
+    final wantContactShadows =
+        !wantIndirectLight &&
+        light != null &&
+        light.contactShadows &&
+        (lightDirection ?? light.direction).length2 > 0.0;
+    final wantDepthPrepass =
+        bindSceneDepth ||
+        wantCustomNormals ||
+        wantSsr ||
+        wantIrradianceField ||
+        enableTaa ||
+        ambientOcclusion.enabled ||
+        wantContactShadows ||
+        wantCustomDepth;
+    IrradianceFieldBinding? irradianceBinding;
+    if (projectionValid) {
+      // The occlusion chain also carries the sun contact-shadow term, so it
+      // runs (with occlusion sampling zeroed) when only contact shadows ask
+      // for it.
+      final wantAo = ambientOcclusion.enabled || wantContactShadows;
+      final cameraForward = camera.forward;
+      final cameraRight = camera.up.cross(cameraForward)..normalize();
+      final cameraUp = cameraForward.cross(cameraRight)..normalize();
+      if (wantDepthPrepass) {
         // Ambient occlusion evaluates its chain (depth prepass, occlusion,
         // blur) at one resolution so depth is sampled 1:1 (a half-resolution
         // occlusion pass reading a full-resolution depth would alias on fine
@@ -1410,48 +4482,144 @@ base class Scene implements SceneGraph {
         // so its behavior is unchanged; reflections sample whatever resolution
         // is published. With only reflections on, use full resolution. The
         // depth-mip-chain path (SsaoPass builds the reduced levels) wants a
-        // full-resolution base, so it also renders the prepass full size.
-        final depthDimensions = (wantAo && !ambientOcclusion.depthMipChain)
+        // full-resolution base, so it also renders the prepass full size. A
+        // material sampling scene depth reads it as an image, so it also gets
+        // full resolution; a reduced prepass stair-steps every depth-driven
+        // edge it draws.
+        final depthDimensions =
+            (wantAo &&
+                !ambientOcclusion.depthMipChain &&
+                !enableTaa &&
+                !wantSsr &&
+                !wantCustomNormals &&
+                !wantIrradianceField &&
+                !bindSceneDepth)
             ? ambientOcclusionTargetSize(pixelSize, ambientOcclusion)
             : pixelSize;
         // Reflections need the interpolated view-space normal, so the prepass
         // writes it alongside depth (it carries the camera basis to rotate
         // world normals into view space). Occlusion needs only depth.
-        final cameraForward = camera.forward;
-        final cameraRight = camera.up.cross(cameraForward)..normalize();
-        final cameraUp = cameraForward.cross(cameraRight)..normalize();
         graph.addPass(
           DepthPrepass(
             camera: camera,
             renderScene: renderScene,
             dimensions: depthDimensions,
             cameraForward: cameraForward,
-            farDepth: perspectiveCamera.far,
+            farDepth: projection.far,
             layerMask: view.layerMask,
-            writeNormals: wantSsr || wantCustomNormals,
+            writeNormals: wantSsr || wantCustomNormals || wantIrradianceField,
+            // The translucent depth patch depth-tests against this
+            // attachment. Storing it (a non-transient attachment plus store
+            // bandwidth) is paid whenever the patch is wanted, whether or
+            // not a translucent surface qualifies.
+            keepDepthStencil:
+                patchTranslucentDepth ||
+                (enableTaa && temporalAntiAliasing.objectMotion),
             cameraRight: cameraRight,
             cameraUp: cameraUp,
+            cullingPlanes: view.cullingPlanes,
+            cullingFrustum: cullingFrustum,
+            cameraTransform: currentJitteredViewProjection,
+            primaryView: viewIndex >= 0,
+          ),
+        );
+      }
+      if (enableTaa && temporalAntiAliasing.objectMotion) {
+        final prevViewProj =
+            taaState!.previousViewTransform ??
+            (currentJitteredViewProjection ??
+                camera.getViewTransform(pixelSize));
+        graph.addPass(
+          VelocityPass(
+            camera: camera,
+            renderScene: renderScene,
+            dimensions: pixelSize,
+            currentViewProjection:
+                currentJitteredViewProjection ?? camera.rasterViewTransform(),
+            previousViewProjection: prevViewProj,
+            currentJitterNdc: currentJitterNdc,
+            previousJitterNdc: prevJitterNdc,
+            layerMask: view.layerMask,
+            cullingPlanes: view.cullingPlanes,
+            cullingFrustum: cullingFrustum,
+            skinnedMotion: temporalAntiAliasing.skinnedMotion,
           ),
         );
       }
       if (wantAo) {
+        Vector3? contactDirectionView;
+        if (wantContactShadows) {
+          final toLight = -(lightDirection ?? light.direction).normalized();
+          contactDirectionView = Vector3(
+            toLight.dot(cameraRight),
+            toLight.dot(cameraUp),
+            toLight.dot(cameraForward),
+          );
+        }
+        Matrix4? ssgiReprojection;
+        if (wantIndirectLight) {
+          // Maps the gather's view-space positions (the camera basis above,
+          // forward along +z) to the history frame's clip space. On the
+          // first frame the current view-projection stands in, which lands
+          // every tap back on its own screen position.
+          final position = camera.position;
+          final viewToWorld = Matrix4(
+            cameraRight.x,
+            cameraRight.y,
+            cameraRight.z,
+            0.0, //
+            cameraUp.x,
+            cameraUp.y,
+            cameraUp.z,
+            0.0, //
+            cameraForward.x,
+            cameraForward.y,
+            cameraForward.z,
+            0.0, //
+            position.x,
+            position.y,
+            position.z,
+            1.0,
+          );
+          ssgiReprojection =
+              (_ssgiHistoryViewProjection ??
+                  camera.getViewTransform(pixelSize)) *
+              viewToWorld;
+        }
         graph.addPass(
           SsaoPass(
             dimensions: pixelSize,
             settings: ambientOcclusion,
-            fovRadiansY: perspectiveCamera.fovRadiansY,
-            near: perspectiveCamera.near,
-            far: perspectiveCamera.far,
+            projection: projection,
+            contactDirectionView: contactDirectionView,
+            contactDistance: wantContactShadows
+                ? light.contactShadowDistance
+                : 0.0,
+            sceneRadiance: wantIndirectLight ? _ssgiHistoryColor : null,
+            ssgiReprojection: ssgiReprojection,
           ),
         );
         graph.addPass(
           SsaoBlurPass(dimensions: pixelSize, settings: ambientOcclusion),
         );
       }
+      if (wantIrradianceField) {
+        irradianceBinding = _addIrradianceFieldPasses(
+          graph: graph,
+          camera: camera,
+          pixelSize: pixelSize,
+          cameraForward: cameraForward,
+          cameraRight: cameraRight,
+          cameraUp: cameraUp,
+          projection: projection,
+          environmentMap: environmentMap,
+        );
+      }
     }
     graph.addPass(
       ScenePass(
         camera: camera,
+        primaryView: viewIndex >= 0,
         renderScene: renderScene,
         dimensions: pixelSize,
         environmentMap: environmentMap,
@@ -1465,15 +4633,77 @@ base class Scene implements SceneGraph {
         directionalLightDirection: lightDirection,
         punctualLighting: punctualLighting,
         cascades: effectiveCascades,
-        specularOcclusionMode: ambientOcclusion.specularMode.index.toDouble(),
+        // The cone mode needs the bent normal; fall back to the simple
+        // estimate when the chain does not carry one.
+        specularOcclusionMode:
+            (ambientOcclusion.specularMode ==
+                            SpecularAmbientOcclusionMode.bentCone &&
+                        !ambientOcclusionCarriesBentNormals(ambientOcclusion)
+                    ? SpecularAmbientOcclusionMode.simple
+                    : ambientOcclusion.specularMode)
+                .index
+                .toDouble(),
+        ssaoDirectLightAffect: ambientOcclusion.directLightAffect,
+        ssaoMultiBounce: ambientOcclusion.multiBounce,
+        ssaoBentNormals: ambientOcclusionCarriesBentNormals(ambientOcclusion),
+        ssaoContactShadows: wantContactShadows && projectionValid,
+        ssaoIndirectLight: wantIndirectLight && projectionValid,
+        irradianceField: irradianceBinding,
         layerMask: view.layerMask,
         fog: fog,
         captureOpaqueColor: captureOpaqueColor,
-        // Depth binding needs the prepass, which needs a perspective camera.
-        bindSceneDepth: bindSceneDepth && perspectiveCamera != null,
+        displayReferredLayer: displayReferredActive,
+        displayReferredFormat: outputColor.format,
+        // TAA resolves the scene color only, and the layer composites after
+        // that, so it draws unjittered or it would shake by the jitter every
+        // frame. Its depth test still runs against the jittered scene depth,
+        // which costs sub-pixel accuracy at the occlusion edge.
+        displayReferredCameraTransform: enableTaa
+            ? camera.rasterViewTransform()
+            : null,
+        maxCaptureBatches: effectiveSceneColorCaptureBatches,
+        // Depth binding needs the prepass, which needs a valid projection.
+        bindSceneDepth: bindSceneDepth && projectionValid,
         time: DateTime.now().millisecondsSinceEpoch.remainder(100000) / 1000.0,
+        cullingPlanes: view.cullingPlanes,
+        cullingFrustum: cullingFrustum,
+        includeOffscreen: _warmUpIncludeOffscreen,
+        cameraTransform: currentJitteredViewProjection,
+        debugView: debugFrame,
       ),
     );
+    if (wantSceneColorHistory) {
+      graph.addPass(
+        SceneColorHistoryPass(
+          current: _inWarmUp ? _warmUpSsgiHistoryColor : _ssgiHistoryColor,
+          store: (texture) {
+            if (_inWarmUp) {
+              if (_warmUpSsgiHistoryColor != null &&
+                  !identical(_warmUpSsgiHistoryColor, texture)) {
+                gpu.gpuHost.releaseTexture(_warmUpSsgiHistoryColor!);
+              }
+              _warmUpSsgiHistoryColor = texture;
+            } else {
+              _ssgiHistoryColor = texture;
+            }
+          },
+        ),
+      );
+      if (!_inWarmUp) {
+        _ssgiHistoryViewProjection = camera.getViewTransform(pixelSize);
+      }
+    }
+    if (captureLinearColor) {
+      graph.addPass(SceneColorBlitPass(output: outputColor));
+      graph.execute(
+        transientsBuffer: transientsBuffer,
+        texturePool: pool,
+        observer: capturer,
+        stats: viewStats,
+      );
+      _finishViewStats(viewStats, viewWatch);
+      return;
+    }
     // Screen-space reflections refine the lit HDR color in place, before
     // bloom and tone mapping, so reflected highlights bloom and tone-map
     // with the rest of the image.
@@ -1482,9 +4712,7 @@ base class Scene implements SceneGraph {
         SsrPass(
           dimensions: pixelSize,
           settings: screenSpaceReflections,
-          fovRadiansY: perspectiveCamera.fovRadiansY,
-          near: perspectiveCamera.near,
-          far: perspectiveCamera.far,
+          projection: projection,
         ),
       );
     }
@@ -1492,7 +4720,7 @@ base class Scene implements SceneGraph {
     final beforeTonemap = <PostEffect>[];
     final afterTonemap = <PostEffect>[];
     for (final effect in postProcess.customEffects) {
-      if (!effect.enabled) {
+      if (!effect.enabled || debugActive) {
         continue;
       }
       if (effect.insertion == PostInsertion.beforeTonemap) {
@@ -1504,8 +4732,6 @@ base class Scene implements SceneGraph {
 
     final width = pixelSize.width.toInt();
     final height = pixelSize.height.toInt();
-    final postTime =
-        DateTime.now().millisecondsSinceEpoch.remainder(100000) / 1000.0;
 
     // Volumetric god rays, in HDR right after the scene (and reflections), so
     // the in-scattered light tone-maps with the rest of the frame. Built on the
@@ -1532,6 +4758,20 @@ base class Scene implements SceneGraph {
       );
     }
 
+    if (patchTranslucentDepth) {
+      graph.addPass(
+        TranslucentDepthPatchPass(
+          camera: camera,
+          renderScene: renderScene,
+          cameraForward: camera.forward,
+          layerMask: view.layerMask,
+          cullingPlanes: view.cullingPlanes,
+          cullingFrustum: cullingFrustum,
+          primaryView: viewIndex >= 0,
+        ),
+      );
+    }
+
     // Custom HDR passes right after the scene is drawn.
     _addHdrCustomPasses(
       graph,
@@ -1547,14 +4787,14 @@ base class Scene implements SceneGraph {
 
     // Depth of field on the linear HDR scene color, before the custom
     // effects and bloom so both act on the defocused image (bokeh highlights
-    // still bloom). Needs the perspective camera's FOV for the thin-lens
-    // math and the prepass depth (forced via customInputs above).
-    if (depthOfField.enabled && perspectiveCamera != null) {
+    // still bloom). Needs the projection for the circle-of-confusion scale and
+    // camera depth.
+    if (wantDof && projectionValid) {
       graph.addPass(
         DofPass(
           settings: depthOfField,
           dimensions: pixelSize,
-          fovRadiansY: perspectiveCamera.fovRadiansY,
+          projection: projection,
         ),
       );
     }
@@ -1583,11 +4823,44 @@ base class Scene implements SceneGraph {
       );
     }
 
+    // Temporal anti-aliasing resolve on the linear HDR scene color, before
+    // auto exposure and bloom so the resolved image is what blooms and tone-maps.
+    if (enableTaa) {
+      final unjitteredViewProj = camera.getViewTransform(pixelSize);
+      final prevViewProj =
+          taaState!.previousViewTransform ?? unjitteredViewProj;
+      final cameraForward = camera.forward;
+      final cameraRight = camera.up.cross(cameraForward)..normalize();
+      final cameraUp = cameraForward.cross(cameraRight)..normalize();
+      final viewToWorld = Matrix4.identity();
+      viewToWorld.setColumns(
+        Vector4(cameraRight.x, cameraRight.y, cameraRight.z, 0.0),
+        Vector4(cameraUp.x, cameraUp.y, cameraUp.z, 0.0),
+        Vector4(cameraForward.x, cameraForward.y, cameraForward.z, 0.0),
+        Vector4(camera.position.x, camera.position.y, camera.position.z, 1.0),
+      );
+      final currentToPrev = prevViewProj * viewToWorld;
+
+      graph.addPass(
+        TaaPass(
+          dimensions: pixelSize,
+          settings: temporalAntiAliasing,
+          state: taaState,
+          currentToPreviousViewProjection: currentToPrev,
+          cameraPosition: camera.position,
+          projection: projection,
+          currentJitterNdc: currentJitterNdc,
+          previousJitterNdc: prevJitterNdc,
+        ),
+      );
+      taaState.previousViewTransform = unjitteredViewProj;
+    }
+
     // Auto exposure meters the HDR image the resolve will consume, after
     // depth of field and the custom effects republish the scene color and
     // before bloom (bloom feeds off the exposure-independent HDR color and
     // its own contribution should not drive the metering).
-    if (autoExposure.enabled) {
+    if (autoExposure.enabled && !debugActive) {
       graph.addPass(
         AutoExposurePass(
           settings: autoExposure,
@@ -1599,7 +4872,7 @@ base class Scene implements SceneGraph {
     }
 
     // Bloom runs in HDR before the resolve, which composites it back in.
-    if (postProcess.bloom.enabled) {
+    if (postProcess.bloom.enabled && !debugActive) {
       graph.addPass(
         BloomPass(dimensions: pixelSize, settings: postProcess.bloom),
       );
@@ -1631,9 +4904,36 @@ base class Scene implements SceneGraph {
         outputColor: output,
         exposure: exposure,
         toneMappingMode: toneMapping,
+        agxWhite: agxWhite,
+        agxContrast: agxContrast,
         postProcess: postProcess,
+        debugViewActive: debugFrame?.anyViewActive ?? false,
+        // A wipe between two views is debug output on both sides.
+        debugViewSplit: debugActive && debug.splitView?.isActive != true
+            ? (debug.split ?? -1.0)
+            : -1.0,
+        debugSkipsPost: debugActive,
       ),
     );
+
+    // Radial distortion pulses warp the composed image (including bloom)
+    // right after tone mapping, so FXAA cleans up the resampled edges
+    // afterward. Built on the custom-pass API, ahead of any user-added
+    // afterToneMapping passes.
+    if (wantScreenDistortion) {
+      displaySteps.add(
+        (output) => UserRenderGraphPass(
+          pass: _screenDistortionPass,
+          camera: camera,
+          dimensions: pixelSize,
+          destination: output,
+          renderScene: renderScene,
+          viewLayerMask: view.layerMask,
+          passIndex: 0,
+          time: postTime,
+        ),
+      );
+    }
 
     var userPassIndex = 0;
     for (final pass in _passesAt(RenderStage.afterToneMapping)) {
@@ -1652,14 +4952,29 @@ base class Scene implements SceneGraph {
       );
     }
 
-    // FXAA runs after the resolve so custom after-tone-mapping effects
+    // No MSAA this frame, so the display-referred layer is single-sampled and
+    // the display-chain anti-aliasing is the only thing that can smooth its
+    // silhouette; composite it before that rather than after.
+    if (displayReferredActive && !enableMsaa) {
+      displaySteps.add(
+        (output) => DisplayReferredCompositePass(output: output),
+      );
+    }
+
+    // FXAA/SMAA run after the resolve so custom after-tone-mapping effects
     // receive the anti-aliased image. The resolve applies film grain and
     // vignette first, so heavy grain is softened slightly here.
     // TODO(antialiasing): if that softening bothers anyone, move grain
-    // application after the FXAA pass.
+    // application after the anti-aliasing pass.
     if (enableFxaa) {
       displaySteps.add(
         (output) => FxaaPass(output: output, dimensions: pixelSize),
+      );
+    }
+    if (enableSmaa) {
+      displaySteps.add(
+        (output) =>
+            SmaaPass(output: output, dimensions: pixelSize, settings: smaa),
       );
     }
 
@@ -1673,6 +4988,16 @@ base class Scene implements SceneGraph {
           dimensions: pixelSize,
           time: postTime,
         ),
+      );
+    }
+
+    // Under MSAA the layer's silhouette is already multisampled, so the
+    // composite runs here, after anti-aliasing, and crisp UI is never
+    // resampled. Without MSAA it composites ahead of FXAA/SMAA instead (see
+    // above), since nothing else would smooth that silhouette.
+    if (displayReferredActive && enableMsaa) {
+      displaySteps.add(
+        (output) => DisplayReferredCompositePass(output: output),
       );
     }
 
@@ -1730,7 +5055,214 @@ base class Scene implements SceneGraph {
       graph.addPass(displaySteps[i](output));
     }
 
-    graph.execute(transientsBuffer: transientsBuffer, texturePool: pool);
+    graph.execute(
+      transientsBuffer: transientsBuffer,
+      texturePool: pool,
+      observer: capturer,
+      stats: viewStats,
+    );
+    _finishViewStats(viewStats, viewWatch);
+  }
+
+  // Closes a view's stats scope: its CPU time and its counter totals summed
+  // over the passes it ran.
+  static void _finishViewStats(RenderViewStats? stats, Stopwatch? watch) {
+    if (stats == null || watch == null) return;
+    watch.stop();
+    stats.cpuMicros = watch.elapsedMicroseconds;
+    final total = stats.counters;
+    for (final pass in stats.passes) {
+      final c = pass.counters;
+      total.draws += c.draws;
+      total.instances += c.instances;
+      total.vertices += c.vertices;
+      total.submitted += c.submitted;
+      total.culled += c.culled;
+      total.layerMasked += c.layerMasked;
+      total.pipelineRejected += c.pipelineRejected;
+      total.pipelineBinds += c.pipelineBinds;
+      total.pipelineBuilds += c.pipelineBuilds;
+      total.batches += c.batches;
+      total.batchedItems += c.batchedItems;
+    }
+  }
+
+  // Places the irradiance volume for this frame, adds the scatter, blend, and
+  // filter passes, and returns what the lit draws bind. Returns null when the
+  // field could not be built (no atlas yet, or no scene color to scatter).
+  IrradianceFieldBinding? _addIrradianceFieldPasses({
+    required RenderGraph graph,
+    required Camera camera,
+    required ui.Size pixelSize,
+    required Vector3 cameraForward,
+    required Vector3 cameraRight,
+    required Vector3 cameraUp,
+    required ProjectionParams projection,
+    required EnvironmentMap environmentMap,
+  }) {
+    final settings = globalIllumination;
+    final (center, extents, resolution) = _planIrradianceVolume(
+      settings,
+      camera,
+    );
+    if (!_irradianceField.update(
+      settings: settings,
+      center: center,
+      extents: extents,
+      resolution: resolution,
+    )) {
+      return null;
+    }
+
+    // An inspect-style viewer can hold the field static while the camera
+    // moves and let it resume once the camera rests, which is near-lossless
+    // there and takes the whole per-frame cost to zero.
+    final cameraMoved =
+        _irradianceCameraPosition == null ||
+        (_irradianceCameraPosition! - camera.position).length2 > 1e-8 ||
+        (_irradianceCameraForward! - cameraForward).length2 > 1e-10;
+    _irradianceCameraPosition = camera.position.clone();
+    _irradianceCameraForward = cameraForward.clone();
+    final solve =
+        !settings.bakeOnly && !(settings.updateWhenIdleOnly && cameraMoved);
+
+    if (solve) {
+      final shStrip = _crossfadeEnvironment == null || _crossfadeBlend <= 0.0
+          ? environmentMap.diffuseShTexture
+          : null;
+      graph.addPass(
+        IrradianceInjectPass(
+          state: _irradianceField,
+          settings: settings,
+          dimensions: pixelSize,
+          cameraPosition: camera.position,
+          cameraRight: cameraRight,
+          cameraUp: cameraUp,
+          cameraForward: cameraForward,
+          projection: projection,
+          sceneRadiance: _ssgiHistoryColor,
+        ),
+      );
+      graph.addPass(
+        IrradianceBlendPass(
+          state: _irradianceField,
+          settings: settings,
+          // The blend's fallback content is the environment, so a cross-fade
+          // needs the composited pair. The scene pass builds that composite,
+          // which runs later, so a cross-fading frame falls back to the
+          // primary until it settles.
+          // TODO(gi-crossfade): hoist the coefficient composite ahead of the
+          // field so a cross-fade feeds the fallback exactly.
+          shStrip: shStrip ?? environmentMap.diffuseShTexture,
+          environmentTransform: environmentTransform,
+          environmentBlend: 0.0,
+          environmentIntensity: environmentIntensity,
+        ),
+      );
+      graph.addPass(
+        IrradianceFilterPass(
+          state: _irradianceField,
+          settings: settings,
+          shStrip: shStrip ?? environmentMap.diffuseShTexture,
+        ),
+      );
+    }
+
+    final atlas = _irradianceField.sampledAtlas;
+    if (atlas == null) return null;
+    return IrradianceFieldBinding(
+      atlas: atlas,
+      layout: _irradianceField.layout!,
+      placement: _irradianceField.placement!,
+      intensity: settings.intensity,
+      shadowBias: settings.shadowBias,
+      visibility: settings.visibility.clamp(0.0, 1.0),
+      visibilityBias: settings.visibilityBias,
+    );
+  }
+
+  Vector3? _irradianceCameraPosition;
+  Vector3? _irradianceCameraForward;
+  IrradianceVolumeComponent? _activeIrradianceVolume;
+
+  // Where the irradiance volume sits this frame, as a center and a full size.
+  (Vector3, Vector3, Vector3) _planIrradianceVolume(
+    GlobalIlluminationSettings settings,
+    Camera camera,
+  ) {
+    switch (settings.volumeMode) {
+      case IrradianceVolumeMode.followCamera:
+        return (
+          camera.position.clone(),
+          settings.extents.clone(),
+          settings.resolution,
+        );
+      case IrradianceVolumeMode.component:
+        // Exactly one volume is active per frame. Among those containing the
+        // camera the highest priority wins; with none containing it the
+        // highest-priority volume overall keeps the field somewhere sane
+        // rather than snapping it to the camera.
+        IrradianceVolumeComponent? chosen;
+        var chosenContains = false;
+        for (final volume in renderScene.irradianceVolumeComponents) {
+          final contains = volume.contains(camera.position);
+          if (chosen != null) {
+            if (chosenContains && !contains) continue;
+            if (contains == chosenContains &&
+                volume.priority <= chosen.priority) {
+              continue;
+            }
+          }
+          chosen = volume;
+          chosenContains = contains;
+        }
+        if (chosen != null) {
+          if (!identical(chosen, _activeIrradianceVolume) ||
+              chosen.consumeInvalidation()) {
+            _activeIrradianceVolume = chosen;
+            _irradianceField.invalidate();
+          }
+          return (chosen.worldCenter, chosen.extents * 2.0, chosen.resolution);
+        }
+        _activeIrradianceVolume = null;
+        return (
+          camera.position.clone(),
+          settings.extents.clone(),
+          settings.resolution,
+        );
+      case IrradianceVolumeMode.fitScene:
+        Vector3? low;
+        Vector3? high;
+        for (final item in renderScene.items) {
+          final bounds = item.worldBounds;
+          if (bounds == null || !item.visible) continue;
+          if (low == null) {
+            low = bounds.min.clone();
+            high = bounds.max.clone();
+            continue;
+          }
+          Vector3.min(low, bounds.min, low);
+          Vector3.max(high!, bounds.max, high);
+        }
+        if (low == null || high == null) {
+          return (
+            camera.position.clone(),
+            settings.extents.clone(),
+            settings.resolution,
+          );
+        }
+        // Pad by a probe spacing so surfaces on the bounds are inside the
+        // cage rather than on its outermost plane.
+        final size = (high - low)
+          ..add(
+            Vector3(
+              (high.x - low.x) / math.max(2.0, settings.resolution.x),
+              (high.y - low.y) / math.max(2.0, settings.resolution.y),
+              (high.z - low.z) / math.max(2.0, settings.resolution.z),
+            ),
+          );
+        return ((low + high)..scale(0.5), size, settings.resolution);
+    }
   }
 
   // Inserts the enabled custom HDR passes registered for [stage], each
@@ -1772,4 +5304,53 @@ base class Scene implements SceneGraph {
       i++;
     }
   }
+}
+
+// Cross-frame GPU resources for one planar reflection group: the persistent
+// capture target mirror surfaces sample and the transient pool the capture
+// renders through (its own, so capture attachments never collide with a
+// view's same-sized transients).
+class _PlanarCaptureResources {
+  final TransientTexturePool pool = TransientTexturePool();
+  gpu.Texture? _texture;
+  int _width = 0;
+  int _height = 0;
+
+  // The group's capture target at the requested size, reallocated when the
+  // size changes (the old texture is released to finalizers; any in-flight
+  // frame object keeps it alive until sampled).
+  gpu.Texture acquire(int width, int height) {
+    var texture = _texture;
+    if (texture == null || _width != width || _height != height) {
+      texture = gpu.gpuContext.createTexture(
+        gpu.StorageMode.devicePrivate,
+        width,
+        height,
+        format: gpu.PixelFormat.r16g16b16a16Float,
+        enableRenderTargetUsage: true,
+        enableShaderReadUsage: true,
+      );
+      _texture = texture;
+      _width = width;
+      _height = height;
+      pool.clear();
+    }
+    return texture;
+  }
+}
+
+class _RepaintRequest extends ChangeNotifier {
+  void notify() => notifyListeners();
+}
+
+/// Fires [scene]'s [Scene.repaintRequested] signal in widget tests.
+@visibleForTesting
+void notifySceneRepaintForTesting(Scene scene) =>
+    scene._repaintRequested.notify();
+
+// One view's near-plane fit across frames: the plane it rasterized with (for
+// hysteresis) and its last fit (for the advisory).
+class _NearFitState {
+  double? fitted;
+  NearPlaneFit? last;
 }

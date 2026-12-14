@@ -316,7 +316,13 @@ class LightNode extends SceneNode {
     }
     var component = raw.getComponent<fs.DirectionalLightComponent>();
     if (component == null) {
-      component = fs.DirectionalLightComponent(fs.DirectionalLight());
+      // flutter_scene 0.21+ ignores DirectionalLight.direction on authored
+      // components and aims nodes along local +Z by default; `aimed` keeps
+      // honoring the engine's LightNode.direction API.
+      component = fs.DirectionalLightComponent.aimed(
+        fs.DirectionalLight(),
+        _direction,
+      );
       raw.addComponent(component);
     }
     _applyShadowToComponent(component);
@@ -335,9 +341,20 @@ class LightNode extends SceneNode {
 
   void _applyShadowToComponent([fs.DirectionalLightComponent? component]) {
     if (_isPoint) return;
-    final target =
+    var target =
         component ?? engine.raw.getComponent<fs.DirectionalLightComponent>();
     if (target == null) return;
+    final aimed = target.localDirection;
+    if (aimed != null && (aimed - _direction).length2 > 1e-12) {
+      // aimed keeps a fixed local direction; rebuild the component when the
+      // engine's LightNode.direction changes.
+      engine.raw.removeComponent(target);
+      target = fs.DirectionalLightComponent.aimed(
+        fs.DirectionalLight(),
+        _direction,
+      );
+      engine.raw.addComponent(target);
+    }
     target.light
       ..direction = _direction
       ..color = _linearColor

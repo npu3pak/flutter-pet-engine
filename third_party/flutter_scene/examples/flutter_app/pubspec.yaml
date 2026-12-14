@@ -10,10 +10,18 @@ environment:
   sdk: ^3.10.0
 
 dependencies:
+  data_assets: ^0.20.0
   flutter:
     sdk: flutter
   flutter_gpu_shaders: ^0.5.1
-  flutter_scene: ^0.20.0
+  flutter_scene: ^0.24.0
+  # Multiplayer example.
+  dashwire: ^0.1.0
+  dashwire_replication: ^0.2.1
+  flutter_scene_net: ^0.2.0
+  flutter_scene_input: ^0.1.0-dev
+  # The physics contract, used headlessly by the multiplayer arena sim.
+  scene: ^0.4.0
   # Native Rapier physics backend, used by the Physics example. Pulls
   # in a Rust build hook, so building this app now requires cargo.
   flutter_scene_rapier:
@@ -31,6 +39,10 @@ dependencies:
   archive: ^4.0.0
   path_provider: ^2.1.0
   vector_math: ^2.1.4
+  web: ^1.1.1
+  video_player: ^2.13.0
+  camera: ^0.12.0+2
+  video_player_platform_interface: ^6.9.0
 
 dev_dependencies:
   flutter_lints: ^5.0.0
@@ -42,16 +54,26 @@ flutter:
 
   assets:
     - assets/little_paris_eiffel_tower.png
+    # Looping test pattern for the External Texture example.
+    - assets/testsrc.mp4
     # Generated test tones for the Audio example.
     - assets/sounds/
-    # Imported scenes are registered as DataAssets by buildScenes (loaded via
-    # loadScene); no pubspec entry is needed. Requires Dart data assets
-    # (flutter config --enable-dart-data-assets).
     # Source .glb files for the runtime importer demo.
     - assets_src/
-    # Custom shader bundle for the raw-ShaderMaterial toon example.
-    - build/shaderbundles/example.shaderbundle
-    # .fmat custom-material bundle and its parameter sidecar, for the
-    # "Toon (.fmat)" example (built by buildMaterials in hook/build.dart).
-    - build/shaderbundles/materials.shaderbundle
-    - build/shaderbundles/materials.fmat.json
+    # Everything hook/build.dart generates (scenes, textures, materials, shader
+    # bundles), loaded by source path. Added by `dart run flutter_scene:init`.
+    - flutter_scene_generated/
+    - path: flutter_scene_generated/metal_ios/
+      platforms:
+        - ios
+    - path: flutter_scene_generated/metal_desktop/
+      platforms:
+        - macos
+    - path: flutter_scene_generated/opengl_es_vulkan/
+      platforms:
+        - android
+        - linux
+        - windows
+    - path: flutter_scene_generated/opengl_es/
+      platforms:
+        - web

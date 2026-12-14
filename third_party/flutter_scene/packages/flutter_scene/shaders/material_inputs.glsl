@@ -4,10 +4,35 @@
 // lighting" contract: a material populates these fields and the shared
 // framework owns the BRDF, IBL, shadows, and output encoding.
 //
-// This file declares only the struct and its helpers and has no dependencies.
+// This file depends on the accessors from material_varyings.glsl.
 // material_lighting.glsl (which consumes a MaterialInputs) additionally
-// requires the FragInfo block, the standard world-space varyings, the IBL
-// samplers, and pbr.glsl / texture.glsl to be declared before it is included.
+// requires the FragInfo block, the IBL samplers, and pbr.glsl/texture.glsl to
+// be declared before it is included.
+
+// Applies offset/scale plus a cosine/sine rotation pair to texture coordinates.
+// The rotation turns UVs counter-clockwise, as KHR_texture_transform's prose
+// and example specify (its GLSL snippet, read column-major, has the opposite
+// sign).
+highp vec2 ApplyMaterialUvTransform(highp vec2 uv, highp vec4 transform,
+                                    vec2 rotation) {
+  highp vec2 scaled = uv * transform.zw;
+  return transform.xy +
+         vec2(rotation.x * scaled.x + rotation.y * scaled.y,
+              -rotation.y * scaled.x + rotation.x * scaled.y);
+}
+
+// Applies a texture transform whose rotation is stored as an angle.
+highp vec2 ApplyMaterialUvTransform(highp vec2 uv, highp vec4 transform,
+                                    float rotation) {
+  return ApplyMaterialUvTransform(
+      uv, transform, vec2(cos(rotation), sin(rotation)));
+}
+
+// Selects the packed UV channel and applies its texture transform.
+highp vec2 MaterialTextureUv(highp vec4 transform, highp vec4 rotation) {
+  highp vec2 uv = GetUV(int(rotation.z + 0.5));
+  return ApplyMaterialUvTransform(uv, transform, rotation.xy);
+}
 
 struct MaterialInputs {
   // Linear-space base color in rgb; straight (non-premultiplied) alpha in a.
@@ -26,6 +51,31 @@ struct MaterialInputs {
   float specular;
   // Ambient occlusion in [0, 1]: 1 unoccluded.
   float occlusion;
+  // A value the material wants to inspect. Never shaded; shown raw by the
+  // `custom` surface debug channel (see material_debug.glsl).
+  vec3 debug;
+#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+  // Advanced physical fields. These exist only in physical shader variants,
+  // so standard/unlit materials keep their original interface and cost.
+  vec3 specular_color;
+  float specular_weight;
+  float ior;
+  float clearcoat;
+  float clearcoat_roughness;
+  vec3 clearcoat_normal;
+  vec3 sheen_color;
+  float sheen_roughness;
+  float transmission;
+  vec3 transmission_color;
+  float diffuse_transmission;
+  vec3 diffuse_transmission_color;
+  float anisotropy;
+  vec2 anisotropy_direction;
+  highp vec2 anisotropy_uv;
+  float iridescence;
+  float iridescence_ior;
+  float iridescence_thickness;
+#endif
 };
 
 // A MaterialInputs with neutral defaults. A Surface() function that leaves a
@@ -41,6 +91,27 @@ MaterialInputs InitMaterialInputs() {
   material.roughness = 1.0;
   material.specular = 1.0;
   material.occlusion = 1.0;
+  material.debug = vec3(0.0);
+#ifdef FLUTTER_SCENE_PHYSICAL_MATERIAL
+  material.specular_color = vec3(1.0);
+  material.specular_weight = 1.0;
+  material.ior = 1.5;
+  material.clearcoat = 0.0;
+  material.clearcoat_roughness = 0.0;
+  material.clearcoat_normal = material.normal;
+  material.sheen_color = vec3(0.0);
+  material.sheen_roughness = 0.0;
+  material.transmission = 0.0;
+  material.transmission_color = vec3(0.0);
+  material.diffuse_transmission = 0.0;
+  material.diffuse_transmission_color = vec3(1.0);
+  material.anisotropy = 0.0;
+  material.anisotropy_direction = vec2(1.0, 0.0);
+  material.anisotropy_uv = GetUV0();
+  material.iridescence = 0.0;
+  material.iridescence_ior = 1.3;
+  material.iridescence_thickness = 0.0;
+#endif
   return material;
 }
 

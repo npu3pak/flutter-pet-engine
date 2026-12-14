@@ -15,7 +15,9 @@ import 'package:vector_math/vector_math.dart';
 import 'change.dart';
 import 'clone.dart';
 import 'command.dart';
+import 'app_commands.dart';
 import 'params.dart';
+import 'view_commands.dart';
 
 // ---------------------------------------------------------------------------
 // Shared helpers.
@@ -281,6 +283,42 @@ final setNodeVisible = CommandEntry(
   },
 );
 
+const _shadowCastingModes = ['off', 'on', 'doubleSided', 'shadowsOnly'];
+
+final setNodeShadowCasting = CommandEntry(
+  name: 'setNodeShadowCasting',
+  doc:
+      'Set a node\'s shadow casting mode: off, on, doubleSided, or '
+      'shadowsOnly (casts while staying out of the color image).',
+  category: 'Node',
+  paramSchema: const [
+    ParamSpec(name: 'nodeId', type: ParamType.nodeRef, label: 'Node'),
+    ParamSpec(name: 'mode', type: ParamType.string, label: 'Shadow casting'),
+  ],
+  execute: (ctx, params) {
+    final id = requireNodeId(params, 'nodeId');
+    final node = _requireNode(ctx, id);
+    final mode = requireString(params, 'mode');
+    if (!_shadowCastingModes.contains(mode)) {
+      throw CommandException(
+        'Unknown shadow casting mode "$mode"; expected one of '
+        '${_shadowCastingModes.join(', ')}.',
+      );
+    }
+    return Transaction(
+      name: 'Set shadow casting',
+      records: [
+        ChangeRecord(
+          targetId: id,
+          slot: ChangeSlot.shadowCastingMode,
+          oldValue: StringChange(node.shadowCastingMode),
+          newValue: StringChange(mode),
+        ),
+      ],
+    );
+  },
+);
+
 final setNodeLayers = CommandEntry(
   name: 'setNodeLayers',
   doc: 'Set a node\'s render-layer bitmask.',
@@ -511,6 +549,92 @@ final reparentNode = CommandEntry(
   },
 );
 
+/// Moves several nodes into one container as a single undoable edit (a
+/// multi-selection drag in the outliner). Ids nested under another moved id
+/// and ids whose subtree contains the destination are skipped.
+final reparentNodes = CommandEntry(
+  name: 'reparentNodes',
+  doc:
+      'Move several nodes under a new parent (or the root list) at once, '
+      'optionally at a specific index.',
+  category: 'Node',
+  paramSchema: const [
+    ParamSpec(name: 'nodeIds', type: ParamType.nodeRefList, label: 'Nodes'),
+    ParamSpec(
+      name: 'newParentId',
+      type: ParamType.nodeRef,
+      label: 'New parent',
+      required: false,
+    ),
+    ParamSpec(
+      name: 'index',
+      type: ParamType.integer,
+      label: 'Index',
+      required: false,
+    ),
+    ParamSpec(
+      name: 'keepWorldTransform',
+      type: ParamType.boolean,
+      label: 'Keep world transform',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    final doc = ctx.document;
+    final newParent = optionalNodeId(params, 'newParentId');
+    if (newParent != null) _requireNode(ctx, newParent);
+    final index = optionalInt(params, 'index');
+    final keepWorld = params['keepWorldTransform'] != false;
+    final moved = [
+      for (final id in _topLevel(doc, requireNodeIdList(params, 'nodeIds')))
+        if (newParent == null || !_subtree(doc, id).contains(newParent)) id,
+    ];
+    if (moved.isEmpty) {
+      return Transaction(name: 'Reparent nodes', records: _empty);
+    }
+    final oldParents = {for (final id in moved) id: _parentOf(doc, id)};
+    // Build every touched container's final list once, so one record per
+    // container carries all removals and the grouped insertion together.
+    final lists = <LocalId?, List<LocalId>>{};
+    List<LocalId> listFor(LocalId? parent) =>
+        lists.putIfAbsent(parent, () => List.of(_containerOf(doc, parent)));
+    for (final id in moved) {
+      listFor(oldParents[id]).remove(id);
+    }
+    final destination = listFor(newParent);
+    final at = index == null
+        ? destination.length
+        : index.clamp(0, destination.length);
+    destination.insertAll(at, moved);
+    final records = <ChangeRecord>[];
+    for (final entry in lists.entries) {
+      final old = List.of(_containerOf(doc, entry.key));
+      if (_sameOrder(old, entry.value)) continue;
+      records.add(_containerRecord(doc, entry.key, old, entry.value));
+    }
+    if (keepWorld) {
+      for (final id in moved) {
+        if (oldParents[id] == newParent) continue;
+        final node = doc.nodes[id]!;
+        records.add(
+          ChangeRecord(
+            targetId: id,
+            slot: ChangeSlot.transform,
+            oldValue: TransformChange(node.transform),
+            newValue: TransformChange(
+              _worldPreservingLocal(doc, id, newParent),
+            ),
+          ),
+        );
+      }
+    }
+    return Transaction(
+      name: moved.length == 1 ? 'Reparent node' : 'Reparent nodes',
+      records: records,
+    );
+  },
+);
+
 /// Clones one or more node subtrees in place. Each top-level node in [nodeIds]
 /// is deep-copied with fresh ids and inserted right after the original among
 /// its siblings; nodes nested under another selected node are skipped.
@@ -695,7 +819,11 @@ final addComponent = CommandEntry(
     final type = requireString(params, 'componentType');
     final component = ComponentSpec(
       type,
-      properties: optionalPropertyMap(params, 'properties'),
+      properties: optionalPropertyMap(
+        params,
+        'properties',
+        schema: ctx.componentSchema?.call(type),
+      ),
     );
     return Transaction(
       name: 'Add component ($type)',
@@ -762,7 +890,11 @@ final setComponentProperties = CommandEntry(
       type,
       properties: {
         ...existing.properties,
-        ...optionalPropertyMap(params, 'properties'),
+        ...optionalPropertyMap(
+          params,
+          'properties',
+          schema: ctx.componentSchema?.call(type),
+        ),
       },
     );
     return Transaction(
@@ -809,6 +941,211 @@ final createCuboidGeometry = CommandEntry(
     );
     return Transaction(
       name: 'Create cuboid',
+      records: [_addResourceRecord(resource)],
+    );
+  },
+);
+
+/// The vertex-buffer layouts the renderer realizes, current spellings first.
+///
+/// The authority is the engine's interleaved layout adapter; a payload naming
+/// anything else fails when the geometry is realized, which is a long way
+/// from where the mistake was made.
+const Set<String> _vertexLayouts = {
+  'unskinned_soa_uv1_tangent',
+  'unskinned_uv1_tangent',
+  'skinned_uv1_tangent',
+  'unskinned_soa',
+  'skinned',
+  'unskinned',
+};
+
+/// The index formats the renderer reads, and their element sizes.
+const Map<String, int> _indexFormats = {'uint16': 2, 'uint32': 4};
+
+/// The topologies [GeometryResource.topology] documents.
+const Set<String> _topologies = {
+  'triangle',
+  'triangleStrip',
+  'line',
+  'lineStrip',
+  'point',
+};
+
+/// Puts bytes into the document's payload pool.
+///
+/// The counterpart to the `readPayload` query, and the only way a caller that
+/// is not the engine can produce mesh or image data. Pair it with
+/// [createMeshGeometry] to build a geometry the engine never authored.
+final createPayload = CommandEntry(
+  name: 'createPayload',
+  doc:
+      'Create a payload chunk from base64 bytes. encoding is one of '
+      'vertexBuffer, indexBuffer, image, matrices, floats, bytes. A '
+      'vertexBuffer needs a known layout and an indexBuffer needs a uint16 or '
+      'uint32 format. Returns the new payload id under "created".',
+  category: 'Resource',
+  paramSchema: const [
+    ParamSpec(name: 'bytes', type: ParamType.bytes, label: 'Bytes'),
+    ParamSpec(
+      name: 'encoding',
+      type: ParamType.string,
+      label: 'Encoding',
+      description: 'How the bytes are interpreted',
+    ),
+    ParamSpec(
+      name: 'layout',
+      type: ParamType.string,
+      label: 'Vertex layout',
+      description: 'For vertexBuffer, the vertex layout name',
+      required: false,
+    ),
+    ParamSpec(
+      name: 'format',
+      type: ParamType.string,
+      label: 'Format',
+      description: 'For indexBuffer (uint16/uint32) or image (rgba8)',
+      required: false,
+    ),
+    ParamSpec(
+      name: 'width',
+      type: ParamType.integer,
+      label: 'Width',
+      required: false,
+    ),
+    ParamSpec(
+      name: 'height',
+      type: ParamType.integer,
+      label: 'Height',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    final bytes = requireBytes(params, 'bytes');
+    final encodingName = requireString(params, 'encoding');
+    final encoding = PayloadEncoding.values
+        .where((e) => e.name == encodingName)
+        .firstOrNull;
+    if (encoding == null) {
+      throw CommandException(
+        'Unknown encoding "$encodingName"; use one of '
+        '${PayloadEncoding.values.map((e) => e.name).join(', ')}',
+      );
+    }
+    final layout = optionalString(params, 'layout');
+    final format = optionalString(params, 'format');
+    // Checked here rather than at realize time, since a malformed payload
+    // that reaches the history is a malformed document the user has to undo.
+    if (encoding == PayloadEncoding.vertexBuffer) {
+      if (layout == null || !_vertexLayouts.contains(layout)) {
+        throw CommandException(
+          'A vertexBuffer payload needs a known "layout"; use one of '
+          '${_vertexLayouts.join(', ')}',
+        );
+      }
+    }
+    if (encoding == PayloadEncoding.indexBuffer) {
+      final elementBytes = _indexFormats[format];
+      if (elementBytes == null) {
+        throw CommandException(
+          'An indexBuffer payload needs "format" to be '
+          '${_indexFormats.keys.join(' or ')}',
+        );
+      }
+      if (bytes.lengthInBytes % elementBytes != 0) {
+        throw CommandException(
+          '${bytes.lengthInBytes} bytes is not a whole number of $format '
+          'indices',
+        );
+      }
+    }
+    final payload = PayloadSpec(
+      ctx.document.newId(),
+      encoding: encoding,
+      layout: layout,
+      format: format,
+      width: optionalInt(params, 'width'),
+      height: optionalInt(params, 'height'),
+      length: bytes.lengthInBytes,
+      bytes: bytes,
+    );
+    return Transaction(
+      name: 'Create payload',
+      records: [
+        ChangeRecord(
+          targetId: payload.id,
+          slot: ChangeSlot.poolPayload,
+          oldValue: const PayloadChange(null),
+          newValue: PayloadChange(payload),
+        ),
+      ],
+    );
+  },
+);
+
+/// Creates a geometry resource over payloads the caller already made, which
+/// is how an out-of-tree mesh operation lands its result.
+final createMeshGeometry = CommandEntry(
+  name: 'createMeshGeometry',
+  doc:
+      'Create a geometry resource over an existing vertexBuffer payload, and '
+      'optionally an indexBuffer payload. Use createPayload to make them '
+      'first, naming each one with "as" so this call can reference it. '
+      'topology defaults to triangle.',
+  category: 'Resource',
+  paramSchema: const [
+    ParamSpec(
+      name: 'vertices',
+      type: ParamType.resourceRef,
+      label: 'Vertex payload',
+    ),
+    ParamSpec(
+      name: 'indices',
+      type: ParamType.resourceRef,
+      label: 'Index payload',
+      required: false,
+    ),
+    ParamSpec(
+      name: 'topology',
+      type: ParamType.string,
+      label: 'Topology',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    LocalId payload(String key, PayloadEncoding expected) {
+      final id = requireResourceId(params, key);
+      final spec = ctx.document.payloads[id];
+      if (spec == null) {
+        throw CommandException('No payload "${id.toToken()}" to use as $key');
+      }
+      // A geometry that names an image chunk as its vertices realizes into
+      // garbage, so the roles are checked rather than assumed.
+      if (spec.encoding != expected) {
+        throw CommandException(
+          '"$key" needs a ${expected.name} payload, but '
+          '"${id.toToken()}" is ${spec.encoding.name}',
+        );
+      }
+      return id;
+    }
+
+    final topology = optionalString(params, 'topology') ?? 'triangle';
+    if (!_topologies.contains(topology)) {
+      throw CommandException(
+        'Unknown topology "$topology"; use one of ${_topologies.join(', ')}',
+      );
+    }
+    final resource = GeometryResource(
+      ctx.document.newId(),
+      vertices: payload('vertices', PayloadEncoding.vertexBuffer),
+      indices: params['indices'] == null
+          ? null
+          : payload('indices', PayloadEncoding.indexBuffer),
+      topology: topology,
+    );
+    return Transaction(
+      name: 'Create mesh geometry',
       records: [_addResourceRecord(resource)],
     );
   },
@@ -1007,6 +1344,106 @@ final setMaterialProperties = CommandEntry(
   },
 );
 
+final setMaterialType = CommandEntry(
+  name: 'setMaterialType',
+  doc:
+      'Change a material resource type in place, resetting its parameters. '
+      'Pass an fmat source asset when type is "fmat".',
+  category: 'Resource',
+  paramSchema: const [
+    ParamSpec(
+      name: 'materialId',
+      type: ParamType.resourceRef,
+      label: 'Material',
+    ),
+    ParamSpec(name: 'type', type: ParamType.string, label: 'Type'),
+    ParamSpec(
+      name: 'asset',
+      type: ParamType.assetRef,
+      label: 'Asset (.fmat)',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    final id = requireResourceId(params, 'materialId');
+    final existing = ctx.document.resource(id);
+    if (existing is! MaterialResource) {
+      throw CommandException('Resource is not a material: ${id.toToken()}');
+    }
+    final type = requireString(params, 'type');
+    final assetKey = optionalString(params, 'asset');
+    if (type == 'fmat' && (assetKey == null || assetKey.isEmpty)) {
+      throw const CommandException(
+        'An fmat material needs an asset (the .fmat source path).',
+      );
+    }
+    // Parameters are type-specific, so a type change starts from the type's
+    // defaults rather than carrying stale keys.
+    final replaced = MaterialResource(
+      existing.id,
+      type: type,
+      name: existing.name,
+      asset: type == 'fmat' ? AssetRef(assetKey!) : null,
+    );
+    return Transaction(
+      name: 'Set material type',
+      records: [
+        ChangeRecord(
+          targetId: id,
+          slot: ChangeSlot.poolResource,
+          oldValue: ResourceChange(existing),
+          newValue: ResourceChange(replaced),
+        ),
+      ],
+    );
+  },
+);
+
+final clearMaterialProperty = CommandEntry(
+  name: 'clearMaterialProperty',
+  doc: 'Remove a single property (for example a texture slot) from a material.',
+  category: 'Resource',
+  paramSchema: const [
+    ParamSpec(
+      name: 'materialId',
+      type: ParamType.resourceRef,
+      label: 'Material',
+    ),
+    ParamSpec(name: 'key', type: ParamType.string, label: 'Property'),
+  ],
+  execute: (ctx, params) {
+    final id = requireResourceId(params, 'materialId');
+    final existing = ctx.document.resource(id);
+    if (existing is! MaterialResource) {
+      throw CommandException('Resource is not a material: ${id.toToken()}');
+    }
+    final key = requireString(params, 'key');
+    if (!existing.properties.containsKey(key)) {
+      return Transaction(name: 'Clear material property', records: _empty);
+    }
+    final next = Map<String, PropertyValue>.of(existing.properties)
+      ..remove(key);
+    final replaced = MaterialResource(
+      existing.id,
+      type: existing.type,
+      name: existing.name,
+      properties: next,
+      asset: existing.asset,
+    );
+    return Transaction(
+      name: 'Clear material property',
+      records: [
+        ChangeRecord(
+          targetId: id,
+          slot: ChangeSlot.poolResource,
+          oldValue: ResourceChange(existing),
+          newValue: ResourceChange(replaced),
+        ),
+      ],
+    );
+  },
+);
+
 final removeResource = CommandEntry(
   name: 'removeResource',
   doc: 'Remove a resource from the document.',
@@ -1046,9 +1483,6 @@ final removeResource = CommandEntry(
 // ---------------------------------------------------------------------------
 
 StageMetadata _copyStage(StageMetadata s) => StageMetadata(
-  upAxis: s.upAxis,
-  handedness: s.handedness,
-  unitsPerMeter: s.unitsPerMeter,
   antiAliasingMode: s.antiAliasingMode,
   renderScale: s.renderScale,
   filterQuality: s.filterQuality,
@@ -1115,10 +1549,45 @@ EnvironmentResource _copyEnvironmentResource(EnvironmentResource r) =>
       environmentIntensity: r.environmentIntensity,
       exposure: r.exposure,
       toneMapping: r.toneMapping,
+      agxWhite: r.agxWhite,
+      agxContrast: r.agxContrast,
+      environmentRotationY: r.environmentRotationY,
       radianceCubeSize: r.radianceCubeSize,
       skybox: r.skybox,
-      skyEnvironment: r.skyEnvironment,
+      skyEnvironment: r.skyEnvironment == null
+          ? null
+          : _copySkyEnvironment(r.skyEnvironment!),
+      effects: EnvironmentEffectsSpec.copy(r.effects),
+      overridesEffects: r.overridesEffects,
     );
+
+SkyEnvironmentSpec _copySkyEnvironment(SkyEnvironmentSpec s) =>
+    SkyEnvironmentSpec(
+      s.source,
+      refresh: s.refresh,
+      intervalSeconds: s.intervalSeconds,
+      faceResolution: s.faceResolution,
+      equirectWidth: s.equirectWidth,
+      sunLight: s.sunLight == null ? null : _copySunLight(s.sunLight!),
+    );
+
+SunLightSpec _copySunLight(SunLightSpec s) => SunLightSpec(
+  castsShadow: s.castsShadow,
+  intensityScale: s.intensityScale,
+  priority: s.priority,
+  cacheStaticShadows: s.cacheStaticShadows,
+  shadowSoftness: s.shadowSoftness,
+  shadowMaxDistance: s.shadowMaxDistance,
+  shadowCascadeCount: s.shadowCascadeCount,
+  shadowMapResolution: s.shadowMapResolution,
+  shadowDepthBias: s.shadowDepthBias,
+  shadowNormalBias: s.shadowNormalBias,
+  shadowFadeRange: s.shadowFadeRange,
+  shadowCascadeSplitLambda: s.shadowCascadeSplitLambda,
+  shadowAmbientStrength: s.shadowAmbientStrength,
+  shadowFilter: s.shadowFilter,
+  shadowCasterFaces: s.shadowCasterFaces,
+);
 
 EnvironmentResource _requireEnvironment(CommandContext ctx, LocalId id) {
   final existing = ctx.document.resource(id);
@@ -1154,9 +1623,550 @@ void _applyLookProperties(_LookView look, Map<String, PropertyValue> props) {
       'asset' => AssetEnvironment(
         AssetRef(_stageString(props['environmentAsset'], '')),
       ),
+      'constant' => ConstantEnvironment(switch (props['environmentColor']) {
+        Vec3Value(:final value) => value,
+        ColorValue(:final r, :final g, :final b) => Vector3(r, g, b),
+        _ => Vector3.all(0.1),
+      }),
       _ => const StudioEnvironment(),
     };
+  } else if (props['environmentColor'] case final value?) {
+    final color = switch (value) {
+      Vec3Value(:final value) => value,
+      ColorValue(:final r, :final g, :final b) => Vector3(r, g, b),
+      _ => null,
+    };
+    if (color != null && look.environment is ConstantEnvironment) {
+      look.environment = ConstantEnvironment(color);
+    }
   }
+  if (look case _EnvResourceLook(:final r)) {
+    if (props.containsKey('agxWhite')) {
+      r.agxWhite = _stageDouble(props['agxWhite'], r.agxWhite);
+    }
+    if (props.containsKey('agxContrast')) {
+      r.agxContrast = _stageDouble(props['agxContrast'], r.agxContrast);
+    }
+    if (props.containsKey('environmentRotationY')) {
+      r.environmentRotationY = _stageDouble(
+        props['environmentRotationY'],
+        r.environmentRotationY,
+      );
+    }
+    if (_applyEnvironmentEffects(r.effects, props)) {
+      r.overridesEffects = true;
+    }
+  }
+}
+
+bool _applyEnvironmentEffects(
+  EnvironmentEffectsSpec e,
+  Map<String, PropertyValue> props,
+) {
+  var changed = false;
+  void boolean(String key, void Function(bool) assign) {
+    if (props[key] case BoolValue(:final value)) {
+      changed = true;
+      assign(value);
+    }
+  }
+
+  void number(String key, double current, void Function(double) assign) {
+    if (props.containsKey(key)) {
+      changed = true;
+      assign(_stageDouble(props[key], current));
+    }
+  }
+
+  void integer(String key, int current, void Function(int) assign) {
+    if (!props.containsKey(key)) return;
+    changed = true;
+    assign(_stageInt(props[key]) ?? current);
+  }
+
+  void string(String key, String current, void Function(String) assign) {
+    if (props.containsKey(key)) {
+      changed = true;
+      assign(_stageString(props[key], current));
+    }
+  }
+
+  void vector(String key, Vector3 current, void Function(Vector3) assign) {
+    switch (props[key]) {
+      case Vec3Value(:final value):
+        changed = true;
+        assign(value.clone());
+      case ColorValue(:final r, :final g, :final b):
+        changed = true;
+        assign(Vector3(r, g, b));
+      default:
+        break;
+    }
+  }
+
+  boolean('colorGradingEnabled', (v) => e.colorGradingEnabled = v);
+  number('brightness', e.brightness, (v) => e.brightness = v);
+  number('contrast', e.contrast, (v) => e.contrast = v);
+  number('saturation', e.saturation, (v) => e.saturation = v);
+  number('temperature', e.temperature, (v) => e.temperature = v);
+  number('tint', e.tint, (v) => e.tint = v);
+  vector('lift', e.lift, (v) => e.lift = v);
+  vector('gamma', e.gamma, (v) => e.gamma = v);
+  vector('gain', e.gain, (v) => e.gain = v);
+  boolean('bloomEnabled', (v) => e.bloomEnabled = v);
+  number('bloomThreshold', e.bloomThreshold, (v) => e.bloomThreshold = v);
+  number('bloomIntensity', e.bloomIntensity, (v) => e.bloomIntensity = v);
+  number('bloomScatter', e.bloomScatter, (v) => e.bloomScatter = v);
+  boolean('lensFlareEnabled', (v) => e.lensFlareEnabled = v);
+  number(
+    'lensFlareIntensity',
+    e.lensFlareIntensity,
+    (v) => e.lensFlareIntensity = v,
+  );
+  number(
+    'lensFlareGhostCount',
+    e.lensFlareGhostCount.toDouble(),
+    (v) => e.lensFlareGhostCount = v.round(),
+  );
+  number(
+    'lensFlareGhostSpacing',
+    e.lensFlareGhostSpacing,
+    (v) => e.lensFlareGhostSpacing = v,
+  );
+  number(
+    'lensFlareHaloRadius',
+    e.lensFlareHaloRadius,
+    (v) => e.lensFlareHaloRadius = v,
+  );
+  number(
+    'lensFlareHaloIntensity',
+    e.lensFlareHaloIntensity,
+    (v) => e.lensFlareHaloIntensity = v,
+  );
+  number(
+    'lensFlareChromaticAberration',
+    e.lensFlareChromaticAberration,
+    (v) => e.lensFlareChromaticAberration = v,
+  );
+  boolean('vignetteEnabled', (v) => e.vignetteEnabled = v);
+  number(
+    'vignetteIntensity',
+    e.vignetteIntensity,
+    (v) => e.vignetteIntensity = v,
+  );
+  number('vignetteRadius', e.vignetteRadius, (v) => e.vignetteRadius = v);
+  number(
+    'vignetteSmoothness',
+    e.vignetteSmoothness,
+    (v) => e.vignetteSmoothness = v,
+  );
+  boolean(
+    'chromaticAberrationEnabled',
+    (v) => e.chromaticAberrationEnabled = v,
+  );
+  number(
+    'chromaticAberrationIntensity',
+    e.chromaticAberrationIntensity,
+    (v) => e.chromaticAberrationIntensity = v,
+  );
+  boolean('filmGrainEnabled', (v) => e.filmGrainEnabled = v);
+  number(
+    'filmGrainIntensity',
+    e.filmGrainIntensity,
+    (v) => e.filmGrainIntensity = v,
+  );
+  boolean('ambientOcclusionEnabled', (v) => e.ambientOcclusionEnabled = v);
+  number(
+    'ambientOcclusionRadius',
+    e.ambientOcclusionRadius,
+    (v) => e.ambientOcclusionRadius = v,
+  );
+  number(
+    'ambientOcclusionIntensity',
+    e.ambientOcclusionIntensity,
+    (v) => e.ambientOcclusionIntensity = v,
+  );
+  number(
+    'ambientOcclusionBias',
+    e.ambientOcclusionBias,
+    (v) => e.ambientOcclusionBias = v,
+  );
+  number(
+    'ambientOcclusionPower',
+    e.ambientOcclusionPower,
+    (v) => e.ambientOcclusionPower = v,
+  );
+  number(
+    'ambientOcclusionDetail',
+    e.ambientOcclusionDetail,
+    (v) => e.ambientOcclusionDetail = v,
+  );
+  number(
+    'ambientOcclusionHorizonAngle',
+    e.ambientOcclusionHorizonAngle,
+    (v) => e.ambientOcclusionHorizonAngle = v,
+  );
+  number(
+    'ambientOcclusionDirectLightAffect',
+    e.ambientOcclusionDirectLightAffect,
+    (v) => e.ambientOcclusionDirectLightAffect = v,
+  );
+  integer(
+    'ambientOcclusionSampleCount',
+    e.ambientOcclusionSampleCount,
+    (v) => e.ambientOcclusionSampleCount = v,
+  );
+  string(
+    'ambientOcclusionMethod',
+    e.ambientOcclusionMethod,
+    (v) => e.ambientOcclusionMethod = v,
+  );
+  number(
+    'ambientOcclusionMultiBounce',
+    e.ambientOcclusionMultiBounce,
+    (v) => e.ambientOcclusionMultiBounce = v,
+  );
+  integer(
+    'ambientOcclusionSliceCount',
+    e.ambientOcclusionSliceCount,
+    (v) => e.ambientOcclusionSliceCount = v,
+  );
+  integer(
+    'ambientOcclusionStepsPerSlice',
+    e.ambientOcclusionStepsPerSlice,
+    (v) => e.ambientOcclusionStepsPerSlice = v,
+  );
+  boolean(
+    'ambientOcclusionVisibilityBitmask',
+    (v) => e.ambientOcclusionVisibilityBitmask = v,
+  );
+  number(
+    'ambientOcclusionThickness',
+    e.ambientOcclusionThickness,
+    (v) => e.ambientOcclusionThickness = v,
+  );
+  number(
+    'ambientOcclusionThicknessHeuristic',
+    e.ambientOcclusionThicknessHeuristic,
+    (v) => e.ambientOcclusionThicknessHeuristic = v,
+  );
+  boolean(
+    'ambientOcclusionBentNormals',
+    (v) => e.ambientOcclusionBentNormals = v,
+  );
+  number(
+    'ambientOcclusionIndirectLight',
+    e.ambientOcclusionIndirectLight,
+    (v) => e.ambientOcclusionIndirectLight = v,
+  );
+  boolean(
+    'ambientOcclusionHalfResolution',
+    (v) => e.ambientOcclusionHalfResolution = v,
+  );
+  boolean(
+    'ambientOcclusionDepthMipChain',
+    (v) => e.ambientOcclusionDepthMipChain = v,
+  );
+  string(
+    'ambientOcclusionSpecularMode',
+    e.ambientOcclusionSpecularMode,
+    (v) => e.ambientOcclusionSpecularMode = v,
+  );
+  boolean(
+    'screenSpaceReflectionsEnabled',
+    (v) => e.screenSpaceReflectionsEnabled = v,
+  );
+  number(
+    'screenSpaceReflectionsIntensity',
+    e.screenSpaceReflectionsIntensity,
+    (v) => e.screenSpaceReflectionsIntensity = v,
+  );
+  number(
+    'screenSpaceReflectionsMaxDistance',
+    e.screenSpaceReflectionsMaxDistance,
+    (v) => e.screenSpaceReflectionsMaxDistance = v,
+  );
+  number(
+    'screenSpaceReflectionsThickness',
+    e.screenSpaceReflectionsThickness,
+    (v) => e.screenSpaceReflectionsThickness = v,
+  );
+  number(
+    'screenSpaceReflectionsStride',
+    e.screenSpaceReflectionsStride,
+    (v) => e.screenSpaceReflectionsStride = v,
+  );
+  integer(
+    'screenSpaceReflectionsMaxSteps',
+    e.screenSpaceReflectionsMaxSteps,
+    (v) => e.screenSpaceReflectionsMaxSteps = v,
+  );
+  number(
+    'screenSpaceReflectionsBlur',
+    e.screenSpaceReflectionsBlur,
+    (v) => e.screenSpaceReflectionsBlur = v,
+  );
+  number(
+    'screenSpaceReflectionsDistanceFadeStart',
+    e.screenSpaceReflectionsDistanceFadeStart,
+    (v) => e.screenSpaceReflectionsDistanceFadeStart = v,
+  );
+  number(
+    'screenSpaceReflectionsResolutionScale',
+    e.screenSpaceReflectionsResolutionScale,
+    (v) => e.screenSpaceReflectionsResolutionScale = v,
+  );
+  boolean('globalIlluminationEnabled', (v) => e.globalIlluminationEnabled = v);
+  string(
+    'globalIlluminationVolumeMode',
+    e.globalIlluminationVolumeMode,
+    (v) => e.globalIlluminationVolumeMode = v,
+  );
+  vector(
+    'globalIlluminationResolution',
+    e.globalIlluminationResolution,
+    (v) => e.globalIlluminationResolution = v,
+  );
+  vector(
+    'globalIlluminationExtents',
+    e.globalIlluminationExtents,
+    (v) => e.globalIlluminationExtents = v,
+  );
+  number(
+    'globalIlluminationIntensity',
+    e.globalIlluminationIntensity,
+    (v) => e.globalIlluminationIntensity = v,
+  );
+  number(
+    'globalIlluminationHysteresis',
+    e.globalIlluminationHysteresis,
+    (v) => e.globalIlluminationHysteresis = v,
+  );
+  number(
+    'globalIlluminationShadowBias',
+    e.globalIlluminationShadowBias,
+    (v) => e.globalIlluminationShadowBias = v,
+  );
+  number(
+    'globalIlluminationVisibility',
+    e.globalIlluminationVisibility,
+    (v) => e.globalIlluminationVisibility = v,
+  );
+  number(
+    'globalIlluminationVisibilityBias',
+    e.globalIlluminationVisibilityBias,
+    (v) => e.globalIlluminationVisibilityBias = v,
+  );
+  integer(
+    'globalIlluminationProbeUpdateBudget',
+    e.globalIlluminationProbeUpdateBudget,
+    (v) => e.globalIlluminationProbeUpdateBudget = v,
+  );
+  string(
+    'globalIlluminationInjectionResolution',
+    e.globalIlluminationInjectionResolution,
+    (v) => e.globalIlluminationInjectionResolution = v,
+  );
+  number(
+    'globalIlluminationFireflyClamp',
+    e.globalIlluminationFireflyClamp,
+    (v) => e.globalIlluminationFireflyClamp = v,
+  );
+  number(
+    'globalIlluminationEmissiveBoost',
+    e.globalIlluminationEmissiveBoost,
+    (v) => e.globalIlluminationEmissiveBoost = v,
+  );
+  boolean(
+    'globalIlluminationUpdateWhenIdleOnly',
+    (v) => e.globalIlluminationUpdateWhenIdleOnly = v,
+  );
+  boolean(
+    'globalIlluminationBakeOnly',
+    (v) => e.globalIlluminationBakeOnly = v,
+  );
+  boolean('fogEnabled', (v) => e.fogEnabled = v);
+  string('fogMode', e.fogMode, (v) => e.fogMode = v);
+  vector('fogColor', e.fogColor, (v) => e.fogColor = v);
+  number(
+    'fogSkyColorInfluence',
+    e.fogSkyColorInfluence,
+    (v) => e.fogSkyColorInfluence = v,
+  );
+  number('fogDensity', e.fogDensity, (v) => e.fogDensity = v);
+  number('fogStart', e.fogStart, (v) => e.fogStart = v);
+  number('fogEnd', e.fogEnd, (v) => e.fogEnd = v);
+  number('fogMaxOpacity', e.fogMaxOpacity, (v) => e.fogMaxOpacity = v);
+  number(
+    'fogCutoffDistance',
+    e.fogCutoffDistance,
+    (v) => e.fogCutoffDistance = v,
+  );
+  number('fogHeight', e.fogHeight, (v) => e.fogHeight = v);
+  number('fogHeightFalloff', e.fogHeightFalloff, (v) => e.fogHeightFalloff = v);
+  number('fogSunInScatter', e.fogSunInScatter, (v) => e.fogSunInScatter = v);
+  number(
+    'fogSunInScatterExponent',
+    e.fogSunInScatterExponent,
+    (v) => e.fogSunInScatterExponent = v,
+  );
+  boolean('godRaysEnabled', (v) => e.godRaysEnabled = v);
+  number('godRaysIntensity', e.godRaysIntensity, (v) => e.godRaysIntensity = v);
+  number('godRaysDensity', e.godRaysDensity, (v) => e.godRaysDensity = v);
+  number(
+    'godRaysAnisotropy',
+    e.godRaysAnisotropy,
+    (v) => e.godRaysAnisotropy = v,
+  );
+  integer(
+    'godRaysStepCount',
+    e.godRaysStepCount,
+    (v) => e.godRaysStepCount = v,
+  );
+  number(
+    'godRaysMaxDistance',
+    e.godRaysMaxDistance,
+    (v) => e.godRaysMaxDistance = v,
+  );
+  number('godRaysJitter', e.godRaysJitter, (v) => e.godRaysJitter = v);
+  vector('godRaysColor', e.godRaysColor, (v) => e.godRaysColor = v);
+  boolean('depthOfFieldEnabled', (v) => e.depthOfFieldEnabled = v);
+  number(
+    'depthOfFieldFocusDistance',
+    e.depthOfFieldFocusDistance,
+    (v) => e.depthOfFieldFocusDistance = v,
+  );
+  number(
+    'depthOfFieldFStop',
+    e.depthOfFieldFStop,
+    (v) => e.depthOfFieldFStop = v,
+  );
+  number(
+    'depthOfFieldFocalLength',
+    e.depthOfFieldFocalLength,
+    (v) => e.depthOfFieldFocalLength = v,
+  );
+  number(
+    'depthOfFieldSensorHeight',
+    e.depthOfFieldSensorHeight,
+    (v) => e.depthOfFieldSensorHeight = v,
+  );
+  number(
+    'depthOfFieldBlurScale',
+    e.depthOfFieldBlurScale,
+    (v) => e.depthOfFieldBlurScale = v,
+  );
+  number(
+    'depthOfFieldMaxForegroundBlur',
+    e.depthOfFieldMaxForegroundBlur,
+    (v) => e.depthOfFieldMaxForegroundBlur = v,
+  );
+  number(
+    'depthOfFieldMaxBackgroundBlur',
+    e.depthOfFieldMaxBackgroundBlur,
+    (v) => e.depthOfFieldMaxBackgroundBlur = v,
+  );
+  integer(
+    'depthOfFieldBladeCount',
+    e.depthOfFieldBladeCount,
+    (v) => e.depthOfFieldBladeCount = v,
+  );
+  number(
+    'depthOfFieldBladeRotation',
+    e.depthOfFieldBladeRotation,
+    (v) => e.depthOfFieldBladeRotation = v,
+  );
+  number(
+    'depthOfFieldBladeCurvature',
+    e.depthOfFieldBladeCurvature,
+    (v) => e.depthOfFieldBladeCurvature = v,
+  );
+  string(
+    'depthOfFieldQuality',
+    e.depthOfFieldQuality,
+    (v) => e.depthOfFieldQuality = v,
+  );
+  boolean('autoExposureEnabled', (v) => e.autoExposureEnabled = v);
+  number(
+    'autoExposureStrength',
+    e.autoExposureStrength,
+    (v) => e.autoExposureStrength = v,
+  );
+  number(
+    'autoExposureCompensation',
+    e.autoExposureCompensation,
+    (v) => e.autoExposureCompensation = v,
+  );
+  number(
+    'autoExposureMinEv',
+    e.autoExposureMinEv,
+    (v) => e.autoExposureMinEv = v,
+  );
+  number(
+    'autoExposureMaxEv',
+    e.autoExposureMaxEv,
+    (v) => e.autoExposureMaxEv = v,
+  );
+  number(
+    'autoExposureSpeedUp',
+    e.autoExposureSpeedUp,
+    (v) => e.autoExposureSpeedUp = v,
+  );
+  number(
+    'autoExposureSpeedDown',
+    e.autoExposureSpeedDown,
+    (v) => e.autoExposureSpeedDown = v,
+  );
+  number(
+    'temporalAntiAliasingMinimumCurrentWeight',
+    e.temporalAntiAliasingMinimumCurrentWeight,
+    (v) => e.temporalAntiAliasingMinimumCurrentWeight = v,
+  );
+  number(
+    'temporalAntiAliasingVarianceGamma',
+    e.temporalAntiAliasingVarianceGamma,
+    (v) => e.temporalAntiAliasingVarianceGamma = v,
+  );
+  number(
+    'temporalAntiAliasingSharpness',
+    e.temporalAntiAliasingSharpness,
+    (v) => e.temporalAntiAliasingSharpness = v,
+  );
+  integer(
+    'temporalAntiAliasingJitterSequenceLength',
+    e.temporalAntiAliasingJitterSequenceLength,
+    (v) => e.temporalAntiAliasingJitterSequenceLength = v,
+  );
+  number(
+    'temporalAntiAliasingJitterScale',
+    e.temporalAntiAliasingJitterScale,
+    (v) => e.temporalAntiAliasingJitterScale = v,
+  );
+  boolean(
+    'temporalAntiAliasingObjectMotion',
+    (v) => e.temporalAntiAliasingObjectMotion = v,
+  );
+  boolean(
+    'temporalAntiAliasingSkinnedMotion',
+    (v) => e.temporalAntiAliasingSkinnedMotion = v,
+  );
+  number('smaaThreshold', e.smaaThreshold, (v) => e.smaaThreshold = v);
+  integer(
+    'smaaMaxSearchSteps',
+    e.smaaMaxSearchSteps,
+    (v) => e.smaaMaxSearchSteps = v,
+  );
+  integer(
+    'smaaMaxDiagonalSearchSteps',
+    e.smaaMaxDiagonalSearchSteps,
+    (v) => e.smaaMaxDiagonalSearchSteps = v,
+  );
+  number(
+    'smaaCornerRounding',
+    e.smaaCornerRounding,
+    (v) => e.smaaCornerRounding = v,
+  );
+  return changed;
 }
 
 // Applies a skybox/sky-lighting change to [next], reading the prior look from
@@ -1166,6 +2176,7 @@ void _applyLookSkybox(
   _LookView next,
   _LookView old, {
   required String sky,
+  String? asset,
   Vector3? sun,
   required bool lightScene,
   required bool castShadows,
@@ -1174,8 +2185,23 @@ void _applyLookSkybox(
   final sameType =
       (sky == 'gradient' && current is GradientSkySpec) ||
       (sky == 'physical' && current is PhysicalSkySpec) ||
-      (sky == 'environment' && current is EnvironmentSkySpec);
-  final base = sameType ? current! : _defaultSkySource(sky);
+      (sky == 'environment' && current is EnvironmentSkySpec) ||
+      (sky == 'fmat' &&
+          current is FmatSkySpec &&
+          (asset == null || current.asset.key == asset));
+  final SkySourceSpec? base;
+  if (sameType) {
+    base = current!;
+  } else if (sky == 'fmat') {
+    if (asset == null) {
+      throw const CommandException(
+        'A shader sky needs an asset (the .fmat source path).',
+      );
+    }
+    base = FmatSkySpec(AssetRef(asset));
+  } else {
+    base = _defaultSkySource(sky);
+  }
   final seedSun = sun ?? (sameType ? null : _specSunDirection(current));
   final overrides = <String, PropertyValue>{
     if (seedSun != null) 'sunDirection': Vec3Value(seedSun.clone()),
@@ -1187,7 +2213,9 @@ void _applyLookSkybox(
   next.skybox = skySource == null
       ? null
       : SkyboxSpec(skySource, intensity: old.skybox?.intensity ?? 1.0);
-  final canLight = sky == 'gradient' || sky == 'physical';
+  // Procedural and shader skies can drive image-based lighting (a shader sky
+  // realizes as a ShaderSkySource).
+  final canLight = sky == 'gradient' || sky == 'physical' || sky == 'fmat';
   final priorEnv = old.skyEnvironment;
   next.skyEnvironment = (lightScene && canLight)
       ? SkyEnvironmentSpec(
@@ -1196,7 +2224,10 @@ void _applyLookSkybox(
           intervalSeconds: priorEnv?.intervalSeconds ?? 1.0,
           faceResolution: priorEnv?.faceResolution ?? 128,
           equirectWidth: priorEnv?.equirectWidth ?? 512,
-          castShadows: castShadows,
+          sunLight: castShadows
+              ? (_copySunLight(priorEnv?.sunLight ?? SunLightSpec())
+                  ..castsShadow = true)
+              : null,
         )
       : null;
 }
@@ -1222,7 +2253,9 @@ void _applyLookSkyParameters(_LookView next, Map<String, PropertyValue> props) {
       intervalSeconds: priorEnv.intervalSeconds,
       faceResolution: priorEnv.faceResolution,
       equirectWidth: priorEnv.equirectWidth,
-      castShadows: priorEnv.castShadows,
+      sunLight: priorEnv.sunLight == null
+          ? null
+          : _copySunLight(priorEnv.sunLight!),
     );
   }
 }
@@ -1368,6 +2401,12 @@ final setSkybox = CommandEntry(
   paramSchema: const [
     ParamSpec(name: 'sky', type: ParamType.string, label: 'Sky'),
     ParamSpec(
+      name: 'asset',
+      type: ParamType.string,
+      label: 'Asset (.fmat)',
+      required: false,
+    ),
+    ParamSpec(
       name: 'sunDirection',
       type: ParamType.vec3,
       label: 'Sun direction',
@@ -1395,11 +2434,12 @@ final setSkybox = CommandEntry(
           : old.skyEnvironment != null;
       final castShadows = params.containsKey('castShadows')
           ? params['castShadows'] == true
-          : (old.skyEnvironment?.castShadows ?? false);
+          : (old.skyEnvironment?.sunLight?.castsShadow ?? false);
       _applyLookSkybox(
         next,
         old,
         sky: sky,
+        asset: optionalString(params, 'asset'),
         sun: sun,
         lightScene: lightScene,
         castShadows: castShadows,
@@ -1551,6 +2591,21 @@ final createEnvironmentResource = CommandEntry(
 /// Updates an environment resource's scalar look (exposure, environment
 /// intensity, tone mapping, the environment kind, reflection size). Only the
 /// keys present in `properties` change.
+/// A copy of [base] with look [properties] applied, using the same coercion
+/// and key set as `setEnvironmentProperties`; for previewing a slider drag
+/// on the live scene without a document transaction.
+EnvironmentResource environmentResourceWithProperties(
+  EnvironmentResource base,
+  Map<String, Object?> properties,
+) {
+  final next = _copyEnvironmentResource(base);
+  _applyLookProperties(_EnvResourceLook(next), {
+    for (final entry in properties.entries)
+      entry.key: coercePropertyValue(entry.value),
+  });
+  return next;
+}
+
 final setEnvironmentProperties = CommandEntry(
   name: 'setEnvironmentProperties',
   doc: 'Update an environment resource look.',
@@ -1584,6 +2639,64 @@ final setEnvironmentProperties = CommandEntry(
   },
 );
 
+/// Assigns or removes an environment image as one undoable operation.
+///
+/// An empty `asset` removes the image. If the visible background uses the
+/// lighting environment, removal clears that background as well.
+final setEnvironmentImage = CommandEntry(
+  name: 'setEnvironmentImage',
+  doc: 'Assign or remove an environment image.',
+  category: 'Resource',
+  paramSchema: const [
+    ParamSpec(
+      name: 'environmentId',
+      type: ParamType.resourceRef,
+      label: 'Environment',
+    ),
+    ParamSpec(name: 'asset', type: ParamType.assetRef, label: 'Image'),
+    ParamSpec(
+      name: 'showAsBackground',
+      type: ParamType.boolean,
+      label: 'Show as background',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    final id = requireResourceId(params, 'environmentId');
+    final existing = _requireEnvironment(ctx, id);
+    final next = _copyEnvironmentResource(existing);
+    final asset = requireString(params, 'asset').trim();
+    final showAsBackground = params.containsKey('showAsBackground')
+        ? params['showAsBackground'] == true
+        : next.skybox?.source is EnvironmentSkySpec;
+    if (asset.isEmpty) {
+      next.environment = const EmptyEnvironment();
+      if (next.skybox?.source is EnvironmentSkySpec) next.skybox = null;
+    } else {
+      next.environment = AssetEnvironment(AssetRef(asset));
+      if (showAsBackground) {
+        next.skybox = SkyboxSpec(
+          EnvironmentSkySpec(
+            blurriness: switch (next.skybox?.source) {
+              EnvironmentSkySpec(:final blurriness) => blurriness,
+              _ => 0.0,
+            },
+          ),
+          intensity: next.skybox?.intensity ?? 1.0,
+        );
+      } else if (next.skybox?.source is EnvironmentSkySpec) {
+        next.skybox = null;
+      }
+    }
+    return _environmentTransaction(
+      asset.isEmpty ? 'Remove environment image' : 'Set environment image',
+      id,
+      existing,
+      next,
+    );
+  },
+);
+
 /// Sets an environment resource's skybox and optional sky lighting, mirroring
 /// `setSkybox` for the stage.
 final setEnvironmentSkybox = CommandEntry(
@@ -1597,6 +2710,12 @@ final setEnvironmentSkybox = CommandEntry(
       label: 'Environment',
     ),
     ParamSpec(name: 'sky', type: ParamType.string, label: 'Sky'),
+    ParamSpec(
+      name: 'asset',
+      type: ParamType.string,
+      label: 'Asset (.fmat)',
+      required: false,
+    ),
     ParamSpec(
       name: 'sunDirection',
       type: ParamType.vec3,
@@ -1625,12 +2744,13 @@ final setEnvironmentSkybox = CommandEntry(
         : oldLook.skyEnvironment != null;
     final castShadows = params.containsKey('castShadows')
         ? params['castShadows'] == true
-        : (oldLook.skyEnvironment?.castShadows ?? false);
+        : (oldLook.skyEnvironment?.sunLight?.castsShadow ?? false);
     final next = _copyEnvironmentResource(existing);
     _applyLookSkybox(
       _EnvResourceLook(next),
       oldLook,
       sky: requireString(params, 'sky'),
+      asset: optionalString(params, 'asset'),
       sun: optionalVec3(params, 'sunDirection'),
       lightScene: lightScene,
       castShadows: castShadows,
@@ -1674,6 +2794,95 @@ final setEnvironmentSkyParameters = CommandEntry(
   },
 );
 
+/// Tunes a sky-driven sun and its cascaded shadows.
+/// A copy of [base] with sun-light [properties] applied, using the same
+/// coercion and key set as `setEnvironmentSunLightProperties`; null when the
+/// environment has no analytic sun. For previewing slider drags on the live
+/// scene without a document transaction.
+EnvironmentResource? environmentResourceWithSunProperties(
+  EnvironmentResource base,
+  Map<String, Object?> properties,
+) {
+  final next = _copyEnvironmentResource(base);
+  final sun = next.skyEnvironment?.sunLight;
+  if (sun == null) return null;
+  _applySunLightProperties(sun, {
+    for (final entry in properties.entries)
+      entry.key: coercePropertyValue(entry.value),
+  });
+  return next;
+}
+
+final setEnvironmentSunLightProperties = CommandEntry(
+  name: 'setEnvironmentSunLightProperties',
+  doc: 'Tune an environment resource sun light.',
+  category: 'Resource',
+  paramSchema: const [
+    ParamSpec(
+      name: 'environmentId',
+      type: ParamType.resourceRef,
+      label: 'Environment',
+    ),
+    ParamSpec(
+      name: 'properties',
+      type: ParamType.propertyMap,
+      label: 'Sun light settings',
+    ),
+  ],
+  execute: (ctx, params) {
+    final id = requireResourceId(params, 'environmentId');
+    final existing = _requireEnvironment(ctx, id);
+    final next = _copyEnvironmentResource(existing);
+    final sun = next.skyEnvironment?.sunLight;
+    if (sun == null) {
+      throw const CommandException('The environment has no analytic sun.');
+    }
+    _applySunLightProperties(sun, optionalPropertyMap(params, 'properties'));
+    return _environmentTransaction('Tune environment sun', id, existing, next);
+  },
+);
+
+void _applySunLightProperties(
+  SunLightSpec sun,
+  Map<String, PropertyValue> properties,
+) {
+  double number(String key, double current) =>
+      _stageDouble(properties[key], current);
+  int integer(String key, int current) => _stageInt(properties[key]) ?? current;
+  bool boolean(String key, bool current) => switch (properties[key]) {
+    BoolValue(:final value) => value,
+    _ => current,
+  };
+  String text(String key, String current) =>
+      _stageString(properties[key], current);
+
+  sun
+    ..castsShadow = boolean('castsShadow', sun.castsShadow)
+    ..intensityScale = number('intensityScale', sun.intensityScale)
+    ..priority = integer('priority', sun.priority)
+    ..cacheStaticShadows = boolean('cacheStaticShadows', sun.cacheStaticShadows)
+    ..shadowSoftness = number('shadowSoftness', sun.shadowSoftness)
+    ..shadowMaxDistance = number('shadowMaxDistance', sun.shadowMaxDistance)
+    ..shadowCascadeCount = integer('shadowCascadeCount', sun.shadowCascadeCount)
+    ..shadowMapResolution = integer(
+      'shadowMapResolution',
+      sun.shadowMapResolution,
+    )
+    ..shadowDepthBias = number('shadowDepthBias', sun.shadowDepthBias)
+    ..shadowNormalBias = number('shadowNormalBias', sun.shadowNormalBias)
+    ..shadowFadeRange = number('shadowFadeRange', sun.shadowFadeRange)
+    ..shadowCascadeSplitLambda = number(
+      'shadowCascadeSplitLambda',
+      sun.shadowCascadeSplitLambda,
+    )
+    ..shadowAmbientStrength = number(
+      'shadowAmbientStrength',
+      sun.shadowAmbientStrength,
+    )
+    ..shadowFilter = text('shadowFilter', sun.shadowFilter)
+    ..shadowCasterFaces = text('shadowCasterFaces', sun.shadowCasterFaces);
+}
+
 // ---------------------------------------------------------------------------
 // Prefab commands.
 // ---------------------------------------------------------------------------
@@ -1683,14 +2892,12 @@ PrefabInstanceSpec _withDelta(
   List<PropertyOverride>? overrides,
   List<Attachment>? attachments,
   List<LocalId>? removedNodes,
-}) => PrefabInstanceSpec(
-  source: i.source,
-  load: i.load,
-  overrides: overrides ?? i.overrides,
-  attachments: attachments ?? i.attachments,
-  removedNodes: removedNodes ?? i.removedNodes,
-  addedComponents: i.addedComponents,
-  removedComponentTypes: i.removedComponentTypes,
+  List<MemberComponent>? memberComponents,
+}) => i.copyWith(
+  overrides: overrides,
+  attachments: attachments,
+  removedNodes: removedNodes,
+  memberComponents: memberComponents,
 );
 
 PrefabInstanceSpec _withOverrides(
@@ -1707,6 +2914,109 @@ ChangeRecord _instanceRecord(
   slot: ChangeSlot.instance,
   oldValue: PrefabInstanceChange(from),
   newValue: PrefabInstanceChange(to),
+);
+
+/// Attaches a component to a prefab member node, recorded on the enclosing
+/// instance's delta, so it composes onto the member and survives saves.
+/// Replaces an existing record for the same member and type, matching
+/// `addComponent`.
+final addPrefabMemberComponent = CommandEntry(
+  name: 'addPrefabMemberComponent',
+  doc: 'Attach a component to a prefab member node.',
+  category: 'Prefab',
+  paramSchema: const [
+    ParamSpec(name: 'nodeId', type: ParamType.nodeRef, label: 'Instance'),
+    ParamSpec(name: 'memberId', type: ParamType.nodeRef, label: 'Member'),
+    ParamSpec(name: 'componentType', type: ParamType.string, label: 'Type'),
+    ParamSpec(
+      name: 'properties',
+      type: ParamType.propertyMap,
+      label: 'Properties',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    final id = requireNodeId(params, 'nodeId');
+    final node = _requireNode(ctx, id);
+    final instance = node.instance;
+    if (instance == null) {
+      throw const CommandException('Node is not a prefab instance');
+    }
+    final member = requireNodeId(params, 'memberId');
+    final type = requireString(params, 'componentType');
+    final component = ComponentSpec(
+      type,
+      properties: optionalPropertyMap(
+        params,
+        'properties',
+        schema: ctx.componentSchema?.call(type),
+      ),
+    );
+    final next = [
+      for (final mc in instance.memberComponents)
+        if (!(mc.member == member && mc.component.type == type)) mc,
+      MemberComponent(member: member, component: component),
+    ];
+    return Transaction(
+      name: 'Add component ($type)',
+      records: [
+        _instanceRecord(
+          id,
+          instance,
+          _withDelta(instance, memberComponents: next),
+        ),
+      ],
+    );
+  },
+);
+
+/// Removes a component this instance added to a prefab member node.
+final removePrefabMemberComponent = CommandEntry(
+  name: 'removePrefabMemberComponent',
+  doc: 'Remove a component added to a prefab member node.',
+  category: 'Prefab',
+  paramSchema: const [
+    ParamSpec(name: 'nodeId', type: ParamType.nodeRef, label: 'Instance'),
+    ParamSpec(name: 'memberId', type: ParamType.nodeRef, label: 'Member'),
+    ParamSpec(name: 'componentType', type: ParamType.string, label: 'Type'),
+  ],
+  execute: (ctx, params) {
+    final id = requireNodeId(params, 'nodeId');
+    final node = _requireNode(ctx, id);
+    final instance = node.instance;
+    if (instance == null) {
+      throw const CommandException('Node is not a prefab instance');
+    }
+    final member = requireNodeId(params, 'memberId');
+    final type = requireString(params, 'componentType');
+    final next = [
+      for (final mc in instance.memberComponents)
+        if (!(mc.member == member && mc.component.type == type)) mc,
+    ];
+    if (next.length == instance.memberComponents.length) {
+      return Transaction(name: 'Remove component ($type)', records: _empty);
+    }
+    // Drop overrides that addressed the removed component. Left behind, a
+    // "components.<type>.<prop>" override targets a component that no longer
+    // composes, so compose logs it as unresolved on every load.
+    final prefix = 'components.$type';
+    final overrides = [
+      for (final o in instance.overrides)
+        if (!(o.target == member &&
+            (o.path == prefix || o.path.startsWith('$prefix.'))))
+          o,
+    ];
+    return Transaction(
+      name: 'Remove component ($type)',
+      records: [
+        _instanceRecord(
+          id,
+          instance,
+          _withDelta(instance, memberComponents: next, overrides: overrides),
+        ),
+      ],
+    );
+  },
 );
 
 final instantiatePrefab = CommandEntry(
@@ -2058,6 +3368,265 @@ final detachFromPrefab = CommandEntry(
 );
 
 // ---------------------------------------------------------------------------
+// Mesh splitting.
+// ---------------------------------------------------------------------------
+
+final splitMeshByGrid = CommandEntry(
+  name: 'splitMeshByGrid',
+  doc:
+      'Split each node\'s mesh into per-cell child meshes on a world-aligned '
+      'grid, so each piece culls and receives punctual lights independently. '
+      'Triangles bin whole by centroid (never clipped), attribute data is '
+      'copied verbatim, and children get deterministic names like '
+      '"Ground_x0_z3". The source node keeps its transform and children and '
+      'loses its mesh component.',
+  category: 'Node',
+  paramSchema: const [
+    ParamSpec(name: 'nodeIds', type: ParamType.nodeRefList, label: 'Nodes'),
+    ParamSpec(
+      name: 'cellSize',
+      type: ParamType.number,
+      label: 'Cell size',
+      description: 'World-space grid cell size in meters.',
+    ),
+    ParamSpec(
+      name: 'axes',
+      type: ParamType.string,
+      label: 'Axes',
+      description:
+          'Grid axes, a subset of "xyz" (default "xz", the ground plane).',
+      required: false,
+      defaultValue: 'xz',
+    ),
+    ParamSpec(
+      name: 'origin',
+      type: ParamType.vec3,
+      label: 'Grid origin',
+      description:
+          'World-space grid anchor (default the world origin, which keeps '
+          'cell assignment stable across re-imports).',
+      required: false,
+    ),
+  ],
+  execute: (ctx, params) {
+    final doc = ctx.document;
+    final ids = requireNodeIdList(params, 'nodeIds');
+    final cellSize = requireDouble(params, 'cellSize');
+    final axes = optionalString(params, 'axes', orElse: 'xz')!;
+    final origin = optionalVec3(params, 'origin');
+
+    final records = <ChangeRecord>[];
+    for (final id in ids) {
+      final node = _requireNode(ctx, id);
+      if (node.skin != null) {
+        throw CommandException(
+          'Node ${id.toToken()} is skinned; splitting skinned meshes is not '
+          'supported',
+        );
+      }
+      final meshIndex = node.components.indexWhere((c) => c.type == 'mesh');
+      if (meshIndex < 0) {
+        throw CommandException('Node ${id.toToken()} has no mesh component');
+      }
+      final mesh = node.components[meshIndex];
+      final geometryRef = mesh.properties['geometry'];
+      if (geometryRef is! ResourceRefValue) {
+        throw CommandException(
+          'Node ${id.toToken()}\'s mesh has no geometry reference',
+        );
+      }
+      final geometry = doc.resources[geometryRef.id];
+      if (geometry is! GeometryResource) {
+        throw CommandException(
+          'Geometry resource not found: ${geometryRef.id.toToken()}',
+        );
+      }
+      if (geometry.procedural != null) {
+        throw CommandException(
+          'Node ${id.toToken()} uses procedural geometry; only payload '
+          'geometry can be split',
+        );
+      }
+      if (geometry.morphTargets != null) {
+        throw CommandException(
+          'Node ${id.toToken()}\'s geometry has morph targets; splitting '
+          'morphed meshes is not supported',
+        );
+      }
+      if (geometry.topology != 'triangle') {
+        throw CommandException(
+          'Node ${id.toToken()}\'s geometry has topology '
+          '"${geometry.topology}"; only triangle meshes can be split',
+        );
+      }
+      final vertexPayload = doc.payloads[geometry.vertices];
+      final vertexBytes = vertexPayload?.bytes;
+      if (vertexPayload == null || vertexBytes == null) {
+        throw CommandException(
+          'Vertex payload bytes for node ${id.toToken()} are not loaded',
+        );
+      }
+      final layout = vertexPayload.layout;
+      if (layout == null || !splittableVertexLayouts.contains(layout)) {
+        throw CommandException(
+          'Vertex layout "$layout" of node ${id.toToken()} cannot be split',
+        );
+      }
+
+      List<int>? indices;
+      PayloadSpec? indexPayload;
+      if (geometry.indices != null) {
+        indexPayload = doc.payloads[geometry.indices];
+        final indexBytes = indexPayload?.bytes;
+        if (indexPayload == null || indexBytes == null) {
+          throw CommandException(
+            'Index payload bytes for node ${id.toToken()} are not loaded',
+          );
+        }
+        indices = indexPayload.format == 'uint32'
+            ? Uint32List.sublistView(indexBytes)
+            : Uint16List.sublistView(indexBytes);
+      }
+
+      // The shared splitter (package:scene) does the binning and byte work,
+      // so the importer's -split hint and this command produce identical
+      // output; this command wraps it in reversible change records.
+      final List<MeshGridCell> cells;
+      try {
+        cells = splitTriangleMeshByGrid(
+          vertexBytes: vertexBytes,
+          layout: layout,
+          indices: indices,
+          worldTransform: _worldMatrix(doc, id),
+          cellSize: cellSize,
+          axes: axes,
+          origin: origin,
+        );
+      } on ArgumentError catch (e) {
+        throw CommandException('${e.message}');
+      }
+      if (cells.length <= 1) continue;
+
+      final baseName = node.name.isEmpty ? 'Mesh' : node.name;
+      final childIds = <LocalId>[];
+      for (final cell in cells) {
+        final newVertexPayload = PayloadSpec(
+          doc.newId(),
+          encoding: PayloadEncoding.vertexBuffer,
+          layout: layout,
+          length: cell.vertexBytes.length,
+          bytes: cell.vertexBytes,
+        );
+        final newIndexPayload = PayloadSpec(
+          doc.newId(),
+          encoding: PayloadEncoding.indexBuffer,
+          format: cell.indexFormat,
+          length: cell.indexBytes.length,
+          bytes: cell.indexBytes,
+        );
+        final newGeometry = GeometryResource(
+          doc.newId(),
+          vertices: newVertexPayload.id,
+          indices: newIndexPayload.id,
+          bounds: BoundsSpec(min: cell.boundsMin, max: cell.boundsMax),
+          legacyWinding: geometry.legacyWinding,
+        );
+        final child = NodeSpec(
+          id: doc.newId(),
+          name: '${baseName}_${cell.suffix}',
+          components: [
+            ComponentSpec(
+              'mesh',
+              properties: {
+                ...mesh.properties,
+                'geometry': ResourceRefValue(newGeometry.id),
+              },
+            ),
+          ],
+        );
+        childIds.add(child.id);
+
+        records
+          ..add(
+            ChangeRecord(
+              targetId: newVertexPayload.id,
+              slot: ChangeSlot.poolPayload,
+              oldValue: const PayloadChange(null),
+              newValue: PayloadChange(newVertexPayload),
+            ),
+          )
+          ..add(
+            ChangeRecord(
+              targetId: newIndexPayload.id,
+              slot: ChangeSlot.poolPayload,
+              oldValue: const PayloadChange(null),
+              newValue: PayloadChange(newIndexPayload),
+            ),
+          )
+          ..add(_addResourceRecord(newGeometry))
+          ..add(
+            ChangeRecord(
+              targetId: child.id,
+              slot: ChangeSlot.poolNode,
+              oldValue: const NodeChange(null),
+              newValue: NodeChange(child),
+            ),
+          );
+      }
+
+      records
+        ..add(
+          ChangeRecord(
+            targetId: id,
+            slot: ChangeSlot.components,
+            oldValue: ComponentListChange(List.of(node.components)),
+            newValue: ComponentListChange([
+              for (final c in node.components)
+                if (!identical(c, mesh)) c,
+            ]),
+          ),
+        )
+        ..add(
+          ChangeRecord(
+            targetId: id,
+            slot: ChangeSlot.children,
+            oldValue: IdListChange(List.of(node.children)),
+            newValue: IdListChange([...node.children, ...childIds]),
+          ),
+        );
+
+      // Drop the source geometry and its payloads when this mesh was their
+      // only user, so the split does not permanently double the stored bytes.
+      if (countResourceReferences(doc, geometry.id) == 1) {
+        records.add(
+          ChangeRecord(
+            targetId: geometry.id,
+            slot: ChangeSlot.poolResource,
+            oldValue: ResourceChange(geometry),
+            newValue: const ResourceChange(null),
+          ),
+        );
+        for (final payload in [vertexPayload, indexPayload]) {
+          if (payload == null) continue;
+          if (isPayloadReferenced(doc, payload.id, excluding: geometry.id)) {
+            continue;
+          }
+          records.add(
+            ChangeRecord(
+              targetId: payload.id,
+              slot: ChangeSlot.poolPayload,
+              oldValue: PayloadChange(payload),
+              newValue: const PayloadChange(null),
+            ),
+          );
+        }
+      }
+    }
+    return Transaction(name: 'Split mesh by grid', records: records);
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Registration.
 // ---------------------------------------------------------------------------
 
@@ -2070,29 +3639,40 @@ void registerBuiltinCommands(CommandRegistry registry) {
 
 /// The built-in command set.
 final List<CommandEntry> builtinCommands = [
+  ...viewCommands,
+  ...applicationCommands,
   setNodeName,
   setNodeVisible,
+  setNodeShadowCasting,
   setNodeLayers,
   setNodeTransform,
   createNode,
   deleteNode,
   deleteNodes,
   reparentNode,
+  reparentNodes,
   duplicateNodes,
   pasteNodes,
+  splitMeshByGrid,
   addComponent,
   removeComponent,
   setComponentProperties,
   createCuboidGeometry,
+  createPayload,
+  createMeshGeometry,
   createSphereGeometry,
   createMaterial,
   createTextureResource,
   createTextureResourceFromAsset,
   setMaterialProperties,
+  setMaterialType,
+  clearMaterialProperty,
   createEnvironmentResource,
   setEnvironmentProperties,
+  setEnvironmentImage,
   setEnvironmentSkybox,
   setEnvironmentSkyParameters,
+  setEnvironmentSunLightProperties,
   setStageEnvironment,
   removeResource,
   setStageProperties,
@@ -2101,6 +3681,8 @@ final List<CommandEntry> builtinCommands = [
   instantiatePrefab,
   setPrefabOverride,
   removePrefabOverride,
+  addPrefabMemberComponent,
+  removePrefabMemberComponent,
   clearPrefabOverrides,
   removePrefabMember,
   attachToPrefabMember,

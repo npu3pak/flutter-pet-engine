@@ -51,3 +51,24 @@
 | Отдельных узлов | 0 |
 | Вершин / треугольников | 124800 / 62400 |
 | FPS (macOS) | 60.0 |
+
+## Windows smoke после обновления Flutter 3.50.3 / flutter_scene 0.24.6 (14 декабря 2026)
+
+Стенд: Windows 11, RTX 5070 Ti, Impeller OpenGL ES (ANGLE), debug-сборка,
+`fvm dart run tool/windows_parity.dart` (viewport 1.5x, renderScale 0.75).
+Это не сравнение с baseline (до обновления Windows-цели не было), а
+фиксация работоспособности и порядка величин:
+
+- сняты `primitives_all`, `rounded_box`, `shadow_cascades`, `fog_distance`,
+  `billboard_batch`, `sprite_atlas`, `fmat_effects`, `polyhedra_all` — все
+  фичи готовы, ошибок загрузки нет;
+- лёгкие фичи (примитивы, туман, билборды, атлас, многогранники) держат
+  потолок 60 FPS (16.6–16.7 мс/кадр) даже в debug;
+- `fmat_effects` в debug — ~3 FPS (364.6 мс/кадр): известная цена холодной
+  компиляции/отрисовки кастомных `.fmat` на ANGLE; для профильных замеров
+  использовать profile/release;
+- `initializeEngine()` больше не блокирует `runApp`: первый кадр Flutter
+  показывается сразу, сцена ждёт готовности статических ресурсов;
+- `flutter_scene_generated/` собирается хуком при сборке (бандл `.fmat` и
+  sidecar), сохраняется между перезапусками; межзапусковый GPU-кэш ANGLE в
+  stable Flutter 3.50.3 отсутствует (PR flutter/flutter#193419 не влит).

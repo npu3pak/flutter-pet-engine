@@ -6,12 +6,14 @@ import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 
 import 'package:flutter_scene/src/depth_of_field.dart';
+import 'package:flutter_scene/src/render/projection_params.dart';
 import 'package:flutter_scene/src/render/depth_prepass.dart';
 import 'package:flutter_scene/src/render/render_graph.dart';
 import 'package:flutter_scene/src/render/scene_pass.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
 import 'package:flutter_scene/src/shaders.dart';
 import 'package:flutter_scene/src/scene_encoder.dart' show resolvePipeline;
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 const gpu.PixelFormat _hdrFormat = gpu.PixelFormat.r16g16b16a16Float;
 
@@ -27,14 +29,14 @@ class DofPass extends RenderGraphPass {
   DofPass({
     required DepthOfField settings,
     required ui.Size dimensions,
-    required double fovRadiansY,
+    required ProjectionParams projection,
   }) : _settings = settings,
        _dimensions = dimensions,
-       _fovRadiansY = fovRadiansY;
+       _projection = projection;
 
   final DepthOfField _settings;
   final ui.Size _dimensions;
-  final double _fovRadiansY;
+  final ProjectionParams _projection;
 
   static final gpu.Shader _vertexShader =
       baseShaderLibrary['FullscreenVertex']!;
@@ -88,25 +90,38 @@ class DofPass extends RenderGraphPass {
     final halfWidth = math.max(1, fullWidth ~/ 2);
     final halfHeight = math.max(1, fullHeight ~/ 2);
 
-    gpu.Texture acquire(String debugName, {bool half = true}) =>
-        context.texturePool.acquire(
-          TransientTextureDescriptor.color(
-            width: half ? halfWidth : fullWidth,
-            height: half ? halfHeight : fullHeight,
-            format: _hdrFormat,
-            debugName: debugName,
-          ),
-        );
+    gpu.Texture acquire(String debugName, {bool half = true}) {
+      final descriptor = TransientTextureDescriptor.color(
+        width: half ? halfWidth : fullWidth,
+        height: half ? halfHeight : fullHeight,
+        format: _hdrFormat,
+        debugName: debugName,
+      );
+      return half
+          ? context.texturePool.acquireScoped(descriptor)
+          : context.texturePool.acquire(descriptor);
+    }
 
     // 1. Half-res downsample + signed CoC (in half-res pixel radii).
     final cocColor = acquire('dof_coc_color');
+    // An orthographic camera stands in the perspective lens that frames the
+    // same height at the focus distance.
+    final projection = _projection;
+    final fovRadiansY =
+        2.0 *
+        math.atan(
+          projection.orthographic
+              ? projection.scaleY / math.max(_settings.focusDistance, 1e-4)
+              : projection.scaleY,
+        );
     final cocInfo = Float32List(8)
-      ..[0] = _settings.cocScale(_fovRadiansY, halfHeight.toDouble())
+      ..[0] = _settings.cocScale(fovRadiansY, halfHeight.toDouble())
       ..[1] = _settings.focusDistance
       ..[2] = _settings.maxForegroundBlur
       ..[3] = _settings.maxBackgroundBlur
       ..[4] = 1.0 / fullWidth
-      ..[5] = 1.0 / fullHeight;
+      ..[5] = 1.0 / fullHeight
+      ..[6] = projection.orthographicFlag;
     _draw(
       context,
       _cocShader,
@@ -115,19 +130,36 @@ class DofPass extends RenderGraphPass {
       textures: {'scene_color': scene, 'linear_depth': depth},
     );
 
-    // 2. Near-field CoC dilation, so foreground blur crosses silhouettes.
+    // 2. Near-field CoC dilation, so foreground blur crosses silhouettes: the
+    // largest near CoC within the foreground radius, horizontally then
+    // vertically.
+    final nearRow = acquire('dof_near_coc_row');
     final nearCoc = acquire('dof_near_coc');
-    final dilateInfo = Float32List(4)
-      ..[0] = _settings.maxForegroundBlur * 0.5
-      ..[1] = 1.0 / halfWidth
-      ..[2] = 1.0 / halfHeight;
+    final radius = _settings.maxForegroundBlur;
+    _draw(
+      context,
+      _dilateShader,
+      target: nearRow,
+      uniforms: {
+        'DilateInfo': Float32List(4)
+          ..[0] = radius
+          ..[1] = 1.0 / halfWidth,
+      },
+      textures: {'coc_color': cocColor},
+    );
     _draw(
       context,
       _dilateShader,
       target: nearCoc,
-      uniforms: {'DilateInfo': dilateInfo},
-      textures: {'coc_color': cocColor},
+      uniforms: {
+        'DilateInfo': Float32List(4)
+          ..[0] = radius
+          ..[2] = 1.0 / halfHeight
+          ..[3] = 1,
+      },
+      textures: {'coc_color': nearRow},
     );
+    context.texturePool.releaseScoped(nearRow);
 
     // 3. The bokeh gather. The kernel block is memoized on the settings
     // object against the shape parameters (this pass is rebuilt every frame),
@@ -142,6 +174,8 @@ class DofPass extends RenderGraphPass {
       },
       textures: {'coc_color': cocColor, 'near_coc': nearCoc},
     );
+    context.texturePool.releaseScoped(cocColor);
+    context.texturePool.releaseScoped(nearCoc);
 
     // 4. Postfilter (skipped on the low tier).
     var dof = gathered;
@@ -157,6 +191,7 @@ class DofPass extends RenderGraphPass {
         uniforms: {'PostFilterInfo': postInfo},
         textures: {'dof_texture': dof},
       );
+      context.texturePool.releaseScoped(dof);
       dof = filtered;
     }
 
@@ -169,6 +204,7 @@ class DofPass extends RenderGraphPass {
       target: output,
       textures: {'scene_color': scene, 'dof_texture': dof},
     );
+    context.texturePool.releaseScoped(dof);
     context.blackboard.set(kSceneColorBlackboardKey, output);
   }
 
@@ -191,13 +227,13 @@ class DofPass extends RenderGraphPass {
     bindVertexBufferCompat(renderPass, _quadView, 6);
     for (final entry in uniforms.entries) {
       renderPass.bindUniform(
-        fragment.getUniformSlot(entry.key),
+        fragment.cachedUniformSlot(entry.key),
         context.transientsBuffer.emplace(ByteData.sublistView(entry.value)),
       );
     }
     for (final entry in textures.entries) {
       renderPass.bindTexture(
-        fragment.getUniformSlot(entry.key),
+        fragment.cachedUniformSlot(entry.key),
         entry.value,
         sampler: _linearClamp,
       );

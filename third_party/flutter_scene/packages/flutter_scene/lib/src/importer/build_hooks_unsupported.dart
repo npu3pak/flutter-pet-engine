@@ -6,7 +6,19 @@
 library;
 
 /// Web/wasm placeholder for the native build-hook enum.
-enum SceneAssetMode { legacyOnly, dataAssetsIfAvailable, dataAssetsRequired }
+enum SceneAssetMode {
+  generatedTree,
+  dataAssetsRequired,
+
+  @Deprecated(
+    'Removed in 0.21.0. Use generatedTree, then run `dart run flutter_scene:init`.',
+  )
+  legacyOnly,
+  @Deprecated(
+    'Removed in 0.21.0. Use generatedTree, then run `dart run flutter_scene:init`.',
+  )
+  dataAssetsIfAvailable,
+}
 
 /// Throws on web/wasm; see the library doc above. The native signature takes a
 /// `BuildInput` / `BuildOutputBuilder` from `package:hooks`; this stub uses
@@ -15,10 +27,10 @@ Never buildScenes({
   required Object buildInput,
   required Object buildOutput,
   List<String>? inputFilePaths,
-  String outputDirectory = 'build/scenes/',
   String discoveryRoot = 'assets/',
-  SceneAssetMode assetMode = SceneAssetMode.legacyOnly,
+  SceneAssetMode assetMode = SceneAssetMode.generatedTree,
   bool compressTextures = false,
+  bool alignForCompression = false,
 }) => throw UnsupportedError(
   'buildScenes runs at build time on native platforms only.',
 );

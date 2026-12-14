@@ -1,8 +1,6 @@
-// Covers the pure math of the line-segments rendering paths: the static
-// screen-pixel scale of LineSegmentsGeometry (GPU expansion) and the CPU
-// expansion used as the Windows/Linux and debug fallback. Both are pure and
-// run without a GPU context; the GPU instanced path itself is exercised by
-// the example app.
+// Covers the pure math of the pet_engine fork's screen-pixel line paths:
+// LineSegmentsGeometry.pixelScaleFor (GPU expansion) and expandLineSegments
+// (the CPU expansion used as the Windows/Linux and debug fallback).
 
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -89,9 +87,9 @@ void main() {
         cameraPosition: camera.position,
         viewportSize: size,
       );
-      // Vertices 0 and 1 are the two corners at the first endpoint.
+      // Vertices 0 and 2 are the two corners at the first endpoint (CCW order).
       final left = _toScreen(viewProjection, _vertex(expanded.positions, 0), size);
-      final right = _toScreen(viewProjection, _vertex(expanded.positions, 1), size);
+      final right = _toScreen(viewProjection, _vertex(expanded.positions, 2), size);
       expect((left - right).distance, closeTo(widthPx, 1e-3));
       // The ribbon is centered on the segment endpoint.
       final center = _toScreen(viewProjection, Vector3(-1, 0, 0), size);

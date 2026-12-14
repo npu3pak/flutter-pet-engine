@@ -1,13 +1,21 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show internal;
+import 'package:flutter/foundation.dart' show debugPrint, internal, kDebugMode;
+import 'package:flutter_scene/src/render/projection_params.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:vector_math/vector_math.dart';
 
 import 'package:flutter_scene/src/camera.dart';
 import 'package:flutter_scene/src/fog.dart';
+import 'package:flutter_scene/src/generated_assets/lighting_features.dart';
 import 'package:flutter_scene/src/material/environment.dart';
+import 'package:flutter_scene/src/render/irradiance_field.dart';
+import 'package:flutter_scene/src/render/shadow_atlas_layout.dart';
+import 'package:flutter_scene/src/shaders.dart'
+    show compiledOutLightingFeatures;
+import 'package:flutter_scene/src/render/punctual_lights.dart'
+    show FroxelLighting;
 
 /// Which faces of a shadow caster are rendered into the shadow map (the
 /// others are culled). Trades the two shadow-map failure modes (self-shadow
@@ -32,6 +40,58 @@ enum ShadowCasterFaces {
   both,
 }
 
+/// How a node's meshes participate in shadow casting, set through
+/// `Node.shadowCastingMode`.
+///
+/// Independent of whether the meshes are visible in the color image, except
+/// for [shadowsOnly], which is defined as the combination of the two.
+/// {@category Lighting and environment}
+enum ShadowCastingMode {
+  /// The meshes never render into any shadow map. They still draw normally,
+  /// so they are lit but throw no shadow. Use for geometry whose shadow is
+  /// noise (foliage cards, decals, effects) or already baked into the scene.
+  off,
+
+  /// The meshes cast shadows from the faces the light sees, respecting each
+  /// material's own culling: a double-sided material casts from both faces.
+  /// The default.
+  on,
+
+  /// The meshes cast from every face, ignoring material culling. Fixes light
+  /// leaking through single-sided geometry (a wall or ground plane modelled
+  /// as one-sided), at the cost of rendering both faces into the map.
+  doubleSided,
+
+  /// The meshes render into shadow maps but never into the color image, so
+  /// they throw a shadow while staying invisible. Use for an off-screen or
+  /// stand-in occluder: a cheap proxy casting in place of an expensive mesh,
+  /// or geometry outside the frame that must still darken what is in it.
+  shadowsOnly,
+}
+
+/// The sampling pattern used for directional shadow filtering.
+/// {@category Lighting and environment}
+enum DirectionalShadowFilter {
+  /// A screen-space rotated Poisson disk that hides the regular texel grid.
+  rotatedPoisson,
+
+  /// A deterministic 17-tap grid with stable, visibly stepped texel edges.
+  /// This avoids the per-fragment rotation used by [rotatedPoisson].
+  fixedPcf,
+
+  /// Percentage-closer soft shadows. A blocker search widens the penumbra
+  /// with the caster's distance from the receiver, so shadows sharpen at
+  /// contact and soften with reach, scaled by
+  /// [DirectionalLight.angularRadius] and capped by
+  /// [DirectionalLight.shadowSoftness]. Costs 9 extra shadow-map taps.
+  pcss,
+
+  /// A smooth, non-dithered 4-tap bilinear PCF grid. Reads 4 adjacent texels
+  /// per tap and interpolates depth tests continuously, giving smooth analog
+  /// penumbras without noise or stepping within a 16-sample texture budget.
+  bilinearPcf,
+}
+
 /// An infinitely-distant light source (e.g. the sun) that illuminates
 /// the whole scene from a single direction.
 ///
@@ -44,12 +104,17 @@ enum ShadowCasterFaces {
 /// pass. Shadows are cascaded: the camera view is split into
 /// [shadowCascadeCount] depth ranges out to [shadowMaxDistance], each
 /// fit with its own shadow map so near geometry stays crisp over a long
-/// view distance. The penumbra is a soft Poisson-disk PCF kernel of
+/// view distance. [firstCascadeFarBound] pins where the first of them
+/// ends and [cascadeOverlap] cross-fades the hand-off between them. The
+/// penumbra is a soft Poisson-disk PCF kernel of
 /// radius [shadowSoftness], and shadowing fades back to lit at the far
 /// edge over [shadowFadeRange]. Cascaded shadows require the scene to
 /// render with a perspective projection.
 /// {@category Lighting and environment}
 class DirectionalLight {
+  /// Default world-space travel direction for scene-level lights.
+  static Vector3 get defaultDirection => Vector3(-0.3, -1.0, -0.2);
+
   /// Creates a [DirectionalLight].
   ///
   /// [direction] is the direction the light travels in world space (from
@@ -59,22 +124,36 @@ class DirectionalLight {
     Vector3? direction,
     Vector3? color,
     this.intensity = 3.0,
+    this.priority = 0,
     this.castsShadow = false,
+    this.cacheStaticShadows = true,
     this.shadowFadeRange = 2.0,
     this.shadowSoftness = 0.08,
     this.shadowCascadeCount = 4,
     this.shadowMaxDistance = 150.0,
     this.shadowCascadeSplitLambda = 0.6,
+    this.firstCascadeFarBound,
+    this.cascadeOverlap = 0.0,
     this.shadowMapResolution = 1024,
     this.shadowDepthBias = 0.02,
     this.shadowNormalBias = 0.02,
     this.shadowAmbientStrength = 0.0,
+    this.shadowFilter = DirectionalShadowFilter.rotatedPoisson,
     this.shadowCasterFaces = ShadowCasterFaces.front,
-  }) : direction = direction ?? Vector3(-0.3, -1.0, -0.2),
+    this.contactShadows = false,
+    this.contactShadowDistance = 0.3,
+    this.angularRadius = 0.005,
+    this.channelMask = 0xFF,
+    this.shadowCasterChannelMask = 0xFF,
+  }) : direction = direction ?? defaultDirection,
        color = color ?? Vector3(1.0, 1.0, 1.0);
 
   /// The direction the light travels, in world space (from the light
   /// toward the scene). Need not be unit length.
+  ///
+  /// This aims the scene-level [Scene.directionalLight] convenience. The
+  /// default [DirectionalLightComponent] ignores it and uses its node's local
+  /// +Z axis. Use [DirectionalLightComponent.aimed] for another local axis.
   Vector3 direction;
 
   /// Linear RGB color of the light.
@@ -83,12 +162,29 @@ class DirectionalLight {
   /// Scalar multiplier applied to [color].
   double intensity;
 
+  /// Selects the primary directional light when a render feature supports
+  /// only one, such as cascaded shadows. Higher values win. Equal priorities
+  /// fall back to the strongest light.
+  ///
+  /// Additional directional lights still contribute direct lighting.
+  int priority;
+
   /// Whether this light casts shadows (adds a shadow-map pass).
   bool castsShadow;
 
-  /// World-space width of the band at the far shadow cascade's edge
-  /// over which shadowing fades back to lit, so the shadow distance
-  /// limit is soft rather than a hard cutoff. `0` disables the fade.
+  /// Whether nodes marked `shadowStatic` are cached across frames.
+  ///
+  /// Disable this for a light whose direction changes every frame. Rebuilding
+  /// and replaying cached tiles would add work compared with rendering all
+  /// casters directly into the frame atlas. A light that turns in small,
+  /// occasional steps (a stepped sun) can keep it on; each step refreshes the
+  /// cached cascades one per frame, so far cascades lag the turn briefly.
+  bool cacheStaticShadows;
+
+  /// World-space width over which shadowing fades back to lit before the
+  /// shadow distance, so its limit is soft rather than a hard cutoff. The
+  /// fade is at least a tenth of [shadowMaxDistance] deep, and the far
+  /// cascade's tile edge fades over this width too.
   double shadowFadeRange;
 
   /// World-space radius of the shadow penumbra. Larger values give a
@@ -102,13 +198,43 @@ class DirectionalLight {
   int shadowCascadeCount;
 
   /// View distance, in world units, out to which [computeCascades]
-  /// spreads the shadow cascades. Beyond it surfaces are unshadowed.
+  /// spreads the shadow cascades. Shadows fade out approaching it (see
+  /// [shadowFadeRange]) and surfaces beyond it are unshadowed.
   double shadowMaxDistance;
 
   /// Blends the cascade split spacing between logarithmic (`1.0`) and
   /// uniform (`0.0`). Higher values give the near cascades
   /// proportionally more resolution. Used by [computeCascades].
   double shadowCascadeSplitLambda;
+
+  // TODO(fscene): expose these two through DirectionalLightCodec; the pinned
+  // bound needs a nullable number field, which the codecs have no shape for.
+  /// View distance, in world units, at which the first cascade ends. `null`
+  /// (the default) lets [shadowCascadeSplitLambda] place it.
+  ///
+  /// Pin it to hold a known resolution over the near field, for example the
+  /// reach of a third-person camera, and let the rest of the range spread
+  /// across the remaining cascades under the usual split scheme. A pin below
+  /// the camera near plane is lifted just above it so cascade 0 keeps
+  /// thickness; a pin at or past [shadowMaxDistance] is ignored and the
+  /// automatic scheme runs, since it would collapse every later cascade onto
+  /// the far bound. Also ignored when there is only one cascade (it already
+  /// ends at [shadowMaxDistance]). Automatic bounding-sphere fitting and
+  /// texel snapping still apply.
+  /// {@category Lighting and environment}
+  double? firstCascadeFarBound;
+
+  /// Fraction of each cascade's shadow tile, measured inward from its edge,
+  /// over which it cross-fades into the next cascade, from `0.0` to `1.0`.
+  ///
+  /// `0.0` (the default) hands off hard, so a fragment takes the first cascade
+  /// whose tile contains it and the resolution change can read as a seam.
+  /// Larger values soften that seam; each cascade also widens past its split by
+  /// the same fraction of its span, so the blend band is genuinely covered by
+  /// both. `1.0` blends from the tile center outward. Fragments inside the band
+  /// cost a second cascade lookup.
+  /// {@category Lighting and environment}
+  double cascadeOverlap;
 
   /// Pixel resolution of the (square) shadow map. With cascades this is
   /// the resolution of each cascade's tile.
@@ -140,11 +266,57 @@ class DirectionalLight {
   /// sky-lit scenes that want shadows to read as shadows.
   double shadowAmbientStrength;
 
+  /// The percentage-closer filtering pattern used to sample the shadow map.
+  DirectionalShadowFilter shadowFilter;
+
+  /// Marches the camera depth buffer toward the light for small-scale
+  /// contact shadowing that shadow-map resolution and bias miss. Runs on the
+  /// screen-space occlusion chain (enabling this adds those passes even with
+  /// ambient occlusion off) and needs a perspective camera. Applies whether
+  /// or not [castsShadow] is set.
+  bool contactShadows;
+
+  /// How far the contact-shadow march reaches, in world units. Short
+  /// distances keep the effect to tight contacts; long ones read as a cheap
+  /// shadow substitute but show screen-space artifacts sooner.
+  double contactShadowDistance;
+
+  /// The light's angular radius in radians, driving how quickly
+  /// [DirectionalShadowFilter.pcss] penumbras widen with caster distance.
+  /// The default is close to the physical sun; larger values read as an
+  /// overcast or stylized key light.
+  double angularRadius;
+
   /// Which faces are rendered into the shadow map. Defaults to
   /// [ShadowCasterFaces.front]; use [ShadowCasterFaces.back] for solid,
   /// watertight geometry (e.g. voxel terrain) to remove grazing-angle
   /// self-shadow acne.
   ShadowCasterFaces shadowCasterFaces;
+
+  // TODO(fscene): expose the channel masks through the light codecs, so an
+  // authored scene can carry them.
+  /// The light channels this light illuminates, an 8-bit mask (default
+  /// `0xFF`, every channel). A node receives this light only when
+  /// `channelMask & node.lightChannelMask` is nonzero, so a zero mask on
+  /// either side never intersects and the light is skipped. Channels do not
+  /// affect image-based (environment) lighting, which every node receives.
+  ///
+  /// Deliberately independent of [shadowCasterChannelMask], which selects what
+  /// renders into the shadow map. A node can be lit without casting, or cast
+  /// without being lit.
+  /// {@category Lighting and environment}
+  int channelMask;
+
+  /// The light channels whose nodes render into this light's shadow map, an
+  /// 8-bit mask (default `0xFF`, every channel). A node casts only when
+  /// `shadowCasterChannelMask & node.lightChannelMask` is nonzero. Narrow it
+  /// to keep bulky scenery out of the cascades without changing what the light
+  /// illuminates.
+  ///
+  /// Deliberately independent of [channelMask], which selects what this light
+  /// illuminates.
+  /// {@category Lighting and environment}
+  int shadowCasterChannelMask;
 
   /// Builds the [shadowCascadeCount] shadow cascades that cover
   /// [camera]'s view out to [shadowMaxDistance], for a render target of
@@ -155,6 +327,10 @@ class DirectionalLight {
   /// camera rotates; the projection is then texel-snapped so shadow
   /// edges do not shimmer.
   ///
+  /// An orthographic camera's slices are boxes of constant cross-section, so
+  /// its splits are uniform from the near plane (the logarithmic blend exists
+  /// to follow perspective's shrinking texel footprint).
+  ///
   /// [worldDirection] is the light's world-space travel direction. When
   /// omitted it falls back to [direction] (the light's own field), which
   /// is correct for a light placed without a node transform.
@@ -163,31 +339,60 @@ class DirectionalLight {
     double aspectRatio, [
     Vector3? worldDirection,
   ]) {
-    // Cascades fit the camera frustum, which is perspective-specific.
-    final perspective = camera.projection as PerspectiveProjection;
+    // The unit-height view carries the aspect ratio; a projection the renderer
+    // bound to its view ignores it.
+    final projection = ProjectionParams.of(
+      camera.projection,
+      ui.Size(aspectRatio, 1.0),
+    );
+    final orthographic = projection.orthographic;
     final count = shadowCascadeCount.clamp(1, 4);
-    final near = perspective.near;
-    final far = shadowMaxDistance;
+    final near = projection.near;
+    final far = orthographic
+        ? math.min(shadowMaxDistance, projection.far)
+        : shadowMaxDistance;
+    final lambda = orthographic ? 0.0 : shadowCascadeSplitLambda;
 
     // Practical split scheme: a blend of logarithmic and uniform
-    // spacing, so the near cascades get proportionally more resolution.
+    // spacing, so the near cascades get proportionally more resolution. A
+    // pinned first bound takes the first split and the same scheme spreads the
+    // rest from there; a single cascade has no rest, so it keeps far.
+    // A pin at or past shadowMaxDistance leaves no range for the remaining
+    // cascades (every later split collapses onto far), so it falls back to
+    // the automatic scheme; the lower clamp stays strictly above the near
+    // plane so cascade 0 keeps thickness.
+    final bound = firstCascadeFarBound;
+    final pinned = bound != null && count > 1 && bound < far && far > near
+        ? math.max(bound, near + (far - near) * 1e-3)
+        : null;
     final splits = <double>[near];
-    for (var i = 1; i <= count; i++) {
-      final ratio = i / count;
-      final logSplit = near * math.pow(far / near, ratio);
-      final uniformSplit = near + (far - near) * ratio;
-      splits.add(
-        shadowCascadeSplitLambda * logSplit +
-            (1.0 - shadowCascadeSplitLambda) * uniformSplit,
-      );
+    if (pinned != null) splits.add(pinned);
+    final splitNear = pinned ?? near;
+    final splitCount = pinned != null ? count - 1 : count;
+    for (var i = 1; i <= splitCount; i++) {
+      final ratio = i / splitCount;
+      final uniformSplit = splitNear + (far - splitNear) * ratio;
+      if (lambda == 0.0) {
+        splits.add(uniformSplit);
+        continue;
+      }
+      final logSplit = splitNear * math.pow(far / splitNear, ratio);
+      splits.add(lambda * logSplit + (1.0 - lambda) * uniformSplit);
     }
 
-    // Camera basis and field-of-view tangents.
+    // Camera basis and the projection's lateral extents (half-fov tangents,
+    // or half sizes when orthographic).
     final forward = camera.forward;
-    final right = camera.up.cross(forward).normalized();
-    final up = forward.cross(right).normalized();
-    final tanV = math.tan(perspective.fovRadiansY * 0.5);
-    final tanH = tanV * aspectRatio;
+    final right = camera.up.cross(forward)..normalize();
+    final up = forward.cross(right)..normalize();
+    final tanRadius2 =
+        projection.scaleX * projection.scaleX +
+        projection.scaleY * projection.scaleY;
+    // Where the orthographic volume's axis sits off the eye (an offset
+    // projection shifts it across the view plane).
+    final lateralCenter =
+        right * (-projection.offsetX * projection.scaleX) +
+        up * (-projection.offsetY * projection.scaleY);
 
     final effectiveDirection = worldDirection ?? direction;
     final lightLength = effectiveDirection.length;
@@ -195,30 +400,48 @@ class DirectionalLight {
         ? Vector3(0.0, -1.0, 0.0)
         : effectiveDirection * (1.0 / lightLength);
 
+    final overlap = cascadeOverlap.clamp(0.0, 1.0);
+
     final cascades = <ShadowCascade>[];
     for (var c = 0; c < count; c++) {
-      // The eight world-space corners of this cascade's frustum slice.
-      final corners = <Vector3>[];
-      final center = Vector3.zero();
-      for (final depth in [splits[c], splits[c + 1]]) {
-        final planeCenter = camera.position + forward * depth;
-        for (final sx in const [-1.0, 1.0]) {
-          for (final sy in const [-1.0, 1.0]) {
-            final corner =
-                planeCenter +
-                right * (sx * depth * tanH) +
-                up * (sy * depth * tanV);
-            corners.add(corner);
-            center.add(corner);
-          }
-        }
-      }
-      // The slice is symmetric about the view axis, so the corner
-      // average is the center of their bounding sphere.
-      center.scale(1.0 / 8.0);
-      var radius = 0.0;
-      for (final corner in corners) {
-        radius = math.max(radius, (corner - center).length);
+      // The smallest stable sphere enclosing both rectangular end planes has
+      // its center on the view axis. Equalize the near/far corner distances,
+      // unless that point lies beyond the far plane, where the far rectangle's
+      // own circumcircle is the minimum. This keeps the rotation-invariant
+      // cascade fit while wasting less shadow-map area than a midpoint sphere.
+      final sliceNear = splits[c];
+      // Overlap fits a cascade past its split so it and its successor both
+      // cover the band the shader cross-fades over. The last cascade has no
+      // successor, so it keeps its bound.
+      final sliceFar = overlap > 0.0 && c < count - 1
+          ? splits[c + 1] + (splits[c + 1] - sliceNear) * overlap
+          : splits[c + 1];
+      final position = camera.position;
+      final Vector3 center;
+      final double radius;
+      if (orthographic) {
+        // A box slice: its bounding sphere sits at the box center.
+        final centerDepth = (sliceNear + sliceFar) * 0.5;
+        final halfLength = (sliceFar - sliceNear) * 0.5;
+        center = position + forward * centerDepth + lateralCenter;
+        radius = math.sqrt(tanRadius2 + halfLength * halfLength);
+      } else {
+        final centerDepth = math.min(
+          sliceFar,
+          (sliceNear + sliceFar) * (1.0 + tanRadius2) * 0.5,
+        );
+        center = Vector3(
+          position.x + forward.x * centerDepth,
+          position.y + forward.y * centerDepth,
+          position.z + forward.z * centerDepth,
+        );
+        final nearRadius2 =
+            (centerDepth - sliceNear) * (centerDepth - sliceNear) +
+            sliceNear * sliceNear * tanRadius2;
+        final farRadius2 =
+            (sliceFar - centerDepth) * (sliceFar - centerDepth) +
+            sliceFar * sliceFar * tanRadius2;
+        radius = math.sqrt(math.max(nearRadius2, farRadius2));
       }
 
       cascades.add(
@@ -267,46 +490,63 @@ class DirectionalLight {
     Vector3 sphereCenter,
     double sphereRadius,
   ) {
-    final up = lightDir.y.abs() > 0.99
-        ? Vector3(0.0, 0.0, 1.0)
-        : Vector3(0.0, 1.0, 0.0);
-    // The eye sits far toward the sun so occluders casting long shadows still
-    // render into this cascade (see [_casterReachRadii]).
-    final eye = sphereCenter - lightDir * (sphereRadius * _casterReachRadii);
-    final view = _lookAt(eye, sphereCenter, up);
+    final fx = lightDir.x;
+    final fy = lightDir.y;
+    final fz = lightDir.z;
+    final useZUp = fy.abs() > 0.99;
+    final rx0 = useZUp ? -fy : fz;
+    final ry0 = useZUp ? fx : 0.0;
+    final rz0 = useZUp ? 0.0 : -fx;
+    final inverseRightLength =
+        1.0 / math.sqrt(rx0 * rx0 + ry0 * ry0 + rz0 * rz0);
+    final rx = rx0 * inverseRightLength;
+    final ry = ry0 * inverseRightLength;
+    final rz = rz0 * inverseRightLength;
+    final ux = fy * rz - fz * ry;
+    final uy = fz * rx - fx * rz;
+    final uz = fx * ry - fy * rx;
 
-    const near = 0.0;
-    final far = sphereRadius * (_casterReachRadii + _forwardMarginRadii);
-    final s = sphereRadius * 2.0;
-    final ortho = Matrix4(
-      2.0 / s,
-      0.0,
-      0.0,
-      0.0, //
-      0.0,
-      2.0 / s,
-      0.0,
-      0.0, //
-      0.0,
-      0.0,
-      1.0 / (far - near),
-      0.0, //
-      0.0,
-      0.0,
-      -near / (far - near),
-      1.0, //
-    );
-    final matrix = ortho * view;
+    final inverseRadius = 1.0 / sphereRadius;
+    final inverseDepth =
+        inverseRadius / (_casterReachRadii + _forwardMarginRadii);
+    var tx =
+        -(rx * sphereCenter.x + ry * sphereCenter.y + rz * sphereCenter.z) *
+        inverseRadius;
+    var ty =
+        -(ux * sphereCenter.x + uy * sphereCenter.y + uz * sphereCenter.z) *
+        inverseRadius;
+    final tz =
+        (-(fx * sphereCenter.x + fy * sphereCenter.y + fz * sphereCenter.z) +
+            sphereRadius * _casterReachRadii) *
+        inverseDepth;
 
     // Texel-snap against the world origin so the cascade's texel grid
     // is stable as the camera (and so the cascade) moves.
-    final reference = matrix.transformed(Vector4(0.0, 0.0, 0.0, 1.0));
     final resolution = shadowMapResolution.toDouble();
-    final texelX = (reference.x * 0.5 + 0.5) * resolution;
-    final texelY = (reference.y * 0.5 + 0.5) * resolution;
+    final texelX = (tx * 0.5 + 0.5) * resolution;
+    final texelY = (ty * 0.5 + 0.5) * resolution;
     final offsetX = (texelX.roundToDouble() - texelX) / resolution * 2.0;
     final offsetY = (texelY.roundToDouble() - texelY) / resolution * 2.0;
-    return Matrix4.translation(Vector3(offsetX, offsetY, 0.0)) * matrix;
+    tx += offsetX;
+    ty += offsetY;
+    return Matrix4(
+      rx * inverseRadius,
+      ux * inverseRadius,
+      fx * inverseDepth,
+      0.0, //
+      ry * inverseRadius,
+      uy * inverseRadius,
+      fy * inverseDepth,
+      0.0, //
+      rz * inverseRadius,
+      uz * inverseRadius,
+      fz * inverseDepth,
+      0.0, //
+      tx,
+      ty,
+      tz,
+      1.0, //
+    );
   }
 
   static Matrix4 _lookAt(Vector3 position, Vector3 target, Vector3 up) {
@@ -342,7 +582,10 @@ class DirectionalLight {
 /// the node moves the light. The analytic contribution is layered on top of
 /// the image-based-lighting ambient term, the same as [DirectionalLight].
 ///
-/// Point lights do not cast shadows.
+/// When [castsShadow] is true and the scene's point-shadow budget has room,
+/// the renderer renders six perspective depth faces around the light into the
+/// shared shadow atlas and the light is occluded by geometry between it and
+/// the surface.
 /// {@category Lighting and environment}
 class PointLight {
   /// Creates a [PointLight].
@@ -358,6 +601,16 @@ class PointLight {
     this.intensity = 1.0,
     this.range = 0.0,
     this.falloffExponent = 2.0,
+    this.radius = 0.0,
+    this.castsShadow = false,
+    this.shadowMapResolution = 512,
+    this.shadowNear = 0.1,
+    this.shadowDepthBias = 0.0,
+    this.shadowNormalBias = 0.1,
+    this.shadowSoftness = 1.0,
+    this.shadowCasterFaces = ShadowCasterFaces.front,
+    this.channelMask = 0xFF,
+    this.shadowCasterChannelMask = 0xFF,
   }) : color = color ?? Vector3(1.0, 1.0, 1.0);
 
   /// Linear RGB color of the light.
@@ -374,8 +627,177 @@ class PointLight {
   /// The distance-falloff exponent. `2` (the default) is the physical
   /// inverse square; lower values are an artistic control that lets the
   /// light reach further without blowing out its near field (a hero light
-  /// touching distant scenery). Values at or below zero are clamped.
+  /// touching distant scenery). `0` disables the distance falloff, leaving
+  /// only the [range] window; negative values are clamped to `0`.
   double falloffExponent;
+
+  /// World-space radius of the emitter (a bulb's size). Glossy reflections
+  /// widen to the light's apparent size, so a near-mirror shows a small disc
+  /// of bounded brightness instead of a point of unbounded radiance, and the
+  /// inverse-square falloff stops growing inside it. `0` is a point source.
+  double radius;
+
+  /// Whether this light casts a shadow. When true, the renderer renders six
+  /// perspective depth faces around the light if the scene's point-shadow
+  /// budget has room (shadow-casting point lights are limited; the rest
+  /// shade unshadowed). Six faces cost six depth passes, so this is the most
+  /// expensive shadow type per light.
+  bool castsShadow;
+
+  /// Pixel resolution of each (square) cube face. The faces render at this
+  /// size unless the frame's shadows overflow the shared atlas, which halves
+  /// every spot and point shadow until they fit.
+  int shadowMapResolution;
+
+  /// Near clip distance of each face's shadow frustum. Geometry closer to
+  /// the light than this does not occlude.
+  double shadowNear;
+
+  /// Window-space depth bias subtracted from the receiver before the shadow
+  /// test. Defaults to `0` for the same reason as [SpotLight.shadowDepthBias]
+  /// (a constant bias misbehaves across a perspective depth range); the
+  /// normal-offset bias below does the work instead.
+  double shadowDepthBias;
+
+  /// World-space offset along the surface normal applied to the receiver
+  /// before the shadow lookup ("normal-offset shadows"). The main
+  /// acne/peter-panning control; world-space, so very small scenes may want
+  /// a smaller value.
+  double shadowNormalBias;
+
+  /// Radius of the soft-shadow PCF kernel, in shadow-map texels. `0` gives a
+  /// hard edge.
+  double shadowSoftness;
+
+  /// Which faces are rendered into the shadow map. [ShadowCasterFaces.back]
+  /// (second-depth) suits solid geometry; [ShadowCasterFaces.front] is the
+  /// general default.
+  ShadowCasterFaces shadowCasterFaces;
+
+  /// The light channels this light illuminates, an 8-bit mask (default
+  /// `0xFF`, every channel). A node receives this light only when
+  /// `channelMask & node.lightChannelMask` is nonzero, so a zero mask on
+  /// either side never intersects. Channels do not affect image-based
+  /// (environment) lighting, which every node receives.
+  ///
+  /// Gates the lighting only; [shadowCasterChannelMask] selects what renders
+  /// into this light's shadow faces.
+  /// {@category Lighting and environment}
+  int channelMask;
+
+  /// The light channels whose nodes render into this light's shadow faces, an
+  /// 8-bit mask (default `0xFF`, every channel). A node casts only when
+  /// `shadowCasterChannelMask & node.lightChannelMask` is nonzero.
+  ///
+  /// Deliberately independent of [channelMask], the same way a spot's is.
+  /// {@category Lighting and environment}
+  int shadowCasterChannelMask;
+
+  /// The far plane of the shadow faces: the light's [range], or a default
+  /// reach when the range is infinite (mirrors [SpotLight]).
+  double get shadowFar => range > 0.0 ? range : 100.0;
+
+  /// The world -> clip matrix that renders face [face] (0..5, the +X, -X,
+  /// +Y, -Y, +Z, -Z axes) of this light's shadow cube for a light at
+  /// [worldPosition]. A 90 degree square frustum from [shadowNear] to
+  /// [shadowFar]. The per-face basis must stay in lockstep with the
+  /// dominant-axis face selection in material_shadow_sampling.glsl
+  /// (SamplePointShadow), which reconstructs the same mapping analytically.
+  Matrix4 pointShadowFaceViewProjection(Vector3 worldPosition, int face) {
+    final right = _pointFaceRight[face];
+    final up = _pointFaceUp[face];
+    final forward = _pointFaceForward[face];
+    final view = Matrix4(
+      right.x,
+      up.x,
+      forward.x,
+      0.0, //
+      right.y,
+      up.y,
+      forward.y,
+      0.0, //
+      right.z,
+      up.z,
+      forward.z,
+      0.0, //
+      -right.dot(worldPosition),
+      -up.dot(worldPosition),
+      -forward.dot(worldPosition),
+      1.0, //
+    );
+    final projection = PerspectiveProjection(
+      fovRadiansY: math.pi / 2.0,
+      near: shadowNear,
+      far: shadowFar,
+    ).getProjectionMatrix(1.0);
+    return projection * view;
+  }
+
+  static final List<Vector3> _pointFaceForward = [
+    Vector3(1, 0, 0), Vector3(-1, 0, 0), //
+    Vector3(0, 1, 0), Vector3(0, -1, 0), //
+    Vector3(0, 0, 1), Vector3(0, 0, -1), //
+  ];
+  static final List<Vector3> _pointFaceRight = [
+    Vector3(0, 0, -1), Vector3(0, 0, 1), //
+    Vector3(-1, 0, 0), Vector3(1, 0, 0), //
+    Vector3(1, 0, 0), Vector3(-1, 0, 0), //
+  ];
+  static final List<Vector3> _pointFaceUp = [
+    Vector3(0, 1, 0), Vector3(0, 1, 0), //
+    Vector3(0, 0, 1), Vector3(0, 0, 1), //
+    Vector3(0, 1, 0), Vector3(0, 1, 0), //
+  ];
+}
+
+/// A rectangle that emits light from its face, shaded with linearly
+/// transformed cosines so the highlight stretches and the falloff follows
+/// the panel's true shape and area.
+///
+/// Attach one by adding a `RectAreaLightComponent` to a node. The rectangle
+/// lies in the node's local XY plane, [width] along local X and [height]
+/// along local Y, emitting along local +Z (matching the directional-light
+/// aim convention). One-sided; the back face emits nothing. Area lights cast
+/// no shadows.
+/// {@category Lighting and environment}
+class RectAreaLight {
+  /// Creates a [RectAreaLight].
+  RectAreaLight({
+    Vector3? color,
+    this.intensity = 1.0,
+    this.width = 1.0,
+    this.height = 1.0,
+    this.range = 0.0,
+    this.channelMask = 0xFF,
+  }) : color = color ?? Vector3(1.0, 1.0, 1.0);
+
+  /// Linear RGB color of the light.
+  Vector3 color;
+
+  /// Scalar multiplier applied to [color]; the emitted radiance of the
+  /// panel's surface. The received light also grows with the panel's area.
+  double intensity;
+
+  /// The rectangle's world-space width along the node's local X axis
+  /// (before node scale).
+  double width;
+
+  /// The rectangle's world-space height along the node's local Y axis
+  /// (before node scale).
+  double height;
+
+  /// World-space distance from the panel's center at which its influence
+  /// windows to zero. `0` means infinite range (the form factor's own
+  /// inverse-square falloff still applies).
+  double range;
+
+  /// The light channels this panel illuminates, an 8-bit mask (default
+  /// `0xFF`, every channel). A node receives this light only when
+  /// `channelMask & node.lightChannelMask` is nonzero, so a zero mask on
+  /// either side never intersects. Channels do not affect image-based
+  /// (environment) lighting, which every node receives.
+  /// {@category Lighting and environment}
+  int channelMask;
 }
 
 /// A light that radiates from a world-space point within a cone, combining a
@@ -404,6 +826,7 @@ class SpotLight {
     this.intensity = 1.0,
     this.range = 0.0,
     this.falloffExponent = 2.0,
+    this.radius = 0.0,
     Vector3? direction,
     this.innerConeAngle = 0.0,
     this.outerConeAngle = math.pi / 4.0,
@@ -413,7 +836,10 @@ class SpotLight {
     this.shadowDepthBias = 0.0,
     this.shadowNormalBias = 0.1,
     this.shadowSoftness = 1.0,
+    this.shadowFieldOfView,
     this.shadowCasterFaces = ShadowCasterFaces.front,
+    this.channelMask = 0xFF,
+    this.shadowCasterChannelMask = 0xFF,
   }) : color = color ?? Vector3(1.0, 1.0, 1.0),
        direction = direction ?? Vector3(0.0, -1.0, 0.0);
 
@@ -429,6 +855,9 @@ class SpotLight {
 
   /// The distance-falloff exponent (see [PointLight.falloffExponent]).
   double falloffExponent;
+
+  /// World-space radius of the emitter (see [PointLight.radius]).
+  double radius;
 
   /// The cone's aim, in the owning node's local space. Need not be unit
   /// length. Rotated to world by the node's transform.
@@ -447,7 +876,9 @@ class SpotLight {
   /// room (shadow-casting spots are limited; the rest shade unshadowed).
   bool castsShadow;
 
-  /// Pixel resolution of this spot's (square) shadow map tile.
+  /// Pixel resolution of this spot's (square) shadow map. It renders at this
+  /// size unless the frame's shadows overflow the shared atlas, which halves
+  /// every spot and point shadow until they fit.
   int shadowMapResolution;
 
   /// Near clip distance of the shadow frustum. Geometry closer to the light
@@ -471,11 +902,37 @@ class SpotLight {
   /// hard edge.
   double shadowSoftness;
 
+  /// Vertical field of view of the shadow frustum, in radians, or null to
+  /// cover the cone ([outerConeAngle] with a small margin). A narrower frustum
+  /// spends the tile's texels on the core of a wide, soft-edged cone.
+  double? shadowFieldOfView;
+
   /// Which faces are rendered into the shadow map. [ShadowCasterFaces.back]
   /// (second-depth) removes the shadow detaching from a solid caster's base
   /// (peter-panning) by recording the far side; [ShadowCasterFaces.front] is
   /// the general default.
   ShadowCasterFaces shadowCasterFaces;
+
+  /// The light channels this spot illuminates, an 8-bit mask (default `0xFF`,
+  /// every channel). A node receives this light only when
+  /// `channelMask & node.lightChannelMask` is nonzero, so a zero mask on
+  /// either side never intersects. Channels do not affect image-based
+  /// (environment) lighting, which every node receives.
+  ///
+  /// Gates the lighting only; [shadowCasterChannelMask] selects what renders
+  /// into this spot's shadow map.
+  /// {@category Lighting and environment}
+  int channelMask;
+
+  /// The light channels whose nodes render into this spot's shadow map, an
+  /// 8-bit mask (default `0xFF`, every channel). A node casts only when
+  /// `shadowCasterChannelMask & node.lightChannelMask` is nonzero.
+  ///
+  /// Deliberately independent of [channelMask]: a node excluded from the
+  /// lighting still casts unless this mask drops it too, so hiding geometry
+  /// from a spot takes clearing it here as well.
+  /// {@category Lighting and environment}
+  int shadowCasterChannelMask;
 
   /// The world -> clip matrix that renders and samples this spot's perspective
   /// shadow map, for a light at [worldPosition] aimed along [worldDirection]
@@ -498,7 +955,9 @@ class SpotLight {
     final far = range > 0.0 ? range : 100.0;
     // A small margin past the outer cone so its lit edge sits inside the
     // frustum rather than on its clipped border.
-    final fovY = math.min(2.0 * outerConeAngle * 1.05, math.pi * 0.98);
+    final fovY =
+        shadowFieldOfView ??
+        math.min(2.0 * outerConeAngle * 1.05, math.pi * 0.98);
     final projection = PerspectiveProjection(
       fovRadiansY: fovY,
       near: shadowNear,
@@ -549,6 +1008,64 @@ class ShadowCascade {
   final double radius;
 }
 
+/// Forces the full lit entries everywhere, so parity tests can render the
+/// same frame with and without the lean tier.
+bool debugDisableLeanLighting = false;
+
+/// Whether a frame with these features may draw with the lean lit entries:
+/// every feature `FLUTTER_SCENE_LEAN_LIGHTING` compiles out must be off, or
+/// compiled out of the full entries too ([compiledOut]), in which case both
+/// tiers draw the same thing.
+@internal
+bool leanLightingAllowed({
+  required bool irradianceField,
+  required int rectAreaLightCount,
+  required bool environmentBlending,
+  required bool ambientOcclusion,
+  required int pointShadowTileCount,
+  Set<LightingFeature> compiledOut = const {},
+}) {
+  bool on(LightingFeature feature, bool enabled) =>
+      enabled && !compiledOut.contains(feature);
+  return shadingTierOverride ??
+      (!debugDisableLeanLighting &&
+          !on(LightingFeature.irradianceField, irradianceField) &&
+          !on(LightingFeature.rectAreaLights, rectAreaLightCount > 0) &&
+          !on(LightingFeature.environmentBlending, environmentBlending) &&
+          !on(LightingFeature.ambientOcclusion, ambientOcclusion) &&
+          !on(LightingFeature.pointShadows, pointShadowTileCount > 0));
+}
+
+final Set<LightingFeature> _warnedCompiledOut = {};
+
+/// Prints once per feature, in debug builds, when [enabled] uses a feature
+/// in [compiledOut], which the scene then draws without.
+@internal
+void debugWarnCompiledOutLightingFeatures(
+  Set<LightingFeature> enabled,
+  Set<LightingFeature> compiledOut,
+) {
+  if (!kDebugMode) return;
+  for (final feature in enabled) {
+    if (!compiledOut.contains(feature) || !_warnedCompiledOut.add(feature)) {
+      continue;
+    }
+    debugPrint(
+      'flutter_scene: the scene uses ${feature.key}, which this build '
+      'compiled out of the lit shaders, so it draws without it. Remove '
+      '${feature.key}: false from lighting_features in the pubspec to '
+      'compile it back in.',
+    );
+  }
+}
+
+/// Forces every eligible draw onto the lean (true) or full (false) lit entries
+/// regardless of the frame's features, or null to decide per frame. Set only
+/// around a warm-up frame whose image is discarded, to compile a tier's
+/// pipelines before the scene needs them.
+@internal
+bool? shadingTierOverride;
+
 /// The lighting state handed to a [Material] when it binds for a draw.
 ///
 /// Bundles the image-based-lighting [EnvironmentMap] (and the scene's
@@ -563,6 +1080,7 @@ class Lighting {
     this.environmentIntensity = 1.0,
     Matrix3? environmentTransform,
     this.diffuseShTexture,
+    this.irradianceField,
     this.directionalLight,
     this.directionalLightDirection,
     this.punctualParamsTexture,
@@ -570,22 +1088,43 @@ class Lighting {
     this.punctualParamsCount = 0,
     this.punctualIndexWidth = 0,
     this.punctualIndexHeight = 0,
+    this.froxels,
     this.spotShadowCount = 0,
+    this.pointShadowTileCount = 0,
+    this.rectAreaLightCount = 0,
+    @Deprecated('Each spot carries its own shadow parameters.')
     this.spotShadowDepthBias = 0.0,
+    @Deprecated('Each spot carries its own shadow parameters.')
     this.spotShadowNormalBias = 0.0,
+    @Deprecated('Each spot carries its own shadow parameters.')
     this.spotShadowSoftness = 0.0,
     this.shadowMap,
+    this.shadowAtlas,
     this.cascades = const [],
     this.ssaoMap,
     this.specularOcclusionMode = 0.0,
+    this.ssaoDirectLightAffect = 0.0,
+    this.ssaoMultiBounce = 0.0,
+    this.ssaoBentNormals = false,
+    this.ssaoContactShadows = false,
+    this.ssaoIndirectLight = false,
     this.viewportSize = ui.Size.zero,
     this.fog,
     this.sceneDepthLinear,
+    this.filteredSceneColor,
+    this.transmissionFilterBandCount = 0,
     this.cameraPosition,
     this.cameraForward,
-    this.tanHalfFovX = 0.0,
-    this.tanHalfFovY = 0.0,
+    this.cameraRight,
+    this.cameraUp,
+    this.projectionScaleX = 0.0,
+    this.projectionScaleY = 0.0,
+    this.projectionOffsetX = 0.0,
+    this.projectionOffsetY = 0.0,
+    this.orthographic = false,
     this.time = 0.0,
+    this.planarReflectionsSuppressed = false,
+    this.surfaceDebugViews = false,
   }) : environmentTransform = environmentTransform ?? Matrix3.identity();
 
   /// The image-based-lighting environment in effect for this draw.
@@ -594,6 +1133,39 @@ class Lighting {
   /// The scene's distance fog, or null when fog is off for this frame. Applied
   /// per-fragment by every material in linear HDR before tone mapping.
   final Fog? fog;
+
+  /// The rect area lights packed into the punctual light data this frame.
+  @internal
+  final int rectAreaLightCount;
+
+  /// Whether every feature the lean lit entries compile out is off this frame
+  /// (see `FLUTTER_SCENE_LEAN_LIGHTING` in `material_lighting.glsl`), so a
+  /// draw may use them. The draw's environment must also carry no parallax
+  /// box (see [Material.usesLeanVariant]).
+  @internal
+  bool get allowsLeanShading => leanLightingAllowed(
+    irradianceField: irradianceField != null,
+    rectAreaLightCount: rectAreaLightCount,
+    environmentBlending: environmentMapB != null && environmentBlend > 0.0,
+    ambientOcclusion: ssaoMap != null || ssaoIndirectLight,
+    pointShadowTileCount: pointShadowTileCount,
+    compiledOut: compiledOutLightingFeatures,
+  );
+
+  /// The [LightingFeature]s this frame uses. A parallax box on a material's
+  /// own environment override is not counted.
+  @internal
+  Set<LightingFeature> get usedLightingFeatures => {
+    if (irradianceField != null) LightingFeature.irradianceField,
+    if (rectAreaLightCount > 0) LightingFeature.rectAreaLights,
+    if (environmentMapB != null && environmentBlend > 0.0)
+      LightingFeature.environmentBlending,
+    if (ssaoMap != null || ssaoIndirectLight) LightingFeature.ambientOcclusion,
+    if (pointShadowTileCount > 0) LightingFeature.pointShadows,
+    if (environmentMap.parallaxBoxCenter != null &&
+        environmentMap.parallaxBoxHalfExtents != null)
+      LightingFeature.parallaxReflection,
+  };
 
   /// A secondary environment cross-faded with [environmentMap] by
   /// [environmentBlend], or null when a single environment is in effect.
@@ -618,6 +1190,12 @@ class Lighting {
   /// texture is bound.
   final gpu.Texture? diffuseShTexture;
 
+  /// The world-space irradiance field in effect for this draw, or null when
+  /// it is off. Its atlas carries the diffuse-SH strip in its first two rows,
+  /// so it is bound in place of [diffuseShTexture] when present and the field
+  /// costs no additional sampler.
+  final IrradianceFieldBinding? irradianceField;
+
   /// The scene's directional light, or null when there isn't one.
   final DirectionalLight? directionalLight;
 
@@ -636,7 +1214,15 @@ class Lighting {
   /// The per-frame light-index texture: each item's
   /// `[lightListOffset, +lightListCount)` slice indexes into
   /// [punctualParamsTexture]. Null when no item is reached by any light.
+  /// In froxel mode ([froxels] non-null) callers set this to the froxel data
+  /// texture instead, which the shader reads through the same sampler.
   final gpu.Texture? punctualIndexTexture;
+
+  /// This view's froxel clustering, or null when the view shades through the
+  /// per-object light lists (a degenerate projection, non-uniform light
+  /// channels, or clustering disabled). When set, [punctualIndexTexture] and
+  /// its dimensions describe the froxel data texture.
+  final FroxelLighting? froxels;
 
   /// Number of light rows in [punctualParamsTexture]. Zero leaves punctual
   /// lighting off (only [directionalLight] and the ambient term contribute).
@@ -647,20 +1233,37 @@ class Lighting {
   final int punctualIndexWidth;
   final int punctualIndexHeight;
 
-  /// Number of shadow-casting spots this frame; their tiles follow the
-  /// directional cascades in [shadowMap] and their matrices ride in
+  /// Number of shadow-casting spots this frame; their tiles are in
+  /// [shadowMap], and their matrices, tiles, and shadow parameters ride in
   /// [punctualParamsTexture]. Zero disables spot shadow sampling.
   final int spotShadowCount;
 
-  /// Shared spot-shadow sampling parameters.
+  /// Number of atlas tiles claimed by shadow-casting point lights this frame
+  /// (two per caster, each packing four quarter-tile cube faces) in
+  /// [shadowMap]. Zero disables point shadow sampling.
+  final int pointShadowTileCount;
+
+  /// Unused; each spot carries its own shadow parameters.
+  @Deprecated('Each spot carries its own shadow parameters.')
   final double spotShadowDepthBias;
+
+  /// Unused; each spot carries its own shadow parameters.
+  @Deprecated('Each spot carries its own shadow parameters.')
   final double spotShadowNormalBias;
+
+  /// Unused; each spot carries its own shadow parameters.
+  @Deprecated('Each spot carries its own shadow parameters.')
   final double spotShadowSoftness;
 
-  /// The cascaded shadow map atlas (a depth-in-`.r` texture holding the
-  /// cascade tiles as a horizontal strip) for [directionalLight], or
-  /// null when shadows are off for this frame. Sampled with [cascades].
+  /// The shared shadow atlas (a depth-in-`.r` texture holding the cascade,
+  /// spot, and point light tiles) for [directionalLight] and the punctual
+  /// lights, or null when shadows are off for this frame. Sampled with
+  /// [cascades].
   final gpu.Texture? shadowMap;
+
+  /// Where the tiles of [shadowMap] are.
+  @internal
+  final ShadowAtlasLayout? shadowAtlas;
 
   /// The shadow cascades matching [shadowMap], near-to-far, or empty
   /// when there is no shadow map this frame.
@@ -676,8 +1279,27 @@ class Lighting {
   /// `SpecularAmbientOcclusionMode.index`.
   final double specularOcclusionMode;
 
-  /// The color-pass render-target size, used to map `gl_FragCoord` into the
-  /// occlusion texture's UV. Zero when occlusion is off.
+  /// Fraction of screen-space occlusion applied to analytic direct lights.
+  final double ssaoDirectLightAffect;
+
+  /// How much occluded indirect diffuse converges toward the surface albedo
+  /// instead of black (the multi-bounce approximation).
+  final double ssaoMultiBounce;
+
+  /// Whether [ssaoMap]'s gba channels carry a packed view-space bent normal.
+  final bool ssaoBentNormals;
+
+  /// Whether [ssaoMap]'s g channel carries the sun contact-shadow term.
+  final bool ssaoContactShadows;
+
+  /// Whether [ssaoMap] carries gathered indirect radiance in rgb with the
+  /// visibility in a (instead of visibility in r).
+  final bool ssaoIndirectLight;
+
+  /// The color-pass render-target size, which maps `gl_FragCoord` into the
+  /// occlusion texture's UV and into the screen UV a material samples its
+  /// scene inputs at. Always the pass dimensions, independent of whether
+  /// occlusion is on.
   final ui.Size viewportSize;
 
   /// The opaque geometry's linear (planar view-space) depth texture for
@@ -686,26 +1308,70 @@ class Lighting {
   /// material asked for it. Same texture the SSAO/SSR passes consume.
   final gpu.Texture? sceneDepthLinear;
 
-  /// The scene color snapshot taken between the opaque and translucent
-  /// phases, for materials that declare `RenderInput.opaqueSceneColor`
-  /// (refraction). Null during the opaque phase and when unrequested; the
-  /// scene pass sets it before translucent draws encode.
+  /// Accumulated scene color behind materials that declare
+  /// `RenderInput.opaqueSceneColor` (refraction). Null when unrequested.
   gpu.Texture? opaqueSceneColor;
 
-  /// Camera world position and normalized forward direction for this view,
+  /// Compact roughness-filtered atlas of [opaqueSceneColor]. Null unless the
+  /// current material requests [RenderInput.filteredSceneColor].
+  gpu.Texture? filteredSceneColor;
+
+  /// Number of valid roughness bands in [filteredSceneColor].
+  int transmissionFilterBandCount;
+
+  /// Camera world position and normalized basis directions for this view,
   /// letting a material compute its fragment's planar view depth
   /// (`dot(worldPos - cameraPosition, cameraForward)`) to compare against
   /// [sceneDepthLinear]. Null when no material requests scene inputs.
   final Vector3? cameraPosition;
   final Vector3? cameraForward;
 
-  /// Tangents of the half field of view (x and y), letting a material
-  /// project world positions to screen UV (screen-space marches). Zero
-  /// for non-perspective cameras; materials treat that as unavailable.
-  final double tanHalfFovX;
-  final double tanHalfFovY;
+  /// Normalized world-space right/up axes used to project refracted volume
+  /// exits back into the scene-color image.
+  final Vector3? cameraRight;
+  final Vector3? cameraUp;
+
+  /// The view-space width per unit of NDC, letting a material project world
+  /// positions to screen UV (screen-space marches): the half-fov tangent for a
+  /// perspective camera (at unit depth), the half width for an orthographic
+  /// one. Zero when unavailable.
+  final double projectionScaleX;
+
+  /// The view-space height per unit of NDC, as [projectionScaleX].
+  final double projectionScaleY;
+
+  /// The NDC x position of the view axis, nonzero only for an off-center
+  /// projection.
+  final double projectionOffsetX;
+
+  /// The NDC y position of the view axis, as [projectionOffsetX].
+  final double projectionOffsetY;
+
+  /// Whether the camera projection is orthographic (parallel view rays), so
+  /// view-space x and y do not scale with depth.
+  final bool orthographic;
+
+  /// The perspective half-fov tangent along x, zero for an orthographic
+  /// camera.
+  @Deprecated('Use projectionScaleX, which also covers orthographic cameras.')
+  double get tanHalfFovX => orthographic ? 0.0 : projectionScaleX;
+
+  /// The perspective half-fov tangent along y, zero for an orthographic
+  /// camera.
+  @Deprecated('Use projectionScaleY, which also covers orthographic cameras.')
+  double get tanHalfFovY => orthographic ? 0.0 : projectionScaleY;
 
   /// Seconds since the scene started rendering, for engine-driven material
   /// animation (the same clock custom post passes receive).
   final double time;
+
+  /// Whether this draw is inside a planar reflection capture, where mirror
+  /// materials bind no capture and fall back to their base look so captures
+  /// never recurse.
+  final bool planarReflectionsSuppressed;
+
+  /// Whether a surface debug view may show on this draw, so a material draws
+  /// with its shader built with the views (see [Material.fragmentShaderForLighting]).
+  @internal
+  final bool surfaceDebugViews;
 }

@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' hide Matrix4;
@@ -5,15 +7,83 @@ import 'package:flutter_scene/src/camera.dart';
 import 'package:flutter_scene/src/components/component.dart';
 import 'package:flutter_scene/src/components/instanced_mesh_component.dart';
 import 'package:flutter_scene/src/components/mesh_component.dart';
+import 'package:flutter_scene/src/geometry/mesh_data.dart';
+import 'package:flutter_scene/src/geometry/morph_targets.dart';
+import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
+import 'package:flutter_scene/src/light.dart' show ShadowCastingMode;
 import 'package:flutter_scene/src/runtime_importer/runtime_importer.dart';
 import 'package:flutter_scene/src/scene.dart';
 import 'package:flutter_scene/src/animation.dart';
 import 'package:flutter_scene/src/mesh.dart';
+import 'package:flutter_scene/src/render/debug_view.dart';
 import 'package:flutter_scene/src/render/render_layers.dart';
 import 'package:flutter_scene/src/render/render_scene.dart';
 import 'package:flutter_scene/src/skin.dart';
 import 'package:vector_math/vector_math.dart';
 import 'package:vector_math/vector_math.dart' as vm;
+
+/// Visits [items] in order while tolerating mutation by [visit].
+///
+/// Pass [index] and [justVisited] to resume after the caller visited
+/// `items[index]` itself and found the list changed.
+void _visitMutable<T extends Object>(
+  List<T> items,
+  void Function(T item) visit, {
+  int index = 0,
+  T? justVisited,
+}) {
+  HashSet<T>? visited;
+  var resumed = justVisited;
+  while (resumed != null || index < items.length) {
+    final T item;
+    if (resumed != null) {
+      item = resumed;
+      resumed = null;
+    } else {
+      item = items[index];
+      final tracked = visited;
+      if (tracked != null && tracked.contains(item)) {
+        index++;
+        continue;
+      }
+      visit(item);
+    }
+    final tracked = visited;
+
+    // Unmutated and detachment paths stay linear and allocation-free.
+    // Insertion before the cursor creates identity tracking.
+    if (index < items.length && identical(items[index], item)) {
+      tracked?.add(item);
+      index++;
+      continue;
+    }
+
+    final detached =
+        (item is Component && !item.isAttached) ||
+        (item is Node && item.parent == null);
+    if (detached) {
+      tracked?.add(item);
+      continue;
+    }
+
+    final currentIndex = items.indexWhere(
+      (candidate) => identical(candidate, item),
+    );
+    if (currentIndex <= index) {
+      tracked?.add(item);
+      continue;
+    }
+
+    if (tracked == null) {
+      visited = HashSet<T>.identity()
+        ..addAll(items.take(currentIndex + 1))
+        ..add(item);
+    } else {
+      tracked.add(item);
+    }
+    index = 0;
+  }
+}
 
 /// A `Node` represents a single element in a 3D scene graph.
 ///
@@ -69,6 +139,64 @@ base class Node implements SceneGraph {
   /// inherited by children.
   int layers = kRenderLayerDefault;
 
+  /// Where this node's meshes draw within their pass, lowest first. Draws
+  /// sort by it before anything else: opaque ones before their state and
+  /// depth sort, translucent ones before their back-to-front sort. Use it to
+  /// pin the order of overlapping translucent surfaces that depth sorting
+  /// gets wrong (a thing seen through glass, or parts of one object). The
+  /// default 0 leaves ordering to the renderer. Not inherited by children.
+  // TODO(render-order-fscene): carry it in the .fscene document so authored
+  // scenes and the editor can set it.
+  double renderOrder = 0.0;
+
+  // TODO(fscene): serialize this mask (NodeSpec field + json + diff).
+  /// The light channels this node's meshes occupy, an 8-bit bitmask. A light
+  /// reaches them only when its own channel mask intersects this one
+  /// (`light.channelMask & lightChannelMask != 0`), so a light can be aimed at
+  /// a subset of the scene without a second scene graph. `0xFF` (the default)
+  /// takes every channel; `0` takes none and leaves the meshes with only
+  /// image-based lighting, which channels never gate. Not inherited by
+  /// children; set it on each mesh-bearing node.
+  ///
+  /// A directional light's `shadowCasterChannelMask` tests against this same
+  /// value, so a node can be lit without casting into that light's shadow map
+  /// and the other way around.
+  /// {@category Scene graph}
+  int lightChannelMask = 0xFF;
+
+  /// A surface debug view for this subtree, overriding the scene's
+  /// `Scene.debug.view`. Null (the default) inherits from the nearest
+  /// ancestor that sets one, then the scene. [DebugView.none] excludes the
+  /// subtree from an active scene view, so it shades normally.
+  /// {@category Scene graph}
+  DebugView? get debugView => _debugView;
+  set debugView(DebugView? value) {
+    if (identical(_debugView, value)) return;
+    if ((_debugView == null) != (value == null)) {
+      _debugViewOverrideCount += value == null ? -1 : 1;
+    }
+    _debugView = value;
+  }
+
+  DebugView? _debugView;
+
+  /// How many nodes currently set [debugView], across every scene. Zero
+  /// means the per-item resolution can be skipped this frame.
+  @internal
+  static int get debugViewOverrideCount => _debugViewOverrideCount;
+  static int _debugViewOverrideCount = 0;
+
+  /// The nearest [debugView] up this node's ancestry, or null when no
+  /// ancestor sets one.
+  @internal
+  DebugView? get effectiveDebugView {
+    for (Node? node = this; node != null; node = node._parent) {
+      final view = node._debugView;
+      if (view != null) return view;
+    }
+    return null;
+  }
+
   /// Marks this node's meshes as static shadow casters: their geometry,
   /// material coverage, and world transform are promised not to change while
   /// mounted, so the engine may render them into cached shadow-map tiles that
@@ -82,6 +210,29 @@ base class Node implements SceneGraph {
   /// should stay dynamic, since their cached shadows would not follow a
   /// camera-dependent displacement.
   bool shadowStatic = false;
+
+  /// How this node's meshes cast shadows. Defaults to [ShadowCastingMode.on].
+  ///
+  /// [ShadowCastingMode.off] excludes them from every shadow map (they still
+  /// draw); [ShadowCastingMode.shadowsOnly] does the reverse, casting while
+  /// staying out of the color image. This does not affect whether the meshes
+  /// receive shadows. Ands with each `MeshPrimitive.castsShadow`, and is not
+  /// inherited by children; set it on each mesh-bearing node.
+  /// {@category Scene graph}
+  ShadowCastingMode shadowCastingMode = ShadowCastingMode.on;
+
+  /// Whether this node's meshes cast shadows.
+  ///
+  /// A two-state view of [shadowCastingMode]: reading reports whether the
+  /// mode casts at all, and writing selects [ShadowCastingMode.on] or
+  /// [ShadowCastingMode.off]. Prefer setting the mode directly, which also
+  /// reaches the double-sided and shadows-only cases.
+  @Deprecated('Use shadowCastingMode instead.')
+  bool get castsShadows => shadowCastingMode != ShadowCastingMode.off;
+
+  @Deprecated('Use shadowCastingMode instead.')
+  set castsShadows(bool value) =>
+      shadowCastingMode = value ? ShadowCastingMode.on : ShadowCastingMode.off;
 
   /// Whether scene raycasts (`Scene.raycast`) test this node's meshes.
   ///
@@ -97,13 +248,37 @@ base class Node implements SceneGraph {
   /// The transform of this node relative to its parent: position,
   /// rotation, and scale.
   ///
-  /// Assigning marks this node and its descendants' cached world
-  /// transforms stale, and this node and its ancestors' cached bounds
-  /// stale. Mutating the returned matrix in place does not, so call
-  /// [markTransformDirty] after an in-place edit.
+  /// Prefer [position], [rotation], and [scale] for the common case, or
+  /// assign a whole matrix. Both mark this node and its descendants' cached
+  /// world transforms stale, and this node and its ancestors' cached bounds
+  /// stale.
+  ///
+  /// The getter returns the live matrix, so editing it in place does NOT
+  /// mark anything stale and the node silently will not move (debug builds
+  /// throw on the next read). To edit in place, use [mutateLocalTransform],
+  /// which dirties for you, or assign a fresh matrix
+  /// (`node.localTransform = node.localTransform.clone()..translateByVector3(...)`).
   Matrix4 get localTransform => _localTransform;
   set localTransform(Matrix4 value) {
     _localTransform = value;
+    _localTransformTrs = null;
+    markTransformDirty();
+  }
+
+  /// Edits [localTransform] in place through [edit], then marks the node
+  /// stale.
+  ///
+  /// The correct way to reach for the raw matrix, since a bare
+  /// `localTransform.translateByVector3(...)` mutates the live matrix without
+  /// dirtying the cache and the node silently will not move. [position],
+  /// [rotation], and [scale] cover most edits without a matrix.
+  ///
+  /// ```dart
+  /// node.mutateLocalTransform((m) => m.translateByVector3(Vector3(0.0, 1.0, 0.0)));
+  /// ```
+  /// {@category Scene graph}
+  void mutateLocalTransform(void Function(Matrix4 transform) edit) {
+    edit(_localTransform);
     _localTransformTrs = null;
     markTransformDirty();
   }
@@ -126,26 +301,177 @@ base class Node implements SceneGraph {
     markTransformDirty();
   }
 
+  /// This node's position relative to its parent.
+  ///
+  /// The getter returns a copy, so editing it does not move the node, and
+  /// debug builds throw on such an edit. Assign to move the node
+  /// (`node.position = Vector3(0, 1, 0)`, or `node.position += ...`).
+  /// Setting leaves [rotation] and [scale] alone.
+  /// {@category Scene graph}
+  Vector3 get position {
+    assert(_debugCheckTransformHandouts());
+    final trs = _localTransformTrs;
+    final value = trs != null
+        ? trs.translation.clone()
+        : _localTransform.getTranslation();
+    assert(_debugRecordHandout('position', value, value.clone()));
+    return value;
+  }
+
+  set position(Vector3 value) {
+    assert(_debugForgetHandout('position'));
+    _localTransformTrs?.translation.setFrom(value);
+    _localTransform.setTranslation(value);
+    markTransformDirty();
+  }
+
+  /// This node's rotation relative to its parent.
+  ///
+  /// Same copy rules as [position]. Setting leaves the position and scale
+  /// alone, and records the decomposition, so all three read back what was
+  /// set.
+  /// {@category Scene graph}
+  Quaternion get rotation {
+    assert(_debugCheckTransformHandouts());
+    final value = _decomposedLocalTransform().rotation.clone();
+    assert(_debugRecordHandout('rotation', value, value.clone()));
+    return value;
+  }
+
+  set rotation(Quaternion value) {
+    assert(_debugForgetHandout('rotation'));
+    final trs = _decomposedLocalTransform();
+    trs.rotation.setFrom(value);
+    setLocalTransformTrs(trs);
+  }
+
+  /// This node's scale relative to its parent.
+  ///
+  /// Same copy rules as [position]. Setting leaves the position and
+  /// rotation alone. A scale set here, or recorded by an importer, reads
+  /// back exactly; on a node whose transform arrived as a matrix the
+  /// getter decomposes it, which reports a mirror on X whichever axis the
+  /// matrix actually mirrored.
+  /// {@category Scene graph}
+  Vector3 get scale {
+    assert(_debugCheckTransformHandouts());
+    final value = _decomposedLocalTransform().scale.clone();
+    assert(_debugRecordHandout('scale', value, value.clone()));
+    return value;
+  }
+
+  set scale(Vector3 value) {
+    assert(_debugForgetHandout('scale'));
+    final trs = _decomposedLocalTransform();
+    trs.scale.setFrom(value);
+    setLocalTransformTrs(trs);
+  }
+
+  // The decomposition of [localTransform], the authored one when the node
+  // carries it and a fresh decompose otherwise. A derived result is not
+  // stored, so reading never promotes a decomposed mirror to authored data.
+  DecomposedTransform _decomposedLocalTransform() {
+    final authored = _localTransformTrs;
+    if (authored != null) return authored;
+    final translation = Vector3.zero();
+    final rotation = Quaternion.identity();
+    final scale = Vector3.zero();
+    _localTransform.decompose(translation, rotation, scale);
+    return DecomposedTransform(
+      translation: translation,
+      rotation: rotation,
+      scale: scale,
+    );
+  }
+
   // Cached world-space transform, valid while _worldTransformDirty is
   // false. Recomputed lazily by globalTransform and by the render walk.
   final Matrix4 _worldTransform = Matrix4.identity();
   bool _worldTransformDirty = true;
+  int _worldTransformVersion = 0;
+
+  // Copy of _localTransform as it stood when _worldTransform was last
+  // computed, so a cache hit can catch an in-place edit that skipped
+  // markTransformDirty. Only the asserts below write it, so it stays null in
+  // release builds and costs nothing there.
+  Matrix4? _debugLocalTransformShadow;
 
   // Whether this node's accumulated transform reverses triangle winding (an
   // odd number of negative-determinant transforms up the chain). Cached
   // alongside _worldTransform and invalidated by the same dirty flag.
   bool _windingFlipped = false;
 
-  /// When true, this node's own transform is treated as a coordinate-system
-  /// convention rather than a geometry mirror, and excluded from
-  /// [windingFlipped]. The importers set this on the synthesized scene root
-  /// that flips glTF's handedness (`scale(1, 1, -1)`), so that flip does not
-  /// reverse cull winding the way a real mirror node should.
-  bool excludeFromWindingParity = false;
-
   /// The skin attached to this node, used for skeletal animation. Set by
   /// importers (both the scene importer and the runtime glTF/GLB loader).
   Skin? skin;
+
+  // This node instance's morph target weights, lazily seeded from the mesh's
+  // defaults on first access. Per instance so clones sharing one morphed
+  // geometry can hold different expressions, matching glTF's node.weights
+  // override of mesh.weights.
+  Float32List? _morphWeights;
+
+  MorphTargetData? get _meshMorphTargets => mesh?.morphTargets;
+
+  /// The number of morph targets on this node's mesh, or zero when the mesh
+  /// has none.
+  int get morphTargetCount => _meshMorphTargets?.targetCount ?? 0;
+
+  /// The morph target names from the source asset (`extras.targetNames`),
+  /// empty strings for unnamed targets. Empty when the mesh has no targets.
+  List<String> get morphTargetNames =>
+      _meshMorphTargets?.targetNames ?? const [];
+
+  /// The mesh-authored default morph weights, or null when the mesh has no
+  /// targets. Returns a copy.
+  Float32List? get defaultMorphWeights {
+    final defaults = _meshMorphTargets?.defaultWeights;
+    return defaults == null ? null : Float32List.fromList(defaults);
+  }
+
+  /// This node's current morph target weights, or null when the mesh has no
+  /// targets. Returns a copy; drive weights through [setMorphWeight] or
+  /// [setMorphWeights].
+  Float32List? get morphWeights {
+    final live = internalMorphWeights;
+    return live == null ? null : Float32List.fromList(live);
+  }
+
+  /// Sets the weight of morph target [index] on this node instance.
+  ///
+  /// Throws a [StateError] when the mesh has no morph targets and a
+  /// [RangeError] when [index] is outside `[0, morphTargetCount)`.
+  void setMorphWeight(int index, double value) {
+    final live = internalMorphWeights;
+    if (live == null) {
+      throw StateError("This node's mesh has no morph targets");
+    }
+    live[index] = value;
+  }
+
+  /// Replaces morph weights on this node instance, in target order. Entries
+  /// beyond the mesh's target count are ignored; missing trailing entries
+  /// keep their current value.
+  void setMorphWeights(List<double> values) {
+    final live = internalMorphWeights;
+    if (live == null) {
+      throw StateError("This node's mesh has no morph targets");
+    }
+    for (var i = 0; i < values.length && i < live.length; i++) {
+      live[i] = values[i];
+    }
+  }
+
+  /// The live weight storage the renderer and animation system read and
+  /// write, or null when the mesh has no morph targets.
+  @internal
+  Float32List? get internalMorphWeights {
+    final data = _meshMorphTargets;
+    if (data == null) return null;
+    final live = _morphWeights;
+    if (live != null && live.length == data.targetCount) return live;
+    return _morphWeights = Float32List.fromList(data.defaultWeights);
+  }
 
   /// Assigns the world-space transform of this node, automatically computing
   /// the [localTransform] needed to place the node at [transform] given the
@@ -160,9 +486,9 @@ base class Node implements SceneGraph {
     } else {
       // Solve `transform == parent.globalTransform * localTransform` for
       // localTransform. (`Matrix4.invert` returns the determinant and mutates
-      // the receiver — `copyInverse` is the non-destructive version.)
+      // the receiver. `copyInverse` is the non-destructive version.)
       final parentInverse = Matrix4.identity();
-      parent.globalTransform.copyInverse(parentInverse);
+      parentInverse.copyInverse(parent.globalTransform);
       localTransform = parentInverse * transform;
     }
   }
@@ -173,10 +499,13 @@ base class Node implements SceneGraph {
   /// Cached: O(1) when the cache is current, recomputed up the parent
   /// chain only after a transform change.
   Matrix4 get globalTransform {
-    if (!_worldTransformDirty) return _worldTransform;
+    assert(_debugCheckTransformHandouts());
+    if (!_worldTransformDirty) {
+      assert(_debugCheckLocalTransformUnmutated());
+      return _worldTransform;
+    }
     final parent = _parent;
-    final selfFlip =
-        !excludeFromWindingParity && _localTransform.determinant() < 0;
+    final selfFlip = _localTransform.determinant() < 0;
     if (parent == null) {
       _worldTransform.setFrom(_localTransform);
       _windingFlipped = selfFlip;
@@ -189,7 +518,189 @@ base class Node implements SceneGraph {
       _windingFlipped = selfFlip != parent._windingFlipped;
     }
     _worldTransformDirty = false;
+    _worldTransformVersion++;
+    assert(_debugSnapshotLocalTransform());
     return _worldTransform;
+  }
+
+  /// The world-space direction this node's local `+Z` axis points along (unit
+  /// length), the forward axis [lookAt] aims.
+  /// {@category Scene graph}
+  Vector3 get forward {
+    final world = globalTransform.storage;
+    return Vector3(world[8], world[9], world[10]).normalized();
+  }
+
+  /// The world-space direction this node's local `+X` axis points along (unit
+  /// length), pointing right when viewed along [forward] with [up] upward.
+  /// {@category Scene graph}
+  Vector3 get right {
+    final world = globalTransform.storage;
+    return Vector3(world[0], world[1], world[2]).normalized();
+  }
+
+  /// The world-space direction this node's local `+Y` axis points along (unit
+  /// length).
+  /// {@category Scene graph}
+  Vector3 get up {
+    final world = globalTransform.storage;
+    return Vector3(world[4], world[5], world[6]).normalized();
+  }
+
+  /// Orients this node so its forward axis (local `+Z`) points at [target] in
+  /// world space, keeping [up] as the reference up (defaults to `+Y`). Only
+  /// the node's rotation changes; its world position and scale are preserved.
+  ///
+  /// `+Z` is the engine's forward convention: cameras look down it,
+  /// directional and spot lights aim down it, and imported models face it, so
+  /// this aims any of them. [up] must not be parallel to the direction from
+  /// the node to [target]; for a straight-down or straight-up view pass
+  /// `Vector3(0, 0, 1)` or `Vector3(0, 0, -1)` instead of `Vector3(0, 1, 0)`.
+  /// {@category Scene graph}
+  void lookAt(Vector3 target, {Vector3? up}) =>
+      lookAtFrom(globalTransform.getTranslation(), target, up: up);
+
+  /// Places the node at [eye] and orients its forward axis (local `+Z`) at
+  /// [target] in world space. The imperative camera one-liner, positioning and
+  /// aiming in a single call; the node's world scale is preserved. See
+  /// [lookAt] for the forward-axis convention and the [up] constraint.
+  /// {@category Scene graph}
+  void lookAtFrom(Vector3 eye, Vector3 target, {Vector3? up}) {
+    final world = globalTransform.storage;
+    final scale = Vector3(
+      Vector3(world[0], world[1], world[2]).length,
+      Vector3(world[4], world[5], world[6]).length,
+      Vector3(world[8], world[9], world[10]).length,
+    );
+    globalTransform = _lookAtMatrix(
+      eye,
+      target,
+      up ?? Vector3(0.0, 1.0, 0.0),
+      scale,
+    );
+  }
+
+  /// A local transform placing an object at [eye] with its forward axis (local
+  /// `+Z`) facing [target], and [up] as the reference up (defaults to `+Y`).
+  ///
+  /// The static counterpart to [lookAt], for the construction and declarative
+  /// paths: pass it to `Node(localTransform: ...)` or a declarative node's
+  /// `transform:`. See [lookAt] for the forward-axis convention and the [up]
+  /// constraint.
+  /// {@category Scene graph}
+  static Matrix4 lookAtTransform(Vector3 eye, Vector3 target, {Vector3? up}) =>
+      _lookAtMatrix(
+        eye,
+        target,
+        up ?? Vector3(0.0, 1.0, 0.0),
+        Vector3(1.0, 1.0, 1.0),
+      );
+
+  // Builds the world transform whose `+Z` faces [target] from [eye] with the
+  // given per-axis [scale]. The rotation is the inverse of the equivalent view
+  // basis, so a CameraComponent on the node renders the same view a
+  // PerspectiveCamera(position: eye, target: target) would.
+  static Matrix4 _lookAtMatrix(
+    Vector3 eye,
+    Vector3 target,
+    Vector3 up,
+    Vector3 scale,
+  ) {
+    final viewDirection = target - eye;
+    assert(
+      viewDirection.length2 > 1e-12,
+      'lookAt target equals the eye, so the direction is undefined. Move '
+      'target away from eye.',
+    );
+    assert(
+      up.cross(viewDirection).length2 > 1e-12,
+      'lookAt up is parallel to the eye-to-target direction, so the basis is '
+      'degenerate. Use an up that is not parallel to it; for a straight-down '
+      'or straight-up view use Vector3(0, 0, 1) or Vector3(0, 0, -1).',
+    );
+    final forward = viewDirection.normalized();
+    final right = up.cross(forward).normalized();
+    final trueUp = forward.cross(right).normalized();
+    return Matrix4(
+      right.x * scale.x,
+      right.y * scale.x,
+      right.z * scale.x,
+      0.0, //
+      trueUp.x * scale.y,
+      trueUp.y * scale.y,
+      trueUp.z * scale.y,
+      0.0, //
+      forward.x * scale.z,
+      forward.y * scale.z,
+      forward.z * scale.z,
+      0.0, //
+      eye.x,
+      eye.y,
+      eye.z,
+      1.0, //
+    );
+  }
+
+  // Records _localTransform alongside the world transform just cached.
+  bool _debugSnapshotLocalTransform() {
+    (_debugLocalTransformShadow ??= Matrix4.zero()).setFrom(_localTransform);
+    return true;
+  }
+
+  // Debug-only record of what each of the position/rotation/scale getters
+  // last handed out, as a check that the copy still holds the value it was
+  // given. Only assert-invoked helpers write it, so it stays null in release
+  // builds and costs nothing there.
+  Map<String, bool Function()>? _debugTransformHandouts;
+
+  bool _debugRecordHandout(String property, Object value, Object snapshot) {
+    (_debugTransformHandouts ??= {})[property] = () => value == snapshot;
+    return true;
+  }
+
+  // Drops the record for [property]. Read, edit the copy, assign it back is
+  // the supported way to move a node, so assigning clears the suspicion.
+  bool _debugForgetHandout(String property) {
+    _debugTransformHandouts?.remove(property);
+    return true;
+  }
+
+  // Throws when a copy handed out by position, rotation, or scale was edited
+  // in place, an edit that cannot reach the node.
+  bool _debugCheckTransformHandouts() {
+    final handouts = _debugTransformHandouts;
+    if (handouts == null) return true;
+    for (final entry in handouts.entries) {
+      if (entry.value()) continue;
+      final property = entry.key;
+      handouts.clear();
+      throw StateError(
+        'Node "$name": node.$property returns a copy, and that copy was '
+        'edited in place, so the node did not move. Assign the value instead '
+        '(node.$property = ...), or clone it first when you want scratch.',
+      );
+    }
+    return true;
+  }
+
+  // Throws when _localTransform changed without the cache being invalidated,
+  // which only an in-place edit can do.
+  bool _debugCheckLocalTransformUnmutated() {
+    final shadow = _debugLocalTransformShadow;
+    if (shadow == null || shadow == _localTransform) return true;
+    throw StateError(
+      'Node "$name": localTransform was mutated in place, so its cached world '
+      'transform is stale and the node will not move. Assign a new matrix '
+      '(node.localTransform = ...) or call node.markTransformDirty() after an '
+      'in-place edit.',
+    );
+  }
+
+  /// Changes whenever this node's world transform is recomputed.
+  @internal
+  int get worldTransformVersion {
+    globalTransform;
+    return _worldTransformVersion;
   }
 
   /// Whether this node's accumulated transform reverses triangle winding (a
@@ -207,6 +718,15 @@ base class Node implements SceneGraph {
   /// The parent node of this node in the scene graph.
   Node? get parent => _parent;
   bool _isSceneRoot = false;
+
+  /// Whether an importer synthesized this node as an imported scene's root.
+  @internal
+  bool isImportRoot = false;
+
+  /// Whether the engine named this node (an import root or the scene root),
+  /// so its name may collide with an authored one.
+  @internal
+  bool get hasEngineAssignedName => isImportRoot || _isSceneRoot;
 
   /// The collection of [MeshPrimitive] objects that represent the 3D
   /// geometry and material properties of this node.
@@ -242,6 +762,18 @@ base class Node implements SceneGraph {
   // Whether this node and every ancestor is visible, recomputed each
   // frame by [scenePrePass].
   bool _effectiveVisible = false;
+
+  /// Whether this node and every ancestor is visible right now. Light
+  /// collection reads it so a hidden node's lights stop contributing the
+  /// way its meshes stop drawing. Walks ancestors rather than reading the
+  /// pre-pass cache so it holds before the first frame too.
+  @internal
+  bool get internalEffectiveVisible {
+    for (Node? current = this; current != null; current = current.parent) {
+      if (!current.visible) return false;
+    }
+    return true;
+  }
 
   // The components attached to this node, in attach order.
   final List<Component> _components = [];
@@ -308,21 +840,13 @@ base class Node implements SceneGraph {
 
   void _mount(RenderScene renderScene) {
     _renderScene = renderScene;
-    for (final component in _components) {
-      component.mount();
-    }
-    for (final child in children) {
-      child._mount(renderScene);
-    }
+    _visitMutable(_components, (component) => component.mount());
+    _visitMutable(children, (child) => child._mount(renderScene));
   }
 
   void _unmount() {
-    for (final child in children) {
-      child._unmount();
-    }
-    for (final component in _components) {
-      component.unmount();
-    }
+    _visitMutable(children, (child) => child._unmount());
+    _visitMutable(_components, (component) => component.unmount());
     _renderScene = null;
   }
 
@@ -414,6 +938,140 @@ base class Node implements SceneGraph {
     for (final child in children) {
       yield* child.meshNodes;
     }
+  }
+
+  /// This subtree's geometry flattened into one snapshot, with every
+  /// descendant transform baked into the vertices.
+  ///
+  /// [transform] places the result. The default identity leaves the data in
+  /// this node's local space, which is the frame a collider attached to this
+  /// node expects; pass [globalTransform] for world space instead, which is
+  /// the frame for a collider on a node that has none of its own.
+  ///
+  /// Baking matters because physics does not simulate scale, so a collider
+  /// can never pick up a scale from the graph the way a mesh does. Pick the
+  /// frame so that whatever the collider ends up on carries only a
+  /// translation and a rotation. Runtime glTF import is the case to watch,
+  /// since [fromGlbAsset] roots its model under the source handedness flip,
+  /// which has to go into the vertices rather than onto the collider:
+  ///
+  /// ```dart
+  /// final model = await Node.fromGlbAsset('assets/ground.glb');
+  /// final ground = Node(name: 'ground')..add(model);
+  /// ground.addComponent(
+  ///   Collider(
+  ///     shape: model
+  ///         .extractMeshData(transform: model.localTransform)
+  ///         .toTriMeshShape(),
+  ///   ),
+  /// );
+  /// ```
+  ///
+  /// Scenes from [loadScene] carry that flip in their vertices already, so
+  /// there the default frame is the one to use.
+  ///
+  /// An attribute missing from any one primitive is dropped from the whole
+  /// result, since the merged mesh carries a single attribute set. Skinned
+  /// geometry contributes its bind pose.
+  ///
+  /// Throws a [StateError] when the subtree holds no triangles, or holds
+  /// geometry this cannot read: caller-managed vertex buffers
+  /// (`Geometry.isReadable` is false), non-triangle primitives, or instanced
+  /// meshes, none of which can be flattened into a single mesh.
+  /// {@category Geometry}
+  MeshData extractMeshData({Matrix4? transform}) {
+    final parts = <MeshData>[];
+    _collectMeshData(transform ?? Matrix4.identity(), parts);
+    if (parts.isEmpty) {
+      throw StateError(
+        'Node "$name" has no triangle geometry in its subtree to extract',
+      );
+    }
+    return MeshData.merge(_reduceToSharedAttributes(parts));
+  }
+
+  void _collectMeshData(Matrix4 worldTransform, List<MeshData> parts) {
+    if (_instancedMeshComponents.isNotEmpty) {
+      throw StateError(
+        'Node "$name" carries an instanced mesh, which extractMeshData '
+        'cannot flatten; build the per-instance meshes yourself',
+      );
+    }
+    for (final component in _meshComponents) {
+      for (final primitive in component.mesh.primitives) {
+        final geometry = primitive.geometry;
+        if (!geometry.isReadable) {
+          throw StateError(
+            'Node "$name" has geometry with no readable CPU data; it was '
+            'built from a caller-managed vertex buffer',
+          );
+        }
+        final data = geometry.extractMeshData();
+        if (data.primitiveType != gpu.PrimitiveType.triangle) {
+          throw StateError(
+            'Node "$name" has ${data.primitiveType.name} geometry; '
+            'extractMeshData flattens triangles only',
+          );
+        }
+        if (data.triangleCount == 0) continue;
+        parts.add(
+          worldTransform.isIdentity() ? data : data.transformed(worldTransform),
+        );
+      }
+    }
+    for (final child in children) {
+      child._collectMeshData(
+        worldTransform.multiplied(child.localTransform),
+        parts,
+      );
+    }
+  }
+
+  /// Strips each part down to the attributes every part carries, so
+  /// [MeshData.merge] (which requires one shared attribute set) accepts them.
+  static List<MeshData> _reduceToSharedAttributes(List<MeshData> parts) {
+    if (parts.length == 1) return parts;
+    final normals = parts.every((p) => p.normals != null);
+    final texCoords = parts.every((p) => p.texCoords != null);
+    final texCoords1 = parts.every((p) => p.texCoords1 != null);
+    final colors = parts.every((p) => p.colors != null);
+    final tangents = parts.every((p) => p.tangents != null);
+    final shared = <String, int>{};
+    for (final entry in parts.first.customAttributes.entries) {
+      final components = entry.value.components;
+      final inAll = parts.every(
+        (p) => p.customAttributes[entry.key]?.components == components,
+      );
+      if (inAll) shared[entry.key] = components;
+    }
+
+    if (normals &&
+        texCoords &&
+        texCoords1 &&
+        colors &&
+        tangents &&
+        shared.length == parts.first.customAttributes.length &&
+        parts.every((p) => p.customAttributes.length == shared.length)) {
+      return parts;
+    }
+
+    return [
+      for (final part in parts)
+        MeshData(
+          positions: part.positions,
+          vertexCount: part.vertexCount,
+          normals: normals ? part.normals : null,
+          texCoords: texCoords ? part.texCoords : null,
+          texCoords1: texCoords1 ? part.texCoords1 : null,
+          colors: colors ? part.colors : null,
+          tangents: tangents ? part.tangents : null,
+          indices: part.indices,
+          primitiveType: part.primitiveType,
+          customAttributes: {
+            for (final name in shared.keys) name: part.customAttributes[name]!,
+          },
+        ),
+    ];
   }
 
   /// Whether this node's subtree would survive frustum culling against
@@ -545,24 +1203,45 @@ base class Node implements SceneGraph {
   ///
   /// No offline conversion is required, useful for runtime use cases such
   /// as user-uploaded models, network-loaded assets, or model editors.
+  /// [onWarning], when given, receives non-fatal import issues (an
+  /// unrecognized extension, an image that fell back to a placeholder);
+  /// without it they print instead.
+  ///
+  /// [maxTextureSize], when given, caps the longest side of every texture. A
+  /// larger image is scaled down as it decodes, keeping its aspect ratio, so
+  /// its full-size pixels are never held.
   ///
   /// Example:
   /// ```dart
   /// final bytes = await rootBundle.load('assets/dash.glb');
   /// final node = await Node.fromGlbBytes(bytes.buffer.asUint8List());
   /// ```
-  static Future<Node> fromGlbBytes(Uint8List bytes) {
-    return importGlb(bytes);
+  static Future<Node> fromGlbBytes(
+    Uint8List bytes, {
+    GltfWarningCallback? onWarning,
+    int? maxTextureSize,
+  }) {
+    return importGlb(
+      bytes,
+      onWarning: onWarning,
+      maxTextureSize: maxTextureSize,
+    );
   }
 
   /// Convenience wrapper for [fromGlbBytes] that loads from the asset bundle.
-  static Future<Node> fromGlbAsset(String assetPath) async {
+  static Future<Node> fromGlbAsset(
+    String assetPath, {
+    GltfWarningCallback? onWarning,
+    int? maxTextureSize,
+  }) async {
     final byteData = await rootBundle.load(assetPath);
     return importGlb(
       byteData.buffer.asUint8List(
         byteData.offsetInBytes,
         byteData.lengthInBytes,
       ),
+      onWarning: onWarning,
+      maxTextureSize: maxTextureSize,
     );
   }
 
@@ -571,9 +1250,13 @@ base class Node implements SceneGraph {
   ///
   /// Multi-file glTF keeps its geometry buffer and images in separate
   /// files referenced by relative URI. [resolveUri] fetches each of
-  /// those resources by URI — for example downloading them relative to
-  /// the `.gltf`'s own URL, or reading sibling files from disk.
-  /// `data:` URIs are decoded internally and never reach [resolveUri].
+  /// those resources by URI, percent-decoded — for example downloading
+  /// them relative to the `.gltf`'s own URL, or reading sibling files
+  /// from disk. `data:` URIs are decoded internally and never reach
+  /// [resolveUri]. A document with more than one buffer is supported;
+  /// its buffers are concatenated and rebased before use. [onWarning],
+  /// when given, receives non-fatal import issues; without it they
+  /// print instead.
   ///
   /// For single-file `.glb` models use [fromGlbBytes] instead.
   ///
@@ -587,8 +1270,15 @@ base class Node implements SceneGraph {
   static Future<Node> fromGltfBytes(
     Uint8List gltfJson, {
     required GltfResourceResolver resolveUri,
+    GltfWarningCallback? onWarning,
+    int? maxTextureSize,
   }) {
-    return importGltf(gltfJson, resolveUri: resolveUri);
+    return importGltf(
+      gltfJson,
+      resolveUri: resolveUri,
+      onWarning: onWarning,
+      maxTextureSize: maxTextureSize,
+    );
   }
 
   /// This list allows the node to act as a parent in the scene graph hierarchy. Transformations
@@ -825,15 +1515,15 @@ base class Node implements SceneGraph {
     // reskinned independently); the geometry and materials stay shared.
     Node result = Node(
       name: name,
-      localTransform: localTransform,
+      localTransform: localTransform.clone(),
       mesh: mesh?.clone(),
     );
     result.isJoint = isJoint;
+    result.isImportRoot = isImportRoot;
     result._localTransformTrs = _localTransformTrs?.clone();
-    // Preserve the coordinate-convention flag so a cloned scene root's
-    // handedness flip is still excluded from winding parity (otherwise the
-    // clone renders with reversed cull winding: see-through, inverted geometry).
-    result.excludeFromWindingParity = excludeFromWindingParity;
+    result._morphWeights = _morphWeights == null
+        ? null
+        : Float32List.fromList(_morphWeights!);
     result._animations.addAll(_animations);
     // Components opt into cloning through [Component.cloneFor]; mesh
     // components are excluded because the mesh is already cloned through the
@@ -884,8 +1574,10 @@ base class Node implements SceneGraph {
     if (restPoseOf != null) {
       for (final animation in _animations) {
         for (final channel in animation.channels) {
-          final nodeName = channel.bindTarget.nodeName;
-          final target = nodeName == name ? this : getChildByName(nodeName);
+          final target = resolveAnimationTarget(
+            this,
+            channel.bindTarget.nodeName,
+          );
           if (target == null) continue;
           final pose = restPoseOf(target);
           if (pose != null) target.localTransform = pose;
@@ -922,14 +1614,22 @@ base class Node implements SceneGraph {
   /// tick. [ancestorsVisible] is whether every ancestor of this node is
   /// visible, and defaults to `true` for the root.
   void scenePrePass(double deltaSeconds, [bool ancestorsVisible = true]) {
-    _effectiveVisible = ancestorsVisible && visible;
-
-    // Components tick whenever the node is mounted, independent of
-    // visibility. An index loop tolerates a component adding or removing
-    // a sibling component during its own update.
-    for (int i = 0; i < _components.length; i++) {
-      _components[i].tick(deltaSeconds);
+    // Components tick whenever the node is mounted, independent of visibility.
+    // These loops stay closure-free while nothing mutates the lists; a
+    // mutation hands the rest of the walk to [_visitMutable].
+    for (var i = 0; i < _components.length; i++) {
+      final component = _components[i];
+      component.tick(deltaSeconds);
+      if (i < _components.length && identical(_components[i], component)) {
+        continue;
+      }
+      _tickComponentsFrom(i, component, deltaSeconds);
+      break;
     }
+
+    // After the tick, so a component that shows or hides its node does so
+    // this frame.
+    _effectiveVisible = ancestorsVisible && visible;
 
     if (_effectiveVisible) {
       _animationPlayer?.update(deltaSeconds);
@@ -948,9 +1648,33 @@ base class Node implements SceneGraph {
         instancedMeshComponent.hideRenderItem();
       }
     }
-    for (final child in children) {
+    for (var i = 0; i < children.length; i++) {
+      final child = children[i];
       child.scenePrePass(deltaSeconds, _effectiveVisible);
+      if (i < children.length && identical(children[i], child)) continue;
+      _prePassChildrenFrom(i, child, deltaSeconds);
+      break;
     }
+  }
+
+  // The closures live here, off the per-node path, so [scenePrePass] does
+  // not allocate a capture context.
+  void _tickComponentsFrom(int index, Component visited, double dt) {
+    _visitMutable(
+      _components,
+      (component) => component.tick(dt),
+      index: index,
+      justVisited: visited,
+    );
+  }
+
+  void _prePassChildrenFrom(int index, Node visited, double dt) {
+    _visitMutable(
+      children,
+      (child) => child.scenePrePass(dt, _effectiveVisible),
+      index: index,
+      justVisited: visited,
+    );
   }
 
   /// Walks this node's subtree once per physics substep and dispatches
@@ -960,11 +1684,7 @@ base class Node implements SceneGraph {
   /// before the physics world's step. Traversal order is parent before
   /// children, matching [scenePrePass].
   void sceneFixedPass(double fixedDt) {
-    for (int i = 0; i < _components.length; i++) {
-      _components[i].fixedTick(fixedDt);
-    }
-    for (final child in children) {
-      child.sceneFixedPass(fixedDt);
-    }
+    _visitMutable(_components, (component) => component.fixedTick(fixedDt));
+    _visitMutable(children, (child) => child.sceneFixedPass(fixedDt));
   }
 }

@@ -2,10 +2,8 @@
 /// binary package.
 ///
 /// Builds a [SceneDocument] from a parsed glTF document, then packages it as
-/// a `.fsceneb` container. Geometry is packed with the shared
-/// [packGltfPrimitive], so a primitive's vertex/index payload bytes are
-/// identical to the runtime GLB importer's (validated by byte-comparison
-/// tests).
+/// a `.fsceneb` container. Geometry uses the runtime importer's shared packer
+/// with native coordinate baking enabled.
 ///
 /// Pure Dart (no `dart:ui` / Flutter GPU), so it runs in the build-hook
 /// isolate. Ids are derived deterministically from the binary chunk, so
@@ -25,11 +23,19 @@ import 'package:image/image.dart' as img;
 import 'package:vector_math/vector_math.dart';
 
 import 'package:scene/scene.dart';
+
 import '../../../geometry/interleaved_layout.dart';
+import '../../../texture/basisu/basis_ktx2.dart';
+import '../../../texture/block_alignment.dart';
+import '../../../texture/ktx2/ktx2.dart';
 import '../../../texture/ktx2_image.dart';
 import '../../../texture/mipmap.dart';
+import '../../texture_roles.dart';
 import '../gltf/accessor.dart';
+import '../gltf/animation_pointer.dart';
 import '../gltf/bounds_baker.dart';
+import '../gltf/coordinate_policy.dart';
+import '../../gltf_light_units.dart';
 import '../gltf/primitive_packer.dart';
 import '../gltf/types.dart';
 
@@ -39,22 +45,30 @@ Uint8List emitFsceneb(
   GltfDocument doc,
   Uint8List bufferData, {
   bool compressTextures = false,
+  bool alignForCompression = false,
 }) => writeFsceneb(
-  buildSceneDocument(doc, bufferData, compressTextures: compressTextures),
+  buildSceneDocument(
+    doc,
+    bufferData,
+    compressTextures: compressTextures,
+    alignForCompression: alignForCompression,
+  ),
 );
 
 /// Builds an `.fscene` [SceneDocument] from a parsed glTF document.
 ///
-/// The document is declared right-handed ([Handedness.right]); the realizer
-/// applies the glTF-to-engine mirror, so no per-node winding flip is baked in.
+/// Spatial data is converted to native scene coordinates during emission.
 ///
 /// When [compressTextures] is set, images are stored as mipped, supercompressed
 /// KTX2 block payloads (`format: 'ktx2'`) instead of raw `rgba8`, shrinking the
-/// container; the realizer transcodes or decodes them at load.
+/// container; the realizer transcodes or decodes them at load. An image that is
+/// not block aligned is stored uncompressed, or resampled up to alignment when
+/// [alignForCompression] is also set.
 SceneDocument buildSceneDocument(
   GltfDocument doc,
   Uint8List bufferData, {
   bool compressTextures = false,
+  bool alignForCompression = false,
 }) {
   // The document id stays content-derived, so distinct imports get distinct
   // ids, but local ids are minted from a fixed session: a node's id then
@@ -66,9 +80,6 @@ SceneDocument buildSceneDocument(
     documentId: DocumentId.generate(Random(_seedFrom(bufferData))),
     allocator: IdAllocator(session: _kImporterIdSession),
   );
-  document.stage
-    ..upAxis = UpAxis.y
-    ..handedness = Handedness.right;
   document.generator = 'flutter_scene glTF importer';
 
   // Pre-mint a stable id per glTF node so child/joint/animation-target
@@ -77,6 +88,10 @@ SceneDocument buildSceneDocument(
 
   // Textures, then materials (which reference textures), then mesh geometry
   // (which references materials).
+  // TODO(gltf-sampler): glTF samplers are dropped here, so offline-imported
+  // textures always repeat. Carry wrap and filter modes on the texture
+  // resource and apply them at realize, as the runtime importer's
+  // gltfSamplerOptions does.
   final textureContents = gltfTextureContents(doc);
   final textureIds = [
     for (var i = 0; i < doc.textures.length; i++)
@@ -86,6 +101,7 @@ SceneDocument buildSceneDocument(
         doc,
         bufferData,
         compressTextures: compressTextures,
+        alignForCompression: alignForCompression,
         content: textureContents[i],
       ),
   ];
@@ -109,7 +125,7 @@ SceneDocument buildSceneDocument(
   // Pose-union analysis for skinned culling, plus which nodes use each mesh
   // (geometry resources are shared per mesh, so a mesh used by a skinned
   // node carries pose-union bounds rather than rest bounds).
-  final poseUnions = bakeSkinnedPoseUnionAabbs(doc, bufferData);
+  final poseUnions = bakeSkinnedNodeBounds(doc, bufferData);
   final skinnedUsers = <int, List<int>>{};
   final unskinnedUse = <int>{};
   for (var i = 0; i < doc.nodes.length; i++) {
@@ -125,38 +141,60 @@ SceneDocument buildSceneDocument(
 
   // Geometry resources per mesh primitive, shared across the nodes that
   // reference the same mesh.
-  final meshPairs = <int, List<(LocalId, LocalId)>>{};
+  final meshPairs = <(int, bool), List<(LocalId, LocalId)>>{};
   for (var meshIndex = 0; meshIndex < doc.meshes.length; meshIndex++) {
-    final pairs = <(LocalId, LocalId)>[];
-    var primIndex = 0;
-    for (final primitive in doc.meshes[meshIndex].primitives) {
-      if (primitive.mode != 4) continue; // triangles only
-      final bounds = _primitiveBounds(
-        primitive,
-        doc,
-        primIndex,
-        skinnedUsers: skinnedUsers[meshIndex],
-        alsoUsedUnskinned: unskinnedUse.contains(meshIndex),
-        poseUnions: poseUnions,
-      );
-      final geometryId = _buildGeometry(
-        document,
-        primitive,
-        doc,
-        bufferData,
-        bounds: bounds,
-      );
-      pairs.add((geometryId, materialFor(primitive.material)));
-      primIndex++;
+    validateMorphTargetConsistency(doc.meshes[meshIndex]);
+    List<(LocalId, LocalId)> buildPairs(bool skinned) {
+      final pairs = <(LocalId, LocalId)>[];
+      var primIndex = 0;
+      final mesh = doc.meshes[meshIndex];
+      for (final primitive in mesh.primitives) {
+        if (primitive.mode != 4) continue; // triangles only
+        final bounds = _primitiveBounds(
+          primitive,
+          doc,
+          primIndex,
+          skinnedUsers: skinned ? skinnedUsers[meshIndex] : null,
+          alsoUsedUnskinned: false,
+          poseUnions: poseUnions,
+        );
+        final geometryId = _buildGeometry(
+          document,
+          primitive,
+          doc,
+          bufferData,
+          bounds: bounds,
+          includeSkinning: skinned,
+          morphTargetNames: mesh.targetNames,
+          defaultMorphWeights: mesh.weights,
+        );
+        pairs.add((geometryId, materialFor(primitive.material)));
+        primIndex++;
+      }
+      return pairs;
     }
-    meshPairs[meshIndex] = pairs;
+
+    final hasSkinnedUsers = skinnedUsers[meshIndex]?.isNotEmpty ?? false;
+    if (unskinnedUse.contains(meshIndex) || !hasSkinnedUsers) {
+      meshPairs[(meshIndex, false)] = buildPairs(false);
+    }
+    if (hasSkinnedUsers) {
+      meshPairs[(meshIndex, true)] = buildPairs(true);
+    }
   }
 
   // Skins (joints reference nodes by id; inverse-bind matrices ride in a
   // payload chunk).
   final skinIds = [
     for (final skin in doc.skins)
-      _buildSkin(document, skin, doc, bufferData, nodeIds),
+      _buildSkin(
+        document,
+        skin,
+        doc,
+        bufferData,
+        nodeIds,
+        GltfCoordinatePolicy.bakeNative,
+      ),
   ];
 
   // Nodes.
@@ -164,8 +202,20 @@ SceneDocument buildSceneDocument(
     final node = doc.nodes[i];
     final components = <ComponentSpec>[];
     if (node.mesh != null && node.mesh! < doc.meshes.length) {
-      final pairs = meshPairs[node.mesh!] ?? const [];
-      if (pairs.isNotEmpty) components.add(_meshComponent(pairs));
+      final pairs = meshPairs[(node.mesh!, node.skin != null)] ?? const [];
+      if (pairs.isNotEmpty) {
+        // node.weights overrides the mesh's default morph weights for this
+        // instance; it rides the mesh component rather than the shared
+        // geometry resource.
+        components.add(_meshComponent(pairs, morphWeights: node.weights));
+      }
+    }
+    final lightIndex = node.light;
+    if (lightIndex != null &&
+        lightIndex >= 0 &&
+        lightIndex < doc.lights.length) {
+      final component = _lightComponent(doc.lights[lightIndex]);
+      if (component != null) components.add(component);
     }
     document.addNode(
       NodeSpec(
@@ -180,6 +230,7 @@ SceneDocument buildSceneDocument(
         skin: (node.skin != null && node.skin! < skinIds.length)
             ? skinIds[node.skin!]
             : null,
+        visible: node.visible,
       ),
     );
   }
@@ -191,6 +242,9 @@ SceneDocument buildSceneDocument(
       if (root >= 0 && root < nodeIds.length) document.roots.add(nodeIds[root]);
     }
   }
+
+  // TODO(ibl-fsceneb): serialize the default scene's EXT_lights_image_based
+  // light (doc.imageBasedLights) as an environment component here.
 
   // KHR_materials_variants: attach a materialsVariants component to each
   // document root whose subtree has variant-mapped primitives. Bindings
@@ -211,8 +265,19 @@ SceneDocument buildSceneDocument(
 
   // Animations (one keyframe timeline/value payload per channel).
   for (final animation in doc.animations) {
-    _buildAnimation(document, animation, doc, bufferData, nodeIds);
+    _buildAnimation(
+      document,
+      animation,
+      doc,
+      bufferData,
+      nodeIds,
+      GltfCoordinatePolicy.bakeNative,
+    );
   }
+
+  // `-split<N>` node-name hints split level-spanning meshes into grid-cell
+  // children; running here makes the split reapply on every re-import.
+  applyMeshSplitHints(document);
 
   return document;
 }
@@ -223,14 +288,13 @@ LocalId _buildSkin(
   GltfDocument doc,
   Uint8List bufferData,
   List<LocalId> nodeIds,
+  GltfCoordinatePolicy coordinatePolicy,
 ) {
   final Float32List matrices;
   if (skin.inverseBindMatrices != null) {
     final accessor = doc.accessors[skin.inverseBindMatrices!];
-    matrices = readAccessorAsFloat32(
-      accessor,
-      doc.bufferViews[accessor.bufferView!],
-      bufferData,
+    matrices = coordinatePolicy.convertMatrices(
+      readAccessorAsFloat32(accessor, doc.bufferViews, bufferData),
     );
   } else {
     // Spec default: identity per joint, column-major.
@@ -266,9 +330,23 @@ void _buildAnimation(
   GltfDocument doc,
   Uint8List bufferData,
   List<LocalId> nodeIds,
+  GltfCoordinatePolicy coordinatePolicy,
 ) {
   final channels = <AnimationChannelSpec>[];
+  final pathChannels = <AnimationPathChannelSpec>[];
   for (final channel in animation.channels) {
+    if (channel.pathTargets.isNotEmpty) {
+      _buildPathChannels(
+        document,
+        channel,
+        animation,
+        doc,
+        bufferData,
+        nodeIds,
+        pathChannels,
+      );
+      continue;
+    }
     final target = channel.targetNode;
     if (target == null || target < 0 || target >= nodeIds.length) continue;
     if (channel.sampler < 0 || channel.sampler >= animation.samplers.length) {
@@ -278,7 +356,8 @@ void _buildAnimation(
       'translation' => AnimationProperty.translation,
       'rotation' => AnimationProperty.rotation,
       'scale' => AnimationProperty.scale,
-      _ => null, // 'weights' (morph targets) and unknowns
+      'weights' => AnimationProperty.weights,
+      _ => null, // unknown target paths
     };
     if (property == null) continue;
 
@@ -287,19 +366,31 @@ void _buildAnimation(
     final outputAccessor = doc.accessors[sampler.output];
     final times = readAccessorAsFloat32(
       inputAccessor,
-      doc.bufferViews[inputAccessor.bufferView!],
+      doc.bufferViews,
       bufferData,
     );
     final values = readAccessorAsFloat32(
       outputAccessor,
-      doc.bufferViews[outputAccessor.bufferView!],
+      doc.bufferViews,
       bufferData,
     );
-    final componentCount = property == AnimationProperty.rotation ? 4 : 3;
-    final keyframes = _stripCubicTangents(
-      values,
-      componentCount,
-      sampler.interpolation == 'CUBICSPLINE',
+    final isCubic = sampler.interpolation == 'CUBICSPLINE';
+    // A weights sampler is a flattened (frame x target) scalar stream; its
+    // per-keyframe component count is the output/input length ratio.
+    final componentCount = switch (property) {
+      AnimationProperty.rotation => 4,
+      AnimationProperty.weights =>
+        times.isEmpty ? 0 : values.length ~/ (times.length * (isCubic ? 3 : 1)),
+      _ => 3,
+    };
+    if (property == AnimationProperty.weights && componentCount == 0) continue;
+    final keyframes = coordinatePolicy.convertAnimationValues(
+      selectGltfKeyframeValues(
+        values,
+        componentCount: componentCount,
+        cubicSpline: isCubic,
+      ),
+      targetPath: channel.targetPath,
     );
 
     channels.add(
@@ -316,34 +407,74 @@ void _buildAnimation(
       ),
     );
   }
-  if (channels.isEmpty) return;
+  if (channels.isEmpty && pathChannels.isEmpty) return;
   document.addAnimation(
     AnimationSpec(
       document.newId(),
       name: animation.name ?? '',
       channels: channels,
+      pathChannels: pathChannels,
     ),
   );
 }
 
-// Reduces a CUBICSPLINE sampler's [in-tangent, value, out-tangent] groups to
-// just the keyframe values, so the stored timeline is plain LINEAR keyframes
-// (the runtime treats both paths' values the same way). Non-cubic data is
-// copied through.
-Float32List _stripCubicTangents(
-  Float32List values,
-  int componentCount,
-  bool isCubic,
+// One path channel per target node of a KHR_animation_pointer channel, the
+// targets sharing the timeline and keyframe payloads.
+void _buildPathChannels(
+  SceneDocument document,
+  GltfAnimationChannel channel,
+  GltfAnimation animation,
+  GltfDocument doc,
+  Uint8List bufferData,
+  List<LocalId> nodeIds,
+  List<AnimationPathChannelSpec> out,
 ) {
-  if (!isCubic) return Float32List.fromList(values);
-  final stride = componentCount * 3;
-  final out = <double>[];
-  for (var i = 0; i + stride <= values.length; i += stride) {
-    for (var c = 0; c < componentCount; c++) {
-      out.add(values[i + componentCount + c]);
-    }
+  if (channel.sampler < 0 || channel.sampler >= animation.samplers.length) {
+    return;
   }
-  return Float32List.fromList(out);
+  final sampler = animation.samplers[channel.sampler];
+  final times = readAccessorAsFloat32(
+    doc.accessors[sampler.input],
+    doc.bufferViews,
+    bufferData,
+  );
+  final count = channel.pathComponentCount;
+  final keyframes = convertGltfPathKeyframes(
+    channel,
+    doc.lights,
+    selectGltfKeyframeValues(
+      readAccessorAsFloat32(
+        doc.accessors[sampler.output],
+        doc.bufferViews,
+        bufferData,
+      ),
+      componentCount: count,
+      cubicSpline: sampler.interpolation == 'CUBICSPLINE',
+    ),
+  );
+  if (times.isEmpty || keyframes.length != times.length * count) return;
+  final timeline = _floatPayload(
+    document,
+    Float32List.fromList(times),
+    PayloadEncoding.floats,
+  );
+  final values = _floatPayload(document, keyframes, PayloadEncoding.floats);
+  for (final target in channel.pathTargets) {
+    if (target.node < 0 || target.node >= nodeIds.length) continue;
+    out.add(
+      AnimationPathChannelSpec(
+        target: nodeIds[target.node],
+        targetName: resolveGltfNodeName(
+          doc.nodes[target.node].name,
+          target.node,
+        ),
+        path: target.path,
+        timeline: timeline,
+        keyframes: values,
+        step: sampler.interpolation == 'STEP',
+      ),
+    );
+  }
 }
 
 LocalId _floatPayload(
@@ -367,13 +498,20 @@ LocalId _floatPayload(
       .id;
 }
 
-ComponentSpec _meshComponent(List<(LocalId, LocalId)> pairs) {
+ComponentSpec _meshComponent(
+  List<(LocalId, LocalId)> pairs, {
+  List<double>? morphWeights,
+}) {
+  final weights = morphWeights == null
+      ? null
+      : ListValue([for (final w in morphWeights) DoubleValue(w)]);
   if (pairs.length == 1) {
     return ComponentSpec(
       'mesh',
       properties: {
         'geometry': ResourceRefValue(pairs.first.$1),
         'material': ResourceRefValue(pairs.first.$2),
+        if (weights != null) 'morphWeights': weights,
       },
     );
   }
@@ -387,15 +525,45 @@ ComponentSpec _meshComponent(List<(LocalId, LocalId)> pairs) {
             'material': ResourceRefValue(materialId),
           }),
       ]),
+      if (weights != null) 'morphWeights': weights,
     },
   );
 }
 
+ComponentSpec? _lightComponent(GltfPunctualLight light) {
+  // The extension carries no shadow metadata, so imported lights keep shadow
+  // rendering disabled unless the authored scene overrides the component.
+  final properties = <String, PropertyValue>{
+    'color': Vec3Value(light.color.clone()),
+    'intensity': DoubleValue(gltfLightIntensity(light)),
+  };
+  switch (light.type) {
+    case 'directional':
+      properties['castsShadow'] = const BoolValue(false);
+      return ComponentSpec('directionalLight', properties: properties);
+    case 'point':
+      properties['range'] = DoubleValue(light.range ?? 0);
+      return ComponentSpec('pointLight', properties: properties);
+    case 'spot':
+      properties
+        ..['direction'] = Vec3Value(Vector3(0, 0, 1))
+        ..['range'] = DoubleValue(light.range ?? 0)
+        ..['innerConeAngle'] = DoubleValue(light.innerConeAngle)
+        ..['outerConeAngle'] = DoubleValue(light.outerConeAngle)
+        ..['castsShadow'] = const BoolValue(false);
+      return ComponentSpec('spotLight', properties: properties);
+  }
+  return null;
+}
+
 TransformSpec _transform(GltfNode node) {
-  if (node.matrix != null) return MatrixTransform(node.matrix!.clone());
+  const policy = GltfCoordinatePolicy.bakeNative;
+  if (node.matrix != null) {
+    return MatrixTransform(policy.convertTransform(node.matrix!));
+  }
   return TrsTransform(
-    translation: (node.translation ?? Vector3.zero()).clone(),
-    rotation: (node.rotation ?? Quaternion.identity()).clone(),
+    translation: policy.convertPosition(node.translation ?? Vector3.zero()),
+    rotation: policy.convertRotation(node.rotation ?? Quaternion.identity()),
     scale: (node.scale ?? Vector3(1, 1, 1)).clone(),
   );
 }
@@ -406,21 +574,31 @@ LocalId _buildGeometry(
   GltfDocument doc,
   Uint8List bufferData, {
   required BoundsSpec? bounds,
+  required bool includeSkinning,
+  List<String> morphTargetNames = const [],
+  List<double> defaultMorphWeights = const [],
 }) {
   final packed = packGltfPrimitive(
     primitive: primitive,
     accessors: doc.accessors,
     bufferViews: doc.bufferViews,
     bufferData: bufferData,
+    coordinatePolicy: GltfCoordinatePolicy.bakeNative,
+    includeSkinning: includeSkinning,
   );
+  final morph = packed.morphTargets;
   // Unskinned geometry is stored de-interleaved (structure of arrays) so the
   // realizer uploads each attribute straight to its own GPU buffer with no
-  // load-time reshuffle. Skinned geometry stays interleaved.
+  // load-time reshuffle. Skinned geometry stays interleaved, as does morphed
+  // geometry (whose realizer stashes the interleaved base for CPU blending).
   final Uint8List vertexBytes;
   final String vertexLayout;
   if (packed.isSkinned) {
     vertexBytes = packed.vertexBytes;
-    vertexLayout = 'skinned';
+    vertexLayout = InterleavedLayoutAdapter.skinnedLayout;
+  } else if (morph != null) {
+    vertexBytes = packed.vertexBytes;
+    vertexLayout = InterleavedLayoutAdapter.unskinnedInterleavedLayout;
   } else {
     vertexBytes = InterleavedLayoutAdapter.concatUnskinnedStreams(
       InterleavedLayoutAdapter.splitUnskinnedAttributes(
@@ -448,6 +626,37 @@ LocalId _buildGeometry(
       bytes: packed.indexBytes,
     ),
   );
+  MorphTargetsSpec? morphSpec;
+  if (morph != null) {
+    // Dense GPU-ready delta slabs, concatenated positions/normals/tangents.
+    final sections = BytesBuilder(copy: false);
+    void addSection(Float32List floats) {
+      sections.add(
+        floats.buffer.asUint8List(floats.offsetInBytes, floats.lengthInBytes),
+      );
+    }
+
+    addSection(morph.positionDeltas);
+    if (morph.normalDeltas != null) addSection(morph.normalDeltas!);
+    if (morph.tangentDeltas != null) addSection(morph.tangentDeltas!);
+    final deltaBytes = sections.toBytes();
+    final deltas = document.addPayload(
+      PayloadSpec(
+        document.newId(),
+        encoding: PayloadEncoding.floats,
+        length: deltaBytes.length,
+        bytes: deltaBytes,
+      ),
+    );
+    morphSpec = MorphTargetsSpec(
+      deltas: deltas.id,
+      targetCount: morph.targetCount,
+      hasNormalDeltas: morph.normalDeltas != null,
+      hasTangentDeltas: morph.tangentDeltas != null,
+      targetNames: morphTargetNames,
+      defaultWeights: defaultMorphWeights,
+    );
+  }
   return document
       .addResource(
         GeometryResource(
@@ -455,6 +664,7 @@ LocalId _buildGeometry(
           vertices: vertices.id,
           indices: indices.id,
           bounds: bounds,
+          morphTargets: morphSpec,
         ),
       )
       .id;
@@ -509,8 +719,8 @@ BoundsSpec? _primitiveBounds(
   }
   if (box.isEmpty) return null;
   return BoundsSpec(
-    min: Vector3(box.minX, box.minY, box.minZ),
-    max: Vector3(box.maxX, box.maxY, box.maxZ),
+    min: Vector3(box.minX, box.minY, -box.maxZ),
+    max: Vector3(box.maxX, box.maxY, -box.minZ),
   );
 }
 
@@ -522,8 +732,8 @@ BoundsSpec? _restBounds(GltfMeshPrimitive primitive, GltfDocument doc) {
   final max = accessor.max;
   if (min != null && min.length >= 3 && max != null && max.length >= 3) {
     return BoundsSpec(
-      min: Vector3(min[0], min[1], min[2]),
-      max: Vector3(max[0], max[1], max[2]),
+      min: Vector3(min[0], min[1], -max[2]),
+      max: Vector3(max[0], max[1], -min[2]),
     );
   }
   // No spec-provided bounds; the realizer scans positions on upload.
@@ -576,6 +786,7 @@ LocalId _buildMaterial(
     _at(material.emissiveFactor, 2, 0.0),
     1.0,
   );
+  properties['emissiveStrength'] = DoubleValue(material.emissiveStrength);
   properties['occlusionStrength'] = DoubleValue(
     material.occlusionTexture?.strength ?? 1.0,
   );
@@ -602,11 +813,150 @@ LocalId _buildMaterial(
     textureIds,
   );
 
+  final anisotropy = material.anisotropy;
+  if (anisotropy != null) {
+    properties['anisotropy'] = DoubleValue(anisotropy.strength);
+    properties['anisotropyRotation'] = DoubleValue(anisotropy.rotation);
+    _addTexture(
+      properties,
+      'anisotropyTexture',
+      anisotropy.texture,
+      textureIds,
+    );
+  }
+  final clearcoat = material.clearcoat;
+  if (clearcoat != null) {
+    properties['clearcoat'] = DoubleValue(clearcoat.factor);
+    properties['clearcoatRoughness'] = DoubleValue(clearcoat.roughnessFactor);
+    _addTexture(properties, 'clearcoatTexture', clearcoat.texture, textureIds);
+    _addTexture(
+      properties,
+      'clearcoatRoughnessTexture',
+      clearcoat.roughnessTexture,
+      textureIds,
+    );
+    _addTexture(
+      properties,
+      'clearcoatNormalTexture',
+      clearcoat.normalTexture,
+      textureIds,
+    );
+    if (clearcoat.normalTexture?.scale != null) {
+      properties['clearcoatNormalScale'] = Vec2Value(
+        Vector2.all(clearcoat.normalTexture!.scale!),
+      );
+    }
+  }
+  final diffuseTransmission = material.diffuseTransmission;
+  if (diffuseTransmission != null) {
+    properties['diffuseTransmission'] = DoubleValue(diffuseTransmission.factor);
+    properties['diffuseTransmissionColor'] = _color3(
+      diffuseTransmission.colorFactor,
+      1.0,
+    );
+    _addTexture(
+      properties,
+      'diffuseTransmissionTexture',
+      diffuseTransmission.texture,
+      textureIds,
+    );
+    _addTexture(
+      properties,
+      'diffuseTransmissionColorTexture',
+      diffuseTransmission.colorTexture,
+      textureIds,
+    );
+  }
+  properties['dispersion'] = DoubleValue(material.dispersion);
+  properties['ior'] = DoubleValue(material.ior);
+  final iridescence = material.iridescence;
+  if (iridescence != null) {
+    properties['iridescence'] = DoubleValue(iridescence.factor);
+    properties['iridescenceIor'] = DoubleValue(iridescence.ior);
+    properties['iridescenceThicknessMinimum'] = DoubleValue(
+      iridescence.thicknessMinimum,
+    );
+    properties['iridescenceThicknessMaximum'] = DoubleValue(
+      iridescence.thicknessMaximum,
+    );
+    _addTexture(
+      properties,
+      'iridescenceTexture',
+      iridescence.texture,
+      textureIds,
+    );
+    _addTexture(
+      properties,
+      'iridescenceThicknessTexture',
+      iridescence.thicknessTexture,
+      textureIds,
+    );
+  }
+  final sheen = material.sheen;
+  if (sheen != null) {
+    properties['sheenColor'] = _color3(sheen.colorFactor, 1.0);
+    properties['sheenRoughness'] = DoubleValue(sheen.roughnessFactor);
+    _addTexture(
+      properties,
+      'sheenColorTexture',
+      sheen.colorTexture,
+      textureIds,
+    );
+    _addTexture(
+      properties,
+      'sheenRoughnessTexture',
+      sheen.roughnessTexture,
+      textureIds,
+    );
+  }
+  final specular = material.specular;
+  if (specular != null) {
+    properties['specular'] = DoubleValue(specular.factor);
+    properties['specularColor'] = _color3(specular.colorFactor, 1.0);
+    _addTexture(properties, 'specularTexture', specular.texture, textureIds);
+    _addTexture(
+      properties,
+      'specularColorTexture',
+      specular.colorTexture,
+      textureIds,
+    );
+  }
+  final transmission = material.transmission;
+  if (transmission != null) {
+    properties['transmission'] = DoubleValue(transmission.factor);
+    _addTexture(
+      properties,
+      'transmissionTexture',
+      transmission.texture,
+      textureIds,
+    );
+  }
+  final volume = material.volume;
+  if (volume != null) {
+    properties['thickness'] = DoubleValue(volume.thicknessFactor);
+    // The glTF default is +infinity (no attenuation), which JSON cannot
+    // carry; absent means infinity on realize.
+    if (volume.attenuationDistance.isFinite) {
+      properties['attenuationDistance'] = DoubleValue(
+        volume.attenuationDistance,
+      );
+    }
+    properties['attenuationColor'] = _color3(volume.attenuationColor, 1.0);
+    _addTexture(
+      properties,
+      'thicknessTexture',
+      volume.thicknessTexture,
+      textureIds,
+    );
+  }
+
   return document
       .addResource(
         MaterialResource(
           document.newId(),
-          type: 'physicallyBased',
+          type: material.requiresPhysicalMaterial
+              ? 'physical'
+              : 'physicallyBased',
           name: material.name ?? '',
           properties: properties,
         ),
@@ -624,43 +974,28 @@ void _addTexture(
   if (info.index < 0 || info.index >= textureIds.length) return;
   final id = textureIds[info.index];
   if (id != null) properties[key] = ResourceRefValue(id);
+  final transform = info.transform;
+  final texCoord = transform?.texCoord ?? info.texCoord;
+  if (transform != null || texCoord != 0) {
+    properties['${key}Transform'] = MapValue({
+      'offset': Vec2Value(
+        Vector2(_at(transform?.offset, 0, 0.0), _at(transform?.offset, 1, 0.0)),
+      ),
+      'scale': Vec2Value(
+        Vector2(_at(transform?.scale, 0, 1.0), _at(transform?.scale, 1, 1.0)),
+      ),
+      'rotation': DoubleValue(transform?.rotation ?? 0.0),
+      'texCoord': IntValue(texCoord),
+    });
+  }
 }
 
-/// The downsample rule for each glTF texture, derived from the material slots
-/// referencing it. A texture shared across slot kinds takes the highest
-/// priority interpretation (normal > color > data); unreferenced textures
-/// default to color. Library-visible for tests; not exported.
-List<TextureContent> gltfTextureContents(GltfDocument doc) {
-  const priority = {
-    TextureContent.data: 0,
-    TextureContent.color: 1,
-    TextureContent.normal: 2,
-  };
-  final contents = List<TextureContent>.filled(
-    doc.textures.length,
-    TextureContent.color,
-  );
-  final marked = List<bool>.filled(doc.textures.length, false);
-  void mark(GltfTextureInfo? info, TextureContent content) {
-    final index = info?.index;
-    if (index == null || index < 0 || index >= contents.length) return;
-    if (marked[index] && priority[contents[index]]! >= priority[content]!) {
-      return;
-    }
-    marked[index] = true;
-    contents[index] = content;
-  }
-
-  for (final material in doc.materials) {
-    final pbr = material.pbrMetallicRoughness;
-    mark(pbr?.baseColorTexture, TextureContent.color);
-    mark(material.emissiveTexture, TextureContent.color);
-    mark(material.normalTexture, TextureContent.normal);
-    mark(pbr?.metallicRoughnessTexture, TextureContent.data);
-    mark(material.occlusionTexture, TextureContent.data);
-  }
-  return contents;
-}
+ColorValue _color3(List<double> values, double alpha) => ColorValue(
+  _at(values, 0, 1.0),
+  _at(values, 1, 1.0),
+  _at(values, 2, 1.0),
+  alpha,
+);
 
 LocalId? _buildTexture(
   SceneDocument document,
@@ -668,12 +1003,18 @@ LocalId? _buildTexture(
   GltfDocument doc,
   Uint8List bufferData, {
   bool compressTextures = false,
+  bool alignForCompression = false,
   TextureContent content = TextureContent.color,
 }) {
-  if (texture.source == null || texture.source! >= doc.images.length) {
+  // A KTX2 or WebP image wins over the fallback source, matching the runtime
+  // importer.
+  final sourceIndex = texture.imageSource;
+  if (sourceIndex == null ||
+      sourceIndex < 0 ||
+      sourceIndex >= doc.images.length) {
     return null;
   }
-  final image = doc.images[texture.source!];
+  final image = doc.images[sourceIndex];
   if (image.bufferView != null) {
     final view = doc.bufferViews[image.bufferView!];
     final encoded = Uint8List.sublistView(
@@ -681,46 +1022,72 @@ LocalId? _buildTexture(
       view.byteOffset,
       view.byteOffset + view.byteLength,
     );
-    final decoded = img.decodeImage(encoded);
+    final decoded = _decodeSourceImage(encoded, image.mimeType, sourceIndex);
     if (decoded != null) {
-      final rgba = decoded.convert(numChannels: 4, format: img.Format.uint8);
+      final rgba = decoded.image;
       final raw = rgba.getBytes(order: img.ChannelOrder.rgba);
       // sRGB needs no per-role handling here: the engine linearizes sRGB in
       // the fragment shaders (SRGBToLinear on the sampled base color), so
       // every texture uploads as a non-sRGB format regardless of role. The
       // role ([content]) only steers mip downsampling, which must average
-      // sRGB color in linear light and renormalize normals.
+      // sRGB color in linear light and renormalize normals. A linear-tagged
+      // color source averages directly, as it does at runtime.
+      final mipContent = (content == TextureContent.color && !decoded.srgb)
+          ? TextureContent.data
+          : content;
       // ASTC 4x4 (the compressed format) requires both dimensions to be a
       // multiple of the 4x4 block size; a non-aligned compressed texture is
-      // rejected at GPU load and shows a placeholder. Fall back to uncompressed
-      // rgba8 for those.
-      // TODO(texture-compression): pad/rescale to a multiple of 4 (adjusting
-      // UVs) so these can stay compressed.
-      final blockAligned = rgba.width % 4 == 0 && rgba.height % 4 == 0;
-      final compress = compressTextures && blockAligned;
+      // rejected at GPU load and shows a placeholder. Resample those up to the
+      // next multiple when asked, otherwise store them uncompressed.
+      var image = rgba;
+      var pixels = raw;
+      if (compressTextures && !isBlockAligned(image.width, image.height)) {
+        if (alignForCompression) {
+          image = resampleToBlockAlignment(image);
+          pixels = image.getBytes(order: img.ChannelOrder.rgba);
+          sceneLog(
+            'fscene: resampled a ${rgba.width}x${rgba.height} texture to '
+            '${image.width}x${image.height} to keep it compressed',
+          );
+        } else {
+          sceneLog(
+            'fscene: texture ${rgba.width}x${rgba.height} is not a multiple '
+            'of 4, storing it uncompressed. Resize it, or pass '
+            'alignForCompression to resample it.',
+          );
+        }
+      }
+      final compress =
+          compressTextures && isBlockAligned(image.width, image.height);
       final bytes = compress
           ? encodeImageToKtx2Bytes(
-              raw,
-              rgba.width,
-              rgba.height,
+              pixels,
+              image.width,
+              image.height,
               generateMips: true,
-              content: content,
+              content: mipContent,
               supercompress: true,
             )
-          : raw;
+          : pixels;
       final payload = document.addPayload(
         PayloadSpec(
           document.newId(),
           encoding: PayloadEncoding.image,
           format: compress ? 'ktx2' : 'rgba8',
-          width: rgba.width,
-          height: rgba.height,
+          width: image.width,
+          height: image.height,
           length: bytes.length,
           bytes: bytes,
         ),
       );
       return document
-          .addResource(TextureResource(document.newId(), payload: payload.id))
+          .addResource(
+            TextureResource(
+              document.newId(),
+              payload: payload.id,
+              content: content.name,
+            ),
+          )
           .id;
     }
   }
@@ -730,12 +1097,78 @@ LocalId? _buildTexture(
     // valid bundle asset path.
     return document
         .addResource(
-          TextureResource(document.newId(), asset: AssetRef(image.uri!)),
+          TextureResource(
+            document.newId(),
+            asset: AssetRef(image.uri!),
+            content: content.name,
+          ),
         )
         .id;
   }
   return null;
 }
+
+/// A source image decoded to RGBA8, with the transfer function its container
+/// declared.
+typedef _SourceImage = ({img.Image image, bool srgb});
+
+/// Decodes a glTF image payload to RGBA8. KTX2 payloads (KHR_texture_basisu,
+/// detected by magic bytes or mime type) go through the pure-Dart transcoder,
+/// everything else through package:image. Returns null when the payload cannot
+/// be decoded, which drops just this texture from the cook.
+_SourceImage? _decodeSourceImage(
+  Uint8List encoded,
+  String? mimeType,
+  int imageIndex,
+) {
+  if (looksLikeKtx2(encoded) || mimeType == 'image/ktx2') {
+    return _decodeKtx2SourceImage(encoded, imageIndex);
+  }
+  final decoded = img.decodeImage(encoded);
+  if (decoded == null) return null;
+  return (
+    image: decoded.convert(numChannels: 4, format: img.Format.uint8),
+    srgb: true,
+  );
+}
+
+/// Decodes a KTX2 payload's base level to RGBA8, the same bytes the runtime
+/// importer transcodes. Only the base level is kept; the cooking path builds
+/// its own mip chain.
+_SourceImage? _decodeKtx2SourceImage(Uint8List encoded, int imageIndex) {
+  try {
+    final texture = readKtx2(encoded);
+    if (isInternalKtx2(texture)) {
+      final level = decodeKtx2Level(texture);
+      return (
+        image: _rgbaImage(level.rgba, level.width, level.height),
+        srgb: true,
+      );
+    }
+    final standard = decodeStandardKtx2(texture);
+    final base = standard.levels.first;
+    return (
+      image: _rgbaImage(base.pixels, base.width, base.height),
+      srgb: standard.srgb,
+    );
+  } catch (e) {
+    sceneLog(
+      'fscene: could not decode KTX2 glTF image $imageIndex ($e), '
+      'dropping the texture',
+    );
+    return null;
+  }
+}
+
+img.Image _rgbaImage(Uint8List rgba, int width, int height) =>
+    img.Image.fromBytes(
+      width: width,
+      height: height,
+      bytes: rgba.buffer,
+      bytesOffset: rgba.offsetInBytes,
+      numChannels: 4,
+      order: img.ChannelOrder.rgba,
+    );
 
 double _at(List<double>? values, int index, double fallback) =>
     (values != null && values.length > index) ? values[index] : fallback;

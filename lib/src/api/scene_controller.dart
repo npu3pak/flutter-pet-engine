@@ -1153,6 +1153,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
         fs.AntiAliasingMode.msaa => SceneAntiAliasing.msaa,
         fs.AntiAliasingMode.fxaa => SceneAntiAliasing.fxaa,
         fs.AntiAliasingMode.auto => SceneAntiAliasing.auto,
+        _ => SceneAntiAliasing.auto,
       };
     }
     return _settings.antiAliasing;

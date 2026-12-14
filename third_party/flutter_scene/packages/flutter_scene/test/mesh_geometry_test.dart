@@ -5,11 +5,47 @@
 
 import 'dart:typed_data';
 
+import 'package:flutter_scene/src/geometry/geometry.dart';
 import 'package:flutter_scene/src/geometry/mesh_geometry.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vector_math/vector_math.dart';
 
 void main() {
+  group('GeometryBufferArena', () {
+    test('validates its block size without allocating', () {
+      expect(
+        () => GeometryBufferArena(blockSizeInBytes: 0),
+        throwsArgumentError,
+      );
+      final arena = GeometryBufferArena(blockSizeInBytes: 1024);
+      expect(arena.bufferCount, 0);
+      expect(arena.capacityInBytes, 0);
+      expect(arena.usedInBytes, 0);
+    });
+
+    test('rejects arena allocation for updatable geometry', () {
+      expect(
+        () => MeshGeometry.fromArrays(
+          positions: Float32List(0),
+          storage: GeometryStorage.updatable,
+          bufferArena: GeometryBufferArena(),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('requires updatable geometry to retain CPU data', () {
+      expect(
+        () => MeshGeometry.fromArrays(
+          positions: Float32List(0),
+          storage: GeometryStorage.updatable,
+          retainCpuData: false,
+        ),
+        throwsArgumentError,
+      );
+    });
+  });
+
   group('GeometryBuilder', () {
     test('addVertex returns sequential indices', () {
       final builder = GeometryBuilder(deduplicate: false);
@@ -64,23 +100,28 @@ void main() {
         ..addVertex(Vector3(0, 0, 0))
         ..color(Vector4(0, 1, 0, 1))
         ..texCoord(Vector2(0.5, 0.5))
+        ..texCoord1(Vector2(0.25, 0.75))
+        ..tangent(Vector4(1, 0, 0, -1))
         ..addVertex(Vector3(1, 0, 0));
 
       final floats = Float32List.sublistView(builder.packVertices());
-      // Vertex 0 color (floats 8..11) is the first sticky color.
-      expect(floats.sublist(8, 12), [1, 0, 0, 1]);
-      // Vertex 1 color and texCoord (floats 6..7) are the later values.
-      expect(floats.sublist(12 + 6, 12 + 8), [0.5, 0.5]);
-      expect(floats.sublist(12 + 8, 12 + 12), [0, 1, 0, 1]);
+      // Vertex 0 color is the first sticky color.
+      expect(floats.sublist(10, 14), [1, 0, 0, 1]);
+      // Vertex 1 carries the later UVs and color.
+      expect(floats.sublist(18 + 6, 18 + 8), [0.5, 0.5]);
+      expect(floats.sublist(18 + 8, 18 + 10), [0.25, 0.75]);
+      expect(floats.sublist(18 + 10, 18 + 14), [0, 1, 0, 1]);
+      expect(floats.sublist(14, 18), [0, 0, 0, 0]);
+      expect(floats.sublist(18 + 14, 18 + 18), [1, 0, 0, -1]);
     });
 
     test('packVertices generates normals for an authored triangle', () {
-      // Wound per the engine front-face convention (clockwise in model
+      // Wound per the engine front-face convention (CCW in model
       // space), so the generated face normal points at the front viewer.
       final builder = GeometryBuilder(deduplicate: false)
         ..addVertex(Vector3(0, 0, 0))
-        ..addVertex(Vector3(0, 1, 0))
         ..addVertex(Vector3(1, 0, 0))
+        ..addVertex(Vector3(0, 1, 0))
         ..addTriangle(0, 1, 2);
       final floats = Float32List.sublistView(builder.packVertices());
       // Vertex 0 normal (floats 3..5) is the generated face normal +Z.
@@ -156,6 +197,35 @@ void main() {
         stale = unionVertexRange(stale, span);
       }
       expect(stale, span);
+    });
+  });
+
+  group('clampVertexRange', () {
+    test('a range within the snapshot is unchanged', () {
+      expect(clampVertexRange((start: 2, end: 5), 8), (start: 2, end: 5));
+      expect(clampVertexRange((start: 0, end: 8), 8), (start: 0, end: 8));
+    });
+
+    test('a range past the snapshot is pulled back', () {
+      expect(clampVertexRange((start: 0, end: 64), 1), (start: 0, end: 1));
+      // A span that starts past the snapshot clamps to empty.
+      final empty = clampVertexRange((start: 30, end: 64), 1);
+      expect(empty.end <= empty.start, isTrue);
+    });
+
+    test('a shrink leaves no stale span past the current snapshot', () {
+      // Mirrors a ring buffer's stale bookkeeping across 64 -> 1 -> 64.
+      // Unclamped, the shrink kept the 64-vertex span and the upload read
+      // past the 1-vertex CPU array.
+      var stale = (start: 0, end: 64);
+      stale = clampVertexRange(unionVertexRange(stale, (start: 0, end: 1)), 1);
+      expect(stale, (start: 0, end: 1));
+      // Growing back marks the restored vertices stale again.
+      stale = clampVertexRange(
+        unionVertexRange(stale, (start: 0, end: 64)),
+        64,
+      );
+      expect(stale, (start: 0, end: 64));
     });
   });
 }

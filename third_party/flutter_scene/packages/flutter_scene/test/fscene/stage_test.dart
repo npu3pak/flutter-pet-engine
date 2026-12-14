@@ -9,7 +9,8 @@ import 'dart:typed_data';
 import 'package:flutter_scene/src/fmat/fmat_ast.dart';
 import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/fmat_overrides.dart';
-import 'package:flutter_scene/src/material/material_parameters.dart';
+import 'package:flutter_scene/src/fscene/realize/stage.dart';
+import 'package:flutter_scene/scene.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vector_math/vector_math.dart';
 
@@ -28,6 +29,8 @@ SceneDocument _skyDocument() {
       doc.newId(),
       exposure: 1.5,
       toneMapping: 'aces',
+      agxWhite: 10.0,
+      agxContrast: 1.3,
       skybox: SkyboxSpec(
         GradientSkySpec(
           zenithColor: Vector3(0.1, 0.2, 0.3),
@@ -61,10 +64,98 @@ SceneDocument _envDocument(void Function(EnvironmentResource) look) {
 }
 
 void main() {
+  test('applying a stage applies authored rendering effects', () async {
+    late final Scene scene;
+    try {
+      scene = Scene();
+    } catch (_) {
+      return;
+    }
+    final document = _envDocument((environment) {
+      environment
+        ..environment = const EmptyEnvironment()
+        ..exposure = 3
+        ..toneMapping = 'agx'
+        ..environmentRotationY = 0.5
+        ..effects = EnvironmentEffectsSpec(
+          ambientOcclusionEnabled: true,
+          ambientOcclusionRadius: 1.25,
+          ambientOcclusionIntensity: 3.5,
+          bloomEnabled: true,
+          bloomThreshold: 0.8,
+          bloomIntensity: 0.2,
+          colorGradingEnabled: true,
+          saturation: 1.4,
+          screenSpaceReflectionsEnabled: true,
+          fogEnabled: true,
+          godRaysEnabled: true,
+          depthOfFieldEnabled: true,
+          autoExposureEnabled: true,
+          temporalAntiAliasingSharpness: 0.4,
+          temporalAntiAliasingJitterSequenceLength: 8,
+          temporalAntiAliasingObjectMotion: true,
+          smaaThreshold: 0.05,
+          smaaMaxSearchSteps: 32,
+        );
+    });
+
+    await realizeStage(document, scene);
+
+    expect(scene.exposure, 3);
+    expect(scene.toneMapping, ToneMappingMode.agx);
+    expect(scene.ambientOcclusion.enabled, isTrue);
+    expect(scene.ambientOcclusion.radius, 1.25);
+    expect(scene.ambientOcclusion.intensity, 3.5);
+    expect(scene.postProcess.bloom.enabled, isTrue);
+    expect(scene.postProcess.bloom.threshold, 0.8);
+    expect(scene.postProcess.bloom.intensity, 0.2);
+    expect(scene.postProcess.colorGrading.enabled, isTrue);
+    expect(scene.postProcess.colorGrading.saturation, 1.4);
+    expect(scene.screenSpaceReflections.enabled, isTrue);
+    expect(scene.fog.enabled, isTrue);
+    expect(scene.godRays.enabled, isTrue);
+    expect(scene.depthOfField.enabled, isTrue);
+    expect(scene.autoExposure.enabled, isTrue);
+    expect(scene.temporalAntiAliasing.sharpness, 0.4);
+    expect(scene.temporalAntiAliasing.jitterSequenceLength, 8);
+    expect(scene.temporalAntiAliasing.objectMotion, isTrue);
+    expect(scene.smaa.threshold, 0.05);
+    expect(scene.smaa.maxSearchSteps, 32);
+  });
+
+  test(
+    'a stage without authored effects preserves live effect settings',
+    () async {
+      late final Scene scene;
+      try {
+        scene = Scene();
+      } catch (_) {
+        return;
+      }
+      scene.postProcess.bloom
+        ..enabled = true
+        ..intensity = 1.75;
+      final document = _envDocument((environment) {
+        environment
+          ..environment = const EmptyEnvironment()
+          ..exposure = 2
+          ..overridesEffects = false;
+      });
+
+      await realizeStage(document, scene);
+
+      expect(scene.exposure, 2);
+      expect(scene.postProcess.bloom.enabled, isTrue);
+      expect(scene.postProcess.bloom.intensity, 1.75);
+    },
+  );
+
   group('stage environment-resource sky JSON', () {
     test('skybox and sky environment round-trip', () {
       final restored = readFscene(writeFscene(_skyDocument()));
       final env = _stageEnv(restored);
+      expect(env.agxWhite, 10.0);
+      expect(env.agxContrast, 1.3);
 
       final skybox = env.skybox!;
       expect(skybox.intensity, 2.0);
@@ -87,21 +178,65 @@ void main() {
       final doc = _envDocument(
         (e) => e.skyEnvironment = SkyEnvironmentSpec(
           GradientSkySpec(),
-          castShadows: true,
+          sunLight: SunLightSpec(),
         ),
       );
       expect(
-        _stageEnv(readFscene(writeFscene(doc))).skyEnvironment!.castShadows,
+        _stageEnv(
+          readFscene(writeFscene(doc)),
+        ).skyEnvironment!.sunLight!.castsShadow,
         isTrue,
       );
 
       // The default (off) stays off and is omitted from the JSON.
       _stageEnv(doc).skyEnvironment = SkyEnvironmentSpec(GradientSkySpec());
-      expect(writeFscene(doc).contains('castShadows'), isFalse);
+      expect(writeFscene(doc).contains('sunLight'), isFalse);
       expect(
-        _stageEnv(readFscene(writeFscene(doc))).skyEnvironment!.castShadows,
-        isFalse,
+        _stageEnv(readFscene(writeFscene(doc))).skyEnvironment!.sunLight,
+        isNull,
       );
+    });
+
+    test('sky sun and directional shadow settings round-trip', () {
+      final doc = _envDocument(
+        (e) => e.skyEnvironment = SkyEnvironmentSpec(
+          PhysicalSkySpec(),
+          sunLight: SunLightSpec(
+            intensityScale: 1.7,
+            priority: 3,
+            cacheStaticShadows: false,
+            shadowSoftness: 0.3,
+            shadowMaxDistance: 420,
+            shadowCascadeCount: 3,
+            shadowMapResolution: 2048,
+            shadowDepthBias: 0.04,
+            shadowNormalBias: 0.05,
+            shadowFadeRange: 12,
+            shadowCascadeSplitLambda: 0.8,
+            shadowAmbientStrength: 0.65,
+            shadowFilter: 'fixedPcf',
+            shadowCasterFaces: 'both',
+          ),
+        ),
+      );
+
+      final sun = _stageEnv(
+        readFscene(writeFscene(doc)),
+      ).skyEnvironment!.sunLight!;
+      expect(sun.intensityScale, 1.7);
+      expect(sun.priority, 3);
+      expect(sun.cacheStaticShadows, isFalse);
+      expect(sun.shadowSoftness, 0.3);
+      expect(sun.shadowMaxDistance, 420);
+      expect(sun.shadowCascadeCount, 3);
+      expect(sun.shadowMapResolution, 2048);
+      expect(sun.shadowDepthBias, 0.04);
+      expect(sun.shadowNormalBias, 0.05);
+      expect(sun.shadowFadeRange, 12);
+      expect(sun.shadowCascadeSplitLambda, 0.8);
+      expect(sun.shadowAmbientStrength, 0.65);
+      expect(sun.shadowFilter, 'fixedPcf');
+      expect(sun.shadowCasterFaces, 'both');
     });
 
     test('environment and physical sky sources round-trip', () {
@@ -246,7 +381,7 @@ void main() {
       };
       applyFmatParameterOverrides(p, overrides);
 
-      final serialized = serializeFmatParameterOverrides(p.assignedValues);
+      final serialized = serializeFmatParameterOverrides(p);
       expect((serialized['gloss'] as DoubleValue).value, 0.5);
       expect((serialized['steps'] as IntValue).value, 4);
       expect((serialized['dir'] as Vec3Value).value, Vector3(1, 2, 3));
@@ -265,5 +400,56 @@ void main() {
         p.rawBlock.buffer.asUint8List(),
       );
     });
+  });
+
+  test('global illumination settings survive the document round trip', () {
+    final document = _envDocument((environment) {
+      environment.effects = EnvironmentEffectsSpec(
+        globalIlluminationEnabled: true,
+        globalIlluminationVolumeMode: 'fitScene',
+        globalIlluminationResolution: Vector3(12, 6, 12),
+        globalIlluminationExtents: Vector3(30, 12, 30),
+        globalIlluminationIntensity: 1.5,
+        globalIlluminationHysteresis: 0.88,
+        globalIlluminationShadowBias: 0.42,
+        globalIlluminationVisibility: 0.25,
+        globalIlluminationVisibilityBias: 0.11,
+        globalIlluminationProbeUpdateBudget: 256,
+        globalIlluminationInjectionResolution: 'quarter',
+        globalIlluminationFireflyClamp: 4.0,
+        globalIlluminationEmissiveBoost: 2.5,
+        globalIlluminationUpdateWhenIdleOnly: true,
+        globalIlluminationBakeOnly: true,
+      );
+    });
+
+    final decoded = decodeDocument(encodeDocument(document));
+    final effects =
+        (decoded.resources[decoded.stage.environmentRef!]!
+                as EnvironmentResource)
+            .effects;
+    expect(effects.globalIlluminationEnabled, isTrue);
+    expect(effects.globalIlluminationVolumeMode, 'fitScene');
+    expect(effects.globalIlluminationResolution, Vector3(12, 6, 12));
+    expect(effects.globalIlluminationExtents, Vector3(30, 12, 30));
+    expect(effects.globalIlluminationIntensity, 1.5);
+    expect(effects.globalIlluminationHysteresis, 0.88);
+    expect(effects.globalIlluminationShadowBias, 0.42);
+    expect(effects.globalIlluminationVisibility, 0.25);
+    expect(effects.globalIlluminationVisibilityBias, 0.11);
+    expect(effects.globalIlluminationProbeUpdateBudget, 256);
+    expect(effects.globalIlluminationInjectionResolution, 'quarter');
+    expect(effects.globalIlluminationFireflyClamp, 4.0);
+    expect(effects.globalIlluminationEmissiveBoost, 2.5);
+    expect(effects.globalIlluminationUpdateWhenIdleOnly, isTrue);
+    expect(effects.globalIlluminationBakeOnly, isTrue);
+  });
+
+  test('a document with default global illumination writes no section', () {
+    final document = _envDocument((environment) {
+      environment.effects = EnvironmentEffectsSpec();
+    });
+    final json = encodeDocument(document);
+    expect(json.toString().contains('globalIllumination'), isFalse);
   });
 }

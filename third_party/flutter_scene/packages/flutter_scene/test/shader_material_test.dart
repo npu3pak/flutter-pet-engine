@@ -5,8 +5,31 @@
 
 import 'dart:typed_data';
 
+// ignore: implementation_imports
+import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/scene.dart';
+import 'package:vector_math/vector_math.dart' show Matrix4, Vector3;
+// The revision counter the frame's scene-input summary is cached against is
+// internal, and asserting the invalidation is the point of the last test here.
+// ignore: implementation_imports
+import 'package:flutter_scene/src/material/material.dart'
+    show materialSceneInputsRevision;
 import 'package:flutter_test/flutter_test.dart';
+
+class _StubGeometry extends Geometry {
+  @override
+  void bind(
+    gpu.RenderPass pass,
+    TransientWriter transientsBuffer,
+    Matrix4 modelTransform,
+    Matrix4 cameraTransform,
+    Vector3 cameraPosition, {
+    gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
+  }) {
+    throw UnsupportedError('Stub geometry is not renderable');
+  }
+}
 
 void main() {
   group('ShaderMaterial uniform block storage', () {
@@ -66,6 +89,120 @@ void main() {
       expect(opaque.isOpaque(), isTrue);
       opaque.isOpaqueOverride = false;
       expect(opaque.isOpaque(), isFalse);
+    });
+  });
+
+  group('ShaderMaterial instance attributes', () {
+    test('raw materials declare values accepted by InstancedMesh', () {
+      final material = ShaderMaterial(
+        instanceAttributes: const [
+          ShaderInstanceAttribute('seed', ShaderInstanceAttributeType.float),
+          ShaderInstanceAttribute('state', ShaderInstanceAttributeType.vec3),
+        ],
+      );
+      final mesh = InstancedMesh(geometry: _StubGeometry(), material: material);
+      final index = mesh.addInstance(Matrix4.identity());
+      mesh
+        ..setInstanceAttribute(index, 'seed', 3.0)
+        ..setInstanceAttribute(index, 'state', Vector3(1.0, 2.0, 3.0));
+    });
+
+    test('rejects duplicate raw instance attribute names', () {
+      expect(
+        () => ShaderMaterial(
+          instanceAttributes: const [
+            ShaderInstanceAttribute('seed', ShaderInstanceAttributeType.float),
+            ShaderInstanceAttribute('seed', ShaderInstanceAttributeType.vec2),
+          ],
+        ),
+        throwsArgumentError,
+      );
+    });
+  });
+
+  group('ShaderMaterial scene inputs', () {
+    test('requests nothing by default', () {
+      expect(ShaderMaterial().sceneInputs, isEmpty);
+    });
+
+    test('carries what the constructor declared', () {
+      final material = ShaderMaterial(
+        sceneInputs: const {RenderInput.opaqueSceneColor, RenderInput.depth},
+      );
+      expect(
+        material.sceneInputs,
+        containsAll(<RenderInput>[
+          RenderInput.opaqueSceneColor,
+          RenderInput.depth,
+        ]),
+      );
+    });
+
+    test('a change invalidates the cached frame summary', () {
+      final material = ShaderMaterial();
+      final before = materialSceneInputsRevision;
+      material.sceneInputs = const {RenderInput.depth};
+      expect(materialSceneInputsRevision, greaterThan(before));
+
+      // Setting an equal set is not a change and must not invalidate, or every
+      // material assignment costs the frame its input summary.
+      final after = materialSceneInputsRevision;
+      material.sceneInputs = const {RenderInput.depth};
+      expect(materialSceneInputsRevision, after);
+    });
+
+    test('declaring inputs at construction invalidates too', () {
+      final before = materialSceneInputsRevision;
+      ShaderMaterial(sceneInputs: const {RenderInput.depth});
+      expect(materialSceneInputsRevision, greaterThan(before));
+
+      // A material that declares nothing cannot change the frame's answer.
+      final after = materialSceneInputsRevision;
+      ShaderMaterial();
+      expect(materialSceneInputsRevision, after);
+    });
+
+    test('rejects inputs only a custom render pass can ask for', () {
+      expect(
+        () => ShaderMaterial(sceneInputs: const {RenderInput.shadowMap}),
+        throwsArgumentError,
+      );
+      expect(
+        () => ShaderMaterial(sceneInputs: const {RenderInput.normals}),
+        throwsArgumentError,
+      );
+      expect(
+        () => ShaderMaterial().sceneInputs = const {RenderInput.shadowMap},
+        throwsArgumentError,
+      );
+    });
+
+    test('the filtered atlas implies the snapshot it is built from', () {
+      final material = ShaderMaterial(
+        sceneInputs: const {RenderInput.filteredSceneColor},
+      );
+      expect(
+        material.sceneInputs,
+        containsAll(<RenderInput>[
+          RenderInput.filteredSceneColor,
+          RenderInput.opaqueSceneColor,
+        ]),
+      );
+    });
+
+    test('the declared set cannot be mutated behind the invalidation', () {
+      final declared = <RenderInput>{RenderInput.depth};
+      final material = ShaderMaterial(sceneInputs: declared);
+
+      // Mutating the caller's set must not reach the material, and the getter
+      // must not hand out something a caller can mutate. Either would change
+      // what the frame produces without bumping the revision.
+      declared.add(RenderInput.opaqueSceneColor);
+      expect(material.sceneInputs, const {RenderInput.depth});
+      expect(
+        () => material.sceneInputs.add(RenderInput.opaqueSceneColor),
+        throwsUnsupportedError,
+      );
     });
   });
 }

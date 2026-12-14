@@ -1,5 +1,7 @@
 import 'package:flutter_scene/src/geometry/geometry.dart';
+import 'package:flutter_scene/src/geometry/morph_targets.dart';
 import 'package:flutter_scene/src/material/material.dart';
+import 'package:flutter_scene/src/mesh_draw.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
 /// Represents a single part of a [Mesh], containing both [Geometry] and [Material] properties.
@@ -14,15 +16,44 @@ import 'package:vector_math/vector_math.dart' as vm;
 /// Each of these parts of the car has its own [Geometry] and [Material], and together
 /// they form the complete model.
 /// {@category Geometry}
-base class MeshPrimitive {
+base class MeshPrimitive implements MeshDrawSource {
   /// Pairs [geometry] with the [material] used to shade it.
   MeshPrimitive(this.geometry, this.material);
 
   /// The vertex/index data drawn by this primitive.
+  ///
+  /// Assigning a new geometry while the owning node is in a scene takes effect
+  /// on the next frame.
   Geometry geometry;
 
   /// The shader and per-material parameters used to render [geometry].
+  ///
+  /// Assigning a new material while the owning node is in a scene takes effect
+  /// on the next frame.
   Material material;
+
+  /// Whether this primitive draws in the opaque/translucent color passes.
+  /// Defaults to `true`.
+  ///
+  /// Ands with the owning node's visibility hierarchy, so hiding either the
+  /// node or the primitive hides it. Independent of [castsShadow]; a
+  /// primitive can stay invisible while still casting a shadow.
+  /// {@category Geometry}
+  bool visible = true;
+
+  /// Whether this primitive casts shadows. Defaults to `true`.
+  ///
+  /// Ands with the owning node's [Node.castsShadows]. Independent of
+  /// [visible], so a primitive can render while opting out of
+  /// self-shadowing, or stay invisible while still casting a shadow.
+  /// {@category Geometry}
+  bool castsShadow = true;
+
+  /// Picks the instances and index range each draw uses, or null to draw
+  /// everything. See [MeshDrawSelector].
+  /// {@category Geometry}
+  @override
+  MeshDrawSelector? drawSelector;
 }
 
 /// Defines the shape and appearance of a 3D model in the scene.
@@ -51,27 +82,40 @@ base class Mesh {
   /// Used by [Node.clone] so model instances can be reskinned per instance.
   Mesh clone() => Mesh.primitives(
     primitives: [
-      for (final p in primitives) MeshPrimitive(p.geometry, p.material),
+      for (final p in primitives)
+        MeshPrimitive(p.geometry, p.material)..drawSelector = p.drawSelector,
     ],
   );
 
   /// The list of [MeshPrimitive] objects that make up the [Geometry] and [Material] of the 3D model.
   final List<MeshPrimitive> primitives;
 
+  /// The morph target data of this mesh's first morphed primitive, or null
+  /// when no primitive carries targets. Every primitive of an imported mesh
+  /// shares one target count and order (the importers validate it), so the
+  /// first primitive's names, defaults, and count speak for the whole mesh.
+  MorphTargetData? get morphTargets {
+    for (final p in primitives) {
+      final data = p.geometry.morphTargets;
+      if (data != null) return data;
+    }
+    return null;
+  }
+
   vm.Aabb3? _localBoundsCache;
   bool _localBoundsCached = false;
   List<int>? _cachedBoundsVersions;
+  List<Geometry>? _cachedGeometries;
 
   /// Local-space union of every primitive's [Geometry.localBounds], or
   /// `null` when no primitive has computable bounds.
   ///
-  /// Cached. The cache refreshes itself when a primitive's geometry
-  /// reports a new [Geometry.localBoundsVersion], so an updatable
-  /// geometry that is mutated in place stays correct without an explicit
-  /// invalidation. Call [markLocalBoundsDirty] after replacing a
-  /// primitive's geometry.
+  /// Cached. The cache refreshes itself when a primitive's geometry is
+  /// replaced, or reports a new [Geometry.localBoundsVersion], so swapping
+  /// or mutating a primitive's geometry stays correct without an explicit
+  /// invalidation.
   vm.Aabb3? get localBounds {
-    if (_localBoundsCached && _boundsVersionsUnchanged()) {
+    if (_localBoundsCached && _boundsCacheStillValid()) {
       return _localBoundsCache;
     }
     vm.Aabb3? result;
@@ -89,27 +133,40 @@ base class Mesh {
     _cachedBoundsVersions = <int>[
       for (final p in primitives) p.geometry.localBoundsVersion,
     ];
+    _cachedGeometries = <Geometry>[for (final p in primitives) p.geometry];
     return result;
   }
 
-  bool _boundsVersionsUnchanged() {
-    final snapshot = _cachedBoundsVersions;
-    if (snapshot == null || snapshot.length != primitives.length) {
+  // Valid only if the primitive list still holds the same geometry instances
+  // (identity) at the same bounds versions the cache was built from. The
+  // identity compare is what catches a replaced primitive geometry, whose
+  // fresh instance can share the old one's version number.
+  bool _boundsCacheStillValid() {
+    final versions = _cachedBoundsVersions;
+    final geometries = _cachedGeometries;
+    if (versions == null ||
+        geometries == null ||
+        versions.length != primitives.length) {
       return false;
     }
     for (var i = 0; i < primitives.length; i++) {
-      if (snapshot[i] != primitives[i].geometry.localBoundsVersion) {
+      final geometry = primitives[i].geometry;
+      if (!identical(geometries[i], geometry) ||
+          versions[i] != geometry.localBoundsVersion) {
         return false;
       }
     }
     return true;
   }
 
-  /// Invalidate the cached [localBounds]. Call this after replacing a
-  /// primitive's geometry.
+  /// Invalidate the cached [localBounds]. Rarely needed, since the cache
+  /// already detects a replaced primitive geometry and a bumped
+  /// [Geometry.localBoundsVersion]; call this only after mutating a
+  /// geometry's bounds through a path that leaves its version unchanged.
   void markLocalBoundsDirty() {
     _localBoundsCache = null;
     _localBoundsCached = false;
     _cachedBoundsVersions = null;
+    _cachedGeometries = null;
   }
 }

@@ -13,9 +13,11 @@ export 'package:flutter_scene/src/fmat/fmat_emitter.dart'
     show
         emitFragmentGlsl,
         emitVertexGlsl,
+        forwardedInstanceAttributes,
         vertexVariantEntryName,
         kVertexVariants,
         buildSidecar,
+        kFrameworkVaryingSchemaVersion,
         kMaterialParamsBlock,
         kMaterialParamsInstance;
 export 'package:flutter_scene/src/fmat/fmat_parser.dart' show parseFmat;

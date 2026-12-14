@@ -20,16 +20,31 @@ double readDouble(
   };
 }
 
-/// Reads an `int` property, or returns [fallback].
+/// Reads an `int` property, accepting a double too (JSON writers may encode
+/// whole numbers either way), or returns [fallback].
 int readInt(Map<String, PropertyValue> props, String key, int fallback) {
   final v = props[key];
-  return v is IntValue ? v.value : fallback;
+  return switch (v) {
+    IntValue(:final value) => value,
+    DoubleValue(:final value) => value.round(),
+    _ => fallback,
+  };
 }
 
 /// Reads a `bool` property, or returns [fallback].
 bool readBool(Map<String, PropertyValue> props, String key, bool fallback) {
   final v = props[key];
   return v is BoolValue ? v.value : fallback;
+}
+
+/// Reads a [Vector2] property (a copy), or returns a copy of [fallback].
+Vector2 readVec2(
+  Map<String, PropertyValue> props,
+  String key,
+  Vector2 fallback,
+) {
+  final v = props[key];
+  return v is Vec2Value ? v.value.clone() : fallback.clone();
 }
 
 /// Reads a [Vector3] property (a copy), or returns a copy of [fallback].

@@ -1,20 +1,31 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_scene/scene.dart' show Scene;
+import 'package:forui/forui.dart';
 
 import '../controller/editor_controller.dart';
 import '../io/glb_import_options.dart';
 import '../io/scene_io.dart';
 import '../panels/asset_browser_panel.dart';
+import '../panels/console_panel.dart';
 import '../panels/history_panel.dart';
 import '../panels/inspector_panel.dart';
 import '../panels/outliner_panel.dart';
+import '../panels/render_graph_panel.dart';
+import '../render_graph/render_graph_inspector.dart';
+import '../project/app_session.dart';
+import '../project/project_runner.dart';
+import '../viewport/component_gizmos.dart';
 import '../viewport/viewport_camera_handle.dart';
 import '../viewport/viewport_panel.dart';
 import 'command_palette.dart';
 import 'dock_layout.dart';
+import 'editor_ui_handle.dart';
 import 'docking_shell.dart';
+import 'editor_theme.dart';
+import 'editor_dialog.dart';
 
 /// The panels [EditorShell] registers with its [DockingShell], id to the
 /// title shown on tabs and in the View menu.
@@ -24,6 +35,8 @@ const Map<String, String> _panelTitles = {
   'inspector': 'Inspector',
   'assets': 'Assets',
   'history': 'History',
+  'console': 'Console',
+  'render_graph': 'Render Graph',
 };
 
 List<String> get _panelIds => _panelTitles.keys.toList();
@@ -31,35 +44,6 @@ List<String> get _panelIds => _panelTitles.keys.toList();
 /// Extra viewports are created at runtime with ids like `viewport2` and are
 /// admitted through layout persistence as dynamic panels.
 final RegExp _extraViewportPattern = RegExp(r'^viewport\d+$');
-
-/// The out-of-box arrangement, viewport left, outliner over inspector right,
-/// tabbed assets/history strip along the bottom.
-DockLayout _defaultDockLayout() {
-  return DockLayout(
-    DockSplit(
-      Axis.vertical,
-      [
-        DockSplit(
-          Axis.horizontal,
-          [
-            DockTabs(['viewport']),
-            DockSplit(
-              Axis.vertical,
-              [
-                DockTabs(['outliner']),
-                DockTabs(['inspector']),
-              ],
-              [0.5, 0.5],
-            ),
-          ],
-          [0.72, 0.28],
-        ),
-        DockTabs(['assets', 'history']),
-      ],
-      [0.74, 0.26],
-    ),
-  );
-}
 
 /// Intent for undo (Cmd+Z).
 class UndoIntent extends Intent {
@@ -133,15 +117,81 @@ class EditorShell extends StatefulWidget {
     required this.onControllerReplaced,
     this.viewportRepaintBoundaryKey,
     this.viewportCameraHandle,
+    this.uiHandle,
     this.dockLayoutJson,
     this.onDockLayoutChanged,
     this.menuBarLeadingInset = 8,
     this.onMenuBarDragStart,
     this.currentPath,
     this.onDocumentPathChanged,
+    this.recentScenePaths = const [],
+    this.onRemoveRecentScene,
+    this.onClearRecentScenes,
+    this.namedLayouts = const {},
+    this.onSaveNamedLayout,
+    this.onDeleteNamedLayout,
+    this.onShowSettings,
+    this.onShowAbout,
+    this.onOpenDocumentation,
+    this.projectName,
+    this.projectRootDirectory,
+    this.onOpenProject,
+    this.onNewProject,
+    this.onCloseProject,
+    this.recentProjectPaths = const [],
+    this.onOpenRecentProject,
+    this.onEditBuildConfigs,
+    this.trailing = const [],
+    this.projectRunner,
+    this.appSession,
+    this.onDocumentSaved,
+    this.gizmoPreferences,
   });
 
   final EditorController controller;
+
+  /// Opens the host's settings window (Flutter installations, ...); null
+  /// hides the menu item.
+  final VoidCallback? onShowSettings;
+
+  /// Opens the host's About dialog; null hides the menu item.
+  final VoidCallback? onShowAbout;
+
+  /// Opens the documentation site; null hides the menu item.
+  final VoidCallback? onOpenDocumentation;
+
+  /// The open project's display name, or null with no project open.
+  final String? projectName;
+
+  /// The open project's resolved root directory; scopes the asset browser to
+  /// the whole project instead of the open scene's directory.
+  final String? projectRootDirectory;
+
+  /// Project lifecycle actions; null hides the corresponding menu items.
+  final VoidCallback? onOpenProject;
+  final VoidCallback? onNewProject;
+  final VoidCallback? onCloseProject;
+  final List<String> recentProjectPaths;
+  final ValueChanged<String>? onOpenRecentProject;
+
+  /// Opens the open project's build configuration editor; null when no
+  /// project is open.
+  final VoidCallback? onEditBuildConfigs;
+
+  /// Host widgets appended to the menu bar's right side (toolchain and build
+  /// controls).
+  final List<Widget> trailing;
+
+  /// The host's task subprocess owner; non-null adds the Console panel.
+  final ProjectRunner? projectRunner;
+
+  /// The host's Play session, shown in the Console panel's controls.
+  final AppSession? appSession;
+
+  /// Called after the document is written to disk (Save and Save As), with
+  /// the saved path. Hosts hook save-triggered behavior here (for example
+  /// hot-restarting the running session).
+  final ValueChanged<String>? onDocumentSaved;
 
   /// Called when the user opens a new file or clears the scene; the parent
   /// should rebuild with the new controller.
@@ -154,6 +204,15 @@ class EditorShell extends StatefulWidget {
   /// Optional remote control attached to the primary viewport's camera (the
   /// MCP camera tools).
   final ViewportCameraHandle? viewportCameraHandle;
+
+  /// Lets commands drive the editor's own interface, the viewport tool and
+  /// the panels.
+  final EditorUiHandle? uiHandle;
+
+  /// Shared component-gizmo visibility preferences, forwarded to every
+  /// viewport; the host persists them with the editor settings. Null gives
+  /// each viewport an unpersisted default.
+  final GizmoPreferences? gizmoPreferences;
 
   /// A dock layout previously emitted through [onDockLayoutChanged]. Invalid
   /// or missing layouts fall back to the default arrangement.
@@ -179,26 +238,46 @@ class EditorShell extends StatefulWidget {
   /// New/Open/Save As), so the host's record stays true.
   final ValueChanged<String?>? onDocumentPathChanged;
 
+  /// Most recently opened or saved scenes, newest first.
+  final List<String> recentScenePaths;
+
+  final ValueChanged<String>? onRemoveRecentScene;
+  final VoidCallback? onClearRecentScenes;
+
+  /// User-named dock layout snapshots.
+  final Map<String, String> namedLayouts;
+
+  final void Function(String name, String layout)? onSaveNamedLayout;
+  final ValueChanged<String>? onDeleteNamedLayout;
+
   @override
   State<EditorShell> createState() => _EditorShellState();
 }
 
 class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
   bool _paletteOpen = false;
+  // Shared by the Render Graph panel across controller replacements; the
+  // panel rebinds its scene each build.
+  final RenderGraphInspector _renderGraphInspector = RenderGraphInspector();
   late String? _currentPath = widget.currentPath;
+  final FileDialogHistory _dialogHistory = FileDialogHistory();
   // Whether a "source changed on disk" banner is currently shown, so a window
   // refocus does not stack duplicate banners.
   bool _changeBannerShown = false;
 
-  late final DockLayout _dockLayout =
+  late DockLayout _dockLayout =
       DockLayout.tryParse(
         widget.dockLayoutJson,
         knownPanels: _panelIds,
         isDynamic: _extraViewportPattern.hasMatch,
       ) ??
-      _defaultDockLayout();
+      defaultEditorDockLayout();
 
   EditorController get _ctrl => widget.controller;
+
+  String? get _sceneDialogDirectory => _currentPath == null
+      ? _ctrl.baseDirectory
+      : File(_currentPath!).parent.path;
 
   /// Runtime-created viewports present anywhere in the layout, in stable
   /// (numeric) order.
@@ -207,6 +286,35 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
     ..._dockLayout.floating,
     ..._dockLayout.hidden,
   }.where(_extraViewportPattern.hasMatch).toList()..sort();
+
+  // Shows what the .fmat compiler resolved to (which impellerc, where the
+  // framework shaders came from, the packaged Flutter revision), or why it
+  // could not resolve. The library resolves lazily, so before any fmat has
+  // loaded there is nothing to report yet.
+  void _showToolchain() {
+    final library = _ctrl.fmatLibrary;
+    final toolchain = library.toolchain;
+    final message =
+        toolchain?.describe() ??
+        library.toolchainError ??
+        'Not resolved yet; the toolchain resolves on the first .fmat load.';
+    showEditorDialog<void>(
+      context,
+      builder: (context) => AlertDialog(
+        title: const Text('Shader toolchain', style: TextStyle(fontSize: 14)),
+        content: SelectableText(
+          message,
+          style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
 
   void _newViewport() {
     final existing = _extraViewportIds.toSet();
@@ -232,6 +340,19 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
     widget.onDockLayoutChanged?.call(_dockLayout.toJsonString());
   }
 
+  List<String> _panelIdsForHost() => [..._panelIds, ..._extraViewportIds];
+
+  void _showPanelForHost(String id, {required bool focus}) {
+    setState(() {
+      if (focus) {
+        _dockLayout.focusPanel(id);
+      } else if (!_dockLayout.isVisible(id)) {
+        _dockLayout.showPanel(id);
+      }
+    });
+    widget.onDockLayoutChanged?.call(_dockLayout.toJsonString());
+  }
+
   void _togglePanel(String id) {
     setState(() {
       if (_dockLayout.isVisible(id)) {
@@ -243,11 +364,228 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
     widget.onDockLayoutChanged?.call(_dockLayout.toJsonString());
   }
 
+  void _applyDockLayout(String? source) {
+    final replacement = source == null
+        ? defaultEditorDockLayout()
+        : DockLayout.tryParse(
+                source,
+                knownPanels: _panelIds,
+                isDynamic: _extraViewportPattern.hasMatch,
+              ) ??
+              defaultEditorDockLayout();
+    setState(() => _dockLayout = replacement);
+    widget.onDockLayoutChanged?.call(replacement.toJsonString());
+  }
+
+  Future<void> _saveCurrentLayoutAs() async {
+    final controller = TextEditingController();
+    final name = await showFDialog<String>(
+      context: context,
+      builder: (context, style, animation) => FDialog(
+        animation: animation,
+        builder: (context, style) => Padding(
+          padding: const EdgeInsets.all(18),
+          child: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Save Layout',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 14),
+                FTextField(
+                  control: FTextFieldControl.managed(controller: controller),
+                  autofocus: true,
+                  hint: 'Layout name',
+                  onSubmit: (_) {
+                    final value = controller.text.trim();
+                    if (value.isNotEmpty) Navigator.pop(context, value);
+                  },
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    FButton(
+                      variant: .outline,
+                      size: .xs,
+                      mainAxisSize: .min,
+                      onPress: () => Navigator.pop(context),
+                      child: const Text('Cancel'),
+                    ),
+                    const SizedBox(width: 8),
+                    FButton(
+                      size: .xs,
+                      mainAxisSize: .min,
+                      onPress: () {
+                        final value = controller.text.trim();
+                        if (value.isNotEmpty) Navigator.pop(context, value);
+                      },
+                      child: const Text('Save'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    controller.dispose();
+    if (name == null || !mounted) return;
+    final existing = widget.namedLayouts.keys.cast<String?>().firstWhere(
+      (candidate) => candidate!.toLowerCase() == name.toLowerCase(),
+      orElse: () => null,
+    );
+    if (existing != null) {
+      final overwrite = await _confirmLayoutOverwrite(existing);
+      if (!overwrite || !mounted) return;
+    }
+    widget.onSaveNamedLayout?.call(name, _dockLayout.toJsonString());
+  }
+
+  Future<bool> _confirmLayoutOverwrite(String name) async {
+    return await showFDialog<bool>(
+          context: context,
+          builder: (context, style, animation) => FDialog(
+            animation: animation,
+            builder: (context, style) => Padding(
+              padding: const EdgeInsets.all(18),
+              child: SizedBox(
+                width: 420,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'Overwrite Layout?',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text('Replace the saved layout “$name”?'),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        FButton(
+                          variant: .outline,
+                          size: .xs,
+                          mainAxisSize: .min,
+                          onPress: () => Navigator.pop(context, false),
+                          child: const Text('Cancel'),
+                        ),
+                        const SizedBox(width: 8),
+                        FButton(
+                          size: .xs,
+                          mainAxisSize: .min,
+                          onPress: () => Navigator.pop(context, true),
+                          child: const Text('Overwrite'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ) ??
+        false;
+  }
+
+  Future<void> _manageLayouts() async {
+    await showFDialog<void>(
+      context: context,
+      builder: (context, style, animation) => FDialog(
+        animation: animation,
+        constraints: const BoxConstraints(minWidth: 520, maxWidth: 560),
+        builder: (context, style) => Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Manage Layouts',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 12),
+              if (widget.namedLayouts.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 24),
+                  child: Text('No named layouts have been saved.'),
+                )
+              else
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 360),
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final entry in widget.namedLayouts.entries)
+                        _LayoutManagerRow(
+                          name: entry.key,
+                          onApply: () {
+                            Navigator.pop(context);
+                            _applyDockLayout(entry.value);
+                          },
+                          onOverwrite: () async {
+                            final overwrite = await _confirmLayoutOverwrite(
+                              entry.key,
+                            );
+                            if (overwrite) {
+                              widget.onSaveNamedLayout?.call(
+                                entry.key,
+                                _dockLayout.toJsonString(),
+                              );
+                            }
+                          },
+                          onDelete: () {
+                            widget.onDeleteNamedLayout?.call(entry.key);
+                            Navigator.pop(context);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 16),
+              Align(
+                alignment: Alignment.centerRight,
+                child: FButton(
+                  variant: .outline,
+                  size: .xs,
+                  mainAxisSize: .min,
+                  onPress: () => Navigator.pop(context),
+                  child: const Text('Done'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     _ctrl.lastError.addListener(_showError);
+    _ctrl.session.addDirtyListener(_onDirtyChanged);
+    widget.uiHandle?.attachPanels(_panelIdsForHost, _showPanelForHost);
+    // The Render Graph panel and viewport debug modes need the engine's
+    // capture hooks; opting in editor-wide keeps shipping apps unaffected.
+    Scene.debugAllowRenderGraphCapture = true;
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  // The title's unsaved mark is the only thing reading dirtiness, and nothing
+  // else rebuilds the shell when it flips.
+  void _onDirtyChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -262,7 +600,9 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
     super.didUpdateWidget(old);
     if (old.controller != widget.controller) {
       old.controller.lastError.removeListener(_showError);
+      old.controller.session.removeDirtyListener(_onDirtyChanged);
       _ctrl.lastError.addListener(_showError);
+      _ctrl.session.addDirtyListener(_onDirtyChanged);
     }
     // The host is the path's source of truth (it can save/open externally,
     // over MCP for example).
@@ -275,6 +615,8 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ctrl.lastError.removeListener(_showError);
+    _ctrl.session.removeDirtyListener(_onDirtyChanged);
+    widget.uiHandle?.detachPanels(_panelIdsForHost);
     super.dispose();
   }
 
@@ -359,10 +701,19 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
   void _showError() {
     final message = _ctrl.lastError.value;
     if (message == null || !mounted) return;
+    final text = 'Command failed, $message';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Command failed, $message'),
+        content: SelectableText(text),
         backgroundColor: Theme.of(context).colorScheme.error,
+        // Errors stick around long enough to read and copy; Copy puts the
+        // full text on the clipboard in one click.
+        duration: const Duration(seconds: 10),
+        showCloseIcon: true,
+        action: SnackBarAction(
+          label: 'Copy',
+          onPressed: () => Clipboard.setData(ClipboardData(text: text)),
+        ),
       ),
     );
     _ctrl.lastError.value = null;
@@ -434,10 +785,15 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
             body: Column(
               children: [
                 _EditorMenuBar(
+                  isDirty: _ctrl.session.isDirty,
                   controller: _ctrl,
                   currentPath: _currentPath,
                   onNew: _newScene,
                   onOpen: _open,
+                  recentScenePaths: widget.recentScenePaths,
+                  onOpenRecentScene: _openPath,
+                  onRemoveRecentScene: widget.onRemoveRecentScene,
+                  onClearRecentScenes: widget.onClearRecentScenes,
                   onImportGlb: _importGlb,
                   onReimportGlb: _reimportGlb,
                   onSave: _save,
@@ -448,6 +804,7 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
                   onCopy: _ctrl.copySelection,
                   onPaste: _ctrl.paste,
                   onDelete: _deleteSelected,
+                  onAddEmptyNode: _addEmptyNode,
                   onAddCube: _addCube,
                   onAddSphere: _addSphere,
                   onAddPrefab: _addPrefabInstance,
@@ -455,6 +812,22 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
                   isPanelVisible: _dockLayout.isVisible,
                   onTogglePanel: _togglePanel,
                   onNewViewport: _newViewport,
+                  onShowToolchain: _showToolchain,
+                  onShowSettings: widget.onShowSettings,
+                  onShowAbout: widget.onShowAbout,
+                  onOpenDocumentation: widget.onOpenDocumentation,
+                  projectName: widget.projectName,
+                  onOpenProject: widget.onOpenProject,
+                  onNewProject: widget.onNewProject,
+                  onCloseProject: widget.onCloseProject,
+                  recentProjectPaths: widget.recentProjectPaths,
+                  onOpenRecentProject: widget.onOpenRecentProject,
+                  onEditBuildConfigs: widget.onEditBuildConfigs,
+                  trailing: widget.trailing,
+                  namedLayouts: widget.namedLayouts,
+                  onApplyLayout: _applyDockLayout,
+                  onSaveCurrentLayout: _saveCurrentLayoutAs,
+                  onManageLayouts: _manageLayouts,
                   leadingInset: widget.menuBarLeadingInset,
                   onDragStart: widget.onMenuBarDragStart,
                 ),
@@ -475,6 +848,8 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
                               repaintBoundaryKey:
                                   widget.viewportRepaintBoundaryKey,
                               cameraHandle: widget.viewportCameraHandle,
+                              uiHandle: widget.uiHandle,
+                              gizmoPreferences: widget.gizmoPreferences,
                             ),
                           ),
                           DockPanel(
@@ -484,8 +859,7 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
                             actions: IconButton(
                               icon: const Icon(Icons.add, size: 16),
                               tooltip: 'Create node',
-                              onPressed: () =>
-                                  _ctrl.run('createNode', {'name': 'Node'}),
+                              onPressed: _addEmptyNode,
                             ),
                           ),
                           DockPanel(
@@ -499,6 +873,8 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
                             child: AssetBrowserPanel(
                               controller: _ctrl,
                               onImportModel: _importModelFromBrowser,
+                              projectRoot: widget.projectRootDirectory,
+                              onOpenScene: _openPath,
                             ),
                           ),
                           DockPanel(
@@ -506,12 +882,32 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
                             title: 'History',
                             child: HistoryPanel(controller: _ctrl),
                           ),
+                          DockPanel(
+                            id: 'render_graph',
+                            title: 'Render Graph',
+                            child: RenderGraphPanel(
+                              controller: _ctrl,
+                              inspector: _renderGraphInspector,
+                            ),
+                          ),
+                          if (widget.projectRunner != null)
+                            DockPanel(
+                              id: 'console',
+                              title: 'Console',
+                              child: ConsolePanel(
+                                runner: widget.projectRunner!,
+                                session: widget.appSession,
+                              ),
+                            ),
                           for (final id in _extraViewportIds)
                             DockPanel(
                               id: id,
                               title: 'Viewport ${id.substring(8)}',
                               closable: true,
-                              child: ViewportPanel(controller: _ctrl),
+                              child: ViewportPanel(
+                                controller: _ctrl,
+                                gizmoPreferences: widget.gizmoPreferences,
+                              ),
                             ),
                         ],
                       ),
@@ -550,8 +946,12 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
   }
 
   Future<void> _open() async {
-    final path = await pickOpenPath();
+    final path = await pickOpenPath(initialDirectory: _sceneDialogDirectory);
     if (path == null) return;
+    await _openPath(path);
+  }
+
+  Future<void> _openPath(String path) async {
     try {
       final ctrl = await openFscene(path);
       widget.onControllerReplaced(ctrl);
@@ -559,7 +959,7 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
         _setPath(path);
         _paletteOpen = false;
       });
-    } on IOException catch (e) {
+    } on Object catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -569,7 +969,7 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
   }
 
   Future<void> _importGlb() async {
-    final path = await pickModelPath();
+    final path = await pickModelPath(initialDirectory: _sceneDialogDirectory);
     if (path == null || !mounted) return;
     await _importModelFromBrowser(path);
   }
@@ -636,25 +1036,30 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
       await _saveAs();
       return;
     }
-    await _writeTo(path);
+    final saved = await _writeTo(path);
+    if (saved) _setPath(path);
   }
 
   Future<void> _saveAs() async {
     final suggested = _currentPath == null
         ? 'scene.fscene'
         : _currentPath!.split(Platform.pathSeparator).last;
-    final path = await pickSavePath(suggestedName: suggested);
+    final path = await pickSavePath(
+      suggestedName: suggested,
+      initialDirectory: _sceneDialogDirectory,
+    );
     if (path == null) return;
-    await _writeTo(path);
-    if (mounted) setState(() => _setPath(path));
+    final saved = await _writeTo(path);
+    if (saved && mounted) setState(() => _setPath(path));
   }
 
-  Future<void> _writeTo(String path) async {
+  Future<bool> _writeTo(String path) async {
     try {
       await saveFscene(_ctrl, path);
       // A new scene had no base directory; after saving it lives next to the
       // file, so relative references and the asset browser resolve from there.
       _ctrl.setBaseDirectory(File(path).parent.path);
+      widget.onDocumentSaved?.call(path);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -663,17 +1068,30 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
           ),
         );
       }
+      return true;
     } on IOException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Save failed: $e')));
       }
+      return false;
     }
   }
 
   Future<void> _deleteSelected() async {
     await _ctrl.deleteSelection();
+  }
+
+  // Adds a blank node, selected and revealed in the outliner.
+  Future<void> _addEmptyNode() async {
+    final beforeNodes = Set.of(_ctrl.document.nodes.keys);
+    await _ctrl.run('createNode', {'name': 'Node'});
+    final nodeId = _ctrl.document.nodes.keys.firstWhere(
+      (id) => !beforeNodes.contains(id),
+    );
+    _ctrl.selectAfterEdit([nodeId]);
+    _ctrl.revealInOutliner(nodeId);
   }
 
   // Adds a cube: creates geometry, material, node, and attaches a mesh
@@ -689,7 +1107,11 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
   // Adds a sub-scene as a prefab instance node. The source is stored relative
   // to the open scene's directory when possible (portable), absolute otherwise.
   Future<void> _addPrefabInstance() async {
-    final path = await pickOpenPath();
+    final path = await pickOpenPath(
+      initialDirectory: _dialogHistory.prefabInitialDirectory(
+        _sceneDialogDirectory,
+      ),
+    );
     if (path == null) return;
     final base = _ctrl.baseDirectory;
     final source = (base != null && path.startsWith('$base/'))
@@ -704,7 +1126,10 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
         'prefabAsset': source,
         'name': name,
       });
-      _ctrl.selection.selectOnly(tx.records.first.targetId);
+      _dialogHistory.rememberPrefab(path);
+      final instanceId = tx.records.first.targetId;
+      _ctrl.selectAfterEdit([instanceId]);
+      _ctrl.revealInOutliner(instanceId);
     } catch (e) {
       // Realizing the instance failed (for example the prefab could not be
       // loaded). Roll the instance back so the scene stays consistent.
@@ -756,8 +1181,9 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
       },
     });
 
-    // Select the new node.
-    _ctrl.selection.selectOnly(nodeId);
+    // Select the new node and bring its outliner row into view.
+    _ctrl.selectAfterEdit([nodeId]);
+    _ctrl.revealInOutliner(nodeId);
   }
 }
 
@@ -765,12 +1191,67 @@ class _EditorShellState extends State<EditorShell> with WidgetsBindingObserver {
 // Menu bar.
 // ---------------------------------------------------------------------------
 
+class _LayoutManagerRow extends StatelessWidget {
+  const _LayoutManagerRow({
+    required this.name,
+    required this.onApply,
+    required this.onOverwrite,
+    required this.onDelete,
+  });
+
+  final String name;
+  final VoidCallback onApply;
+  final VoidCallback onOverwrite;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 38,
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: Theme.of(context).dividerColor),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextButton(
+              onPressed: onApply,
+              style: TextButton.styleFrom(alignment: Alignment.centerLeft),
+              child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+          ),
+          FButton(
+            variant: .ghost,
+            size: .xs,
+            mainAxisSize: .min,
+            onPress: onOverwrite,
+            child: const Text('Overwrite'),
+          ),
+          FButton.icon(
+            variant: .ghost,
+            size: .xs,
+            onPress: onDelete,
+            child: const Icon(Icons.close, size: 14),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _EditorMenuBar extends StatelessWidget {
   const _EditorMenuBar({
     required this.controller,
     required this.currentPath,
+    required this.isDirty,
     required this.onNew,
     required this.onOpen,
+    required this.recentScenePaths,
+    required this.onOpenRecentScene,
+    required this.onRemoveRecentScene,
+    required this.onClearRecentScenes,
     required this.onImportGlb,
     required this.onReimportGlb,
     required this.onSave,
@@ -781,6 +1262,7 @@ class _EditorMenuBar extends StatelessWidget {
     required this.onCopy,
     required this.onPaste,
     required this.onDelete,
+    required this.onAddEmptyNode,
     required this.onAddCube,
     required this.onAddSphere,
     required this.onAddPrefab,
@@ -788,14 +1270,37 @@ class _EditorMenuBar extends StatelessWidget {
     required this.isPanelVisible,
     required this.onTogglePanel,
     required this.onNewViewport,
+    required this.onShowToolchain,
+    this.onShowSettings,
+    this.onShowAbout,
+    this.onOpenDocumentation,
+    this.projectName,
+    this.onOpenProject,
+    this.onNewProject,
+    this.onCloseProject,
+    this.recentProjectPaths = const [],
+    this.onOpenRecentProject,
+    this.onEditBuildConfigs,
+    this.trailing = const [],
+    required this.namedLayouts,
+    required this.onApplyLayout,
+    required this.onSaveCurrentLayout,
+    required this.onManageLayouts,
     required this.leadingInset,
     this.onDragStart,
   });
 
   final EditorController controller;
   final String? currentPath;
+
+  /// Whether the document has unsaved changes (the title marks it).
+  final bool isDirty;
   final VoidCallback onNew;
   final VoidCallback onOpen;
+  final List<String> recentScenePaths;
+  final ValueChanged<String> onOpenRecentScene;
+  final ValueChanged<String>? onRemoveRecentScene;
+  final VoidCallback? onClearRecentScenes;
   final VoidCallback onImportGlb;
   final VoidCallback onReimportGlb;
   final VoidCallback onSave;
@@ -806,6 +1311,7 @@ class _EditorMenuBar extends StatelessWidget {
   final VoidCallback onCopy;
   final VoidCallback onPaste;
   final VoidCallback onDelete;
+  final VoidCallback onAddEmptyNode;
   final VoidCallback onAddCube;
   final VoidCallback onAddSphere;
   final VoidCallback onAddPrefab;
@@ -813,6 +1319,22 @@ class _EditorMenuBar extends StatelessWidget {
   final bool Function(String panelId) isPanelVisible;
   final ValueChanged<String> onTogglePanel;
   final VoidCallback onNewViewport;
+  final VoidCallback onShowToolchain;
+  final VoidCallback? onShowSettings;
+  final VoidCallback? onShowAbout;
+  final VoidCallback? onOpenDocumentation;
+  final String? projectName;
+  final VoidCallback? onOpenProject;
+  final VoidCallback? onNewProject;
+  final VoidCallback? onCloseProject;
+  final List<String> recentProjectPaths;
+  final ValueChanged<String>? onOpenRecentProject;
+  final VoidCallback? onEditBuildConfigs;
+  final List<Widget> trailing;
+  final Map<String, String> namedLayouts;
+  final ValueChanged<String?> onApplyLayout;
+  final VoidCallback onSaveCurrentLayout;
+  final VoidCallback onManageLayouts;
   final double leadingInset;
   final VoidCallback? onDragStart;
 
@@ -835,18 +1357,70 @@ class _EditorMenuBar extends StatelessWidget {
         child: Row(
           children: [
             SizedBox(width: leadingInset),
-            Text(
-              currentPath != null
-                  ? 'Scene Editor  (${currentPath!.split(Platform.pathSeparator).last})'
-                  : 'Scene Editor',
-              style: Theme.of(context).textTheme.labelSmall,
+            Image.asset(
+              'packages/flutter_scene_editor/assets/flutter_scene_logo.png',
+              width: 18,
+              height: 18,
+              cacheWidth: 36,
             ),
+            const SizedBox(width: 6),
+            Text(_title(), style: Theme.of(context).textTheme.labelSmall),
             const SizedBox(width: 16),
             _Menu(
               label: 'File',
               items: [
-                _MenuItem(label: 'New', onTap: onNew),
-                _MenuItem(label: 'Open…', onTap: onOpen),
+                // Project-first: the project group leads, scenes open inside
+                // its context.
+                if (onOpenProject != null) ...[
+                  _MenuItem(label: 'Open Project…', onTap: onOpenProject),
+                  _MenuItem(label: 'New Project…', onTap: onNewProject),
+                  _MenuItem(
+                    label: 'Open Recent Project',
+                    children: recentProjectPaths.isEmpty
+                        ? const [_MenuItem(label: 'No Recent Projects')]
+                        : [
+                            for (final path in recentProjectPaths)
+                              _MenuItem(
+                                label: path.split(Platform.pathSeparator).last,
+                                detail: File(path).parent.path,
+                                onTap: () => onOpenRecentProject?.call(path),
+                              ),
+                          ],
+                  ),
+                  if (projectName != null) ...[
+                    _MenuItem(
+                      label: 'Edit Build Configurations…',
+                      onTap: onEditBuildConfigs,
+                    ),
+                    _MenuItem(label: 'Close Project', onTap: onCloseProject),
+                  ],
+                  const _MenuItem.divider(),
+                ],
+                _MenuItem(label: 'New Scene', onTap: onNew),
+                _MenuItem(label: 'Open Scene…', onTap: onOpen),
+                _MenuItem(
+                  label: 'Open Recent Scene',
+                  children: recentScenePaths.isEmpty
+                      ? const [_MenuItem(label: 'No Recent Scenes')]
+                      : [
+                          for (final path in recentScenePaths)
+                            _MenuItem(
+                              label: path.split(Platform.pathSeparator).last,
+                              detail: File(path).existsSync()
+                                  ? File(path).parent.path
+                                  : 'Missing  ${File(path).parent.path}',
+                              onTap: () => onOpenRecentScene(path),
+                              onRemove: onRemoveRecentScene == null
+                                  ? null
+                                  : () => onRemoveRecentScene!(path),
+                            ),
+                          const _MenuItem.divider(),
+                          _MenuItem(
+                            label: 'Clear Recent Scenes',
+                            onTap: onClearRecentScenes,
+                          ),
+                        ],
+                ),
                 _MenuItem(label: 'Import glTF…', onTap: onImportGlb),
                 _MenuItem(
                   label: 'Re-import glTF…',
@@ -854,6 +1428,10 @@ class _EditorMenuBar extends StatelessWidget {
                 ),
                 _MenuItem(label: 'Save', onTap: onSave),
                 _MenuItem(label: 'Save As…', onTap: onSaveAs),
+                if (onShowSettings != null) ...[
+                  const _MenuItem.divider(),
+                  _MenuItem(label: 'Settings…', onTap: onShowSettings),
+                ],
               ],
             ),
             _Menu(
@@ -888,6 +1466,7 @@ class _EditorMenuBar extends StatelessWidget {
             _Menu(
               label: 'Add',
               items: [
+                _MenuItem(label: 'Empty Node', onTap: onAddEmptyNode),
                 _MenuItem(label: 'Cube', onTap: onAddCube),
                 _MenuItem(label: 'Sphere', onTap: onAddSphere),
                 _MenuItem(label: 'Prefab Instance…', onTap: onAddPrefab),
@@ -899,32 +1478,102 @@ class _EditorMenuBar extends StatelessWidget {
               label: 'View',
               itemsBuilder: () => [
                 _MenuItem(label: 'New Viewport', onTap: onNewViewport),
+                _MenuItem(
+                  label: 'Layouts',
+                  children: [
+                    _MenuItem(
+                      label: 'Reset to Default Layout',
+                      onTap: () => onApplyLayout(null),
+                    ),
+                    for (final entry in namedLayouts.entries)
+                      _MenuItem(
+                        label: entry.key,
+                        onTap: () => onApplyLayout(entry.value),
+                      ),
+                    const _MenuItem.divider(),
+                    _MenuItem(
+                      label: 'Save Current Layout As…',
+                      onTap: onSaveCurrentLayout,
+                    ),
+                    _MenuItem(label: 'Manage Layouts…', onTap: onManageLayouts),
+                  ],
+                ),
                 for (final entry in _panelTitles.entries)
                   _MenuItem(
                     label: entry.value,
                     checked: isPanelVisible(entry.key),
                     onTap: () => onTogglePanel(entry.key),
                   ),
+                _MenuItem(label: 'Shader Toolchain…', onTap: onShowToolchain),
               ],
             ),
+            if (onOpenDocumentation != null || onShowAbout != null)
+              _Menu(
+                label: 'Help',
+                items: [
+                  if (onOpenDocumentation != null)
+                    _MenuItem(
+                      label: 'Documentation',
+                      onTap: onOpenDocumentation,
+                    ),
+                  if (onShowAbout != null)
+                    _MenuItem(label: 'About Scene Editor…', onTap: onShowAbout),
+                ],
+              ),
             _MenuButton(label: 'Commands', onTap: onPaletteOpen),
+            const Spacer(),
+            ...trailing,
+            const SizedBox(width: 6),
           ],
         ),
       ),
     );
   }
+
+  String _title() {
+    // A leading dot is the usual "unsaved" mark, and it keeps the title from
+    // jumping as the flag flips.
+    final mark = isDirty ? '• ' : '';
+    final scene = currentPath?.split(Platform.pathSeparator).last;
+    final project = projectName;
+    if (project != null && scene != null) return '$mark$project · $scene';
+    if (project != null) return '${mark}Scene Editor  ($project)';
+    if (scene != null) return '${mark}Scene Editor  ($scene)';
+    return '${mark}Scene Editor';
+  }
 }
 
 class _MenuItem {
-  const _MenuItem({required this.label, this.onTap, this.checked});
+  const _MenuItem({
+    required this.label,
+    this.detail,
+    this.onTap,
+    this.onRemove,
+    this.checked,
+    this.children,
+  }) : divider = false;
+
+  const _MenuItem.divider()
+    : label = '',
+      detail = null,
+      onTap = null,
+      onRemove = null,
+      checked = null,
+      children = null,
+      divider = true;
+
   final String label;
+  final String? detail;
   final VoidCallback? onTap;
+  final VoidCallback? onRemove;
 
   /// Non-null renders a leading checkmark slot (checked or empty).
   final bool? checked;
+  final List<_MenuItem>? children;
+  final bool divider;
 }
 
-class _Menu extends StatelessWidget {
+class _Menu extends StatefulWidget {
   const _Menu({required this.label, this.items, this.itemsBuilder})
     : assert((items == null) != (itemsBuilder == null));
 
@@ -936,37 +1585,88 @@ class _Menu extends StatelessWidget {
   final List<_MenuItem> Function()? itemsBuilder;
 
   @override
+  State<_Menu> createState() => _MenuState();
+}
+
+class _MenuState extends State<_Menu> {
+  @override
   Widget build(BuildContext context) {
-    return PopupMenuButton<VoidCallback?>(
-      tooltip: '',
-      padding: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        child: Text(label, style: const TextStyle(fontSize: 11)),
+    return MenuAnchor(
+      menuChildren: _buildMenuItems(widget.items ?? widget.itemsBuilder!()),
+      builder: (context, controller, child) => GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          if (controller.isOpen) {
+            controller.close();
+            return;
+          }
+          // Refresh deferred menu state before the overlay is built.
+          setState(() {});
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) controller.open();
+          });
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          child: Text(widget.label, style: const TextStyle(fontSize: 11)),
+        ),
       ),
-      itemBuilder: (_) => [
-        for (final item in items ?? itemsBuilder!())
-          PopupMenuItem<VoidCallback?>(
-            value: item.onTap,
-            enabled: item.onTap != null,
-            height: 28,
-            child: Row(
-              children: [
-                if (item.checked != null)
-                  SizedBox(
-                    width: 20,
-                    child: item.checked!
-                        ? const Icon(Icons.check, size: 14)
-                        : null,
-                  ),
-                Text(item.label, style: const TextStyle(fontSize: 12)),
-              ],
-            ),
-          ),
-      ],
-      onSelected: (cb) => cb?.call(),
     );
   }
+
+  List<Widget> _buildMenuItems(List<_MenuItem> source) => [
+    for (final item in source)
+      if (item.divider)
+        const Divider(height: 8)
+      else if (item.children != null)
+        SubmenuButton(
+          menuChildren: _buildMenuItems(item.children!),
+          child: Text(item.label),
+        )
+      else
+        MenuItemButton(
+          onPressed: item.onTap,
+          leadingIcon: item.checked == null
+              ? null
+              : editorMenuCheckmark(item.checked!),
+          child: item.detail == null && item.onRemove == null
+              ? Text(item.label)
+              : SizedBox(
+                  width: 360,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (item.detail != null)
+                              Text(
+                                item.detail!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: editorMenuItemDetailText,
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (item.onRemove != null)
+                        IconButton(
+                          tooltip: 'Remove from recent scenes',
+                          onPressed: item.onRemove,
+                          icon: const Icon(Icons.close, size: 14),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
+                ),
+        ),
+  ];
 }
 
 class _MenuButton extends StatelessWidget {

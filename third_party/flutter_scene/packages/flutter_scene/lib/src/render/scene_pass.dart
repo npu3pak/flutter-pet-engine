@@ -2,6 +2,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:flutter_scene/src/depth_conflicts.dart' show DepthConflictIds;
+import 'package:flutter_scene/src/render/viewport_camera.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:vector_math/vector_math.dart';
 
@@ -9,12 +12,20 @@ import 'package:flutter_scene/src/camera.dart';
 import 'package:flutter_scene/src/fog.dart';
 import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/material/environment.dart';
+import 'package:flutter_scene/src/render/projection_params.dart';
 import 'package:flutter_scene/src/render/punctual_lights.dart';
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 import 'package:flutter_scene/src/render/depth_prepass.dart';
+import 'package:flutter_scene/src/render/display_referred_pass.dart';
+import 'package:flutter_scene/src/render/irradiance_field.dart';
 import 'package:flutter_scene/src/render/render_graph.dart';
 import 'package:flutter_scene/src/render/render_layers.dart';
+import 'package:flutter_scene/src/render/render_profile.dart';
+import 'package:flutter_scene/src/render/render_stats.dart';
+import 'package:flutter_scene/src/render/debug_view.dart';
 import 'package:flutter_scene/src/render/render_scene.dart';
+import 'package:flutter_scene/src/render/wireframe_overlay.dart';
+import 'package:flutter_scene/src/render/shadow_atlas_layout.dart';
 import 'package:flutter_scene/src/render/shadow_pass.dart';
 import 'package:flutter_scene/src/render/sh_composite.dart';
 import 'package:flutter_scene/src/render/skybox_encoder.dart';
@@ -23,6 +34,7 @@ import 'package:flutter_scene/src/scene_encoder.dart';
 import 'package:flutter_scene/src/skybox.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
 import 'package:flutter_scene/src/shaders.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 /// Render-graph blackboard key for the current scene-color texture.
 ///
@@ -31,10 +43,26 @@ import 'package:flutter_scene/src/shaders.dart';
 /// reads whatever the last pass produced.
 const String kSceneColorBlackboardKey = 'scene_color';
 
-/// Render-graph blackboard key for the opaque-phase color snapshot, published
-/// by [ScenePass] only when a visible material declares
-/// `RenderInput.opaqueSceneColor` (see `Material.sceneInputs`).
-const String kOpaqueSceneColorBlackboardKey = 'opaque_scene_color';
+const int _maxTransmissionFilterBands = 8;
+bool _reportedSceneColorPassCap = false;
+
+/// Number of half-resolution rough-transmission bands for a viewport.
+int transmissionFilterBandCount(int width, int height) {
+  var size = math.min(width, height);
+  var bands = 0;
+  while (size >= 2 && bands < _maxTransmissionFilterBands) {
+    bands++;
+    size >>= 1;
+  }
+  return bands;
+}
+
+/// Horizontal pixel offset of a rough-transmission atlas band.
+int transmissionFilterBandOffset(int width, int level) {
+  assert(level >= 1);
+  final divisor = 1 << (level - 1);
+  return width - (width + divisor - 1) ~/ divisor;
+}
 
 /// Draws the scene's render items (opaque, then depth-sorted
 /// translucent) into a floating-point HDR color target, publishing it on
@@ -42,6 +70,11 @@ const String kOpaqueSceneColorBlackboardKey = 'opaque_scene_color';
 /// [ShadowPass] ran earlier this frame its shadow map is picked up from
 /// the blackboard and threaded into the per-draw [Lighting].
 class ScenePass extends RenderGraphPass {
+  // Whether this renders a screen view's camera, for [MeshDrawSelector]s.
+  final bool _primaryView;
+
+  static final RenderProfileAccumulator _profile = RenderProfileAccumulator();
+
   ScenePass({
     required Camera camera,
     required RenderScene renderScene,
@@ -58,15 +91,41 @@ class ScenePass extends RenderGraphPass {
     PunctualLighting punctualLighting = const PunctualLighting.empty(),
     List<ShadowCascade> cascades = const [],
     double specularOcclusionMode = 0.0,
+    double ssaoDirectLightAffect = 0.0,
+    double ssaoMultiBounce = 0.0,
+    bool ssaoBentNormals = false,
+    bool ssaoContactShadows = false,
+    bool ssaoIndirectLight = false,
+    IrradianceFieldBinding? irradianceField,
     int layerMask = kRenderLayerAll,
     Fog? fog,
     bool captureOpaqueColor = false,
+    bool displayReferredLayer = false,
+    gpu.PixelFormat? displayReferredFormat,
+    int maxCaptureBatches = maxSceneColorCaptureBatches,
     bool bindSceneDepth = false,
     double time = 0.0,
-  }) : _captureOpaqueColor = captureOpaqueColor,
+    List<Plane> cullingPlanes = const [],
+    Frustum? cullingFrustum,
+    bool includeOffscreen = false,
+    bool suppressPlanarReflections = false,
+    Matrix4? cameraTransform,
+    Matrix4? displayReferredCameraTransform,
+    DebugViewFrame? debugView,
+    bool primaryView = false,
+  }) : _debugView = debugView,
+       _primaryView = primaryView,
+       _cullingFrustum = cullingFrustum,
+       _captureOpaqueColor = captureOpaqueColor,
+       _displayReferredLayer = displayReferredLayer,
+       _displayReferredFormat = displayReferredFormat,
+       _maxCaptureBatches = maxCaptureBatches,
+       _suppressPlanarReflections = suppressPlanarReflections,
        _bindSceneDepth = bindSceneDepth,
        _time = time,
        _camera = camera,
+       _cameraTransform = cameraTransform,
+       _displayReferredCameraTransform = displayReferredCameraTransform,
        _layerMask = layerMask,
        _renderScene = renderScene,
        _dimensions = dimensions,
@@ -82,10 +141,25 @@ class ScenePass extends RenderGraphPass {
        _punctualLighting = punctualLighting,
        _cascades = cascades,
        _specularOcclusionMode = specularOcclusionMode,
-       _fog = fog;
+       _ssaoDirectLightAffect = ssaoDirectLightAffect,
+       _ssaoMultiBounce = ssaoMultiBounce,
+       _ssaoBentNormals = ssaoBentNormals,
+       _ssaoContactShadows = ssaoContactShadows,
+       _ssaoIndirectLight = ssaoIndirectLight,
+       _irradianceField = irradianceField,
+       _fog = fog,
+       _cullingPlanes = cullingPlanes,
+       _includeOffscreen = includeOffscreen;
 
   final Camera _camera;
+  final Matrix4? _cameraTransform;
+
+  // The unjittered transform the display-referred layer draws with under TAA;
+  // null when there is no jitter to undo.
+  final Matrix4? _displayReferredCameraTransform;
   final RenderScene _renderScene;
+  // The frame's surface debug view state, or null when none is active.
+  final DebugViewFrame? _debugView;
   final ui.Size _dimensions;
   final EnvironmentMap _environmentMap;
   final EnvironmentMap? _environmentMapB;
@@ -100,60 +174,114 @@ class ScenePass extends RenderGraphPass {
   final int _layerMask;
   final List<ShadowCascade> _cascades;
   final double _specularOcclusionMode;
+  final double _ssaoDirectLightAffect;
+  final double _ssaoMultiBounce;
+  final bool _ssaoBentNormals;
+  final bool _ssaoContactShadows;
+  final bool _ssaoIndirectLight;
+  final IrradianceFieldBinding? _irradianceField;
   final Fog? _fog;
 
-  // Material scene inputs (see Material.sceneInputs): whether to split the
-  // pass and snapshot the opaque color, whether to hand materials the
-  // prepass linear depth, and the engine time for material animation.
+  // Material scene inputs (see Material.sceneInputs): whether to capture
+  // accumulated scene color, whether to hand materials the prepass linear
+  // depth, and the engine time for material animation.
   final bool _captureOpaqueColor;
+
+  // The scene holds a display-referred surface, so depth must survive the
+  // scene's own passes and the extra layer is drawn after them.
+  final bool _displayReferredLayer;
+
+  // The display chain's color format, which the layer matches so the
+  // composite blends two identically encoded images. The swapchain's own
+  // default format is not necessarily creatable offscreen.
+  final gpu.PixelFormat? _displayReferredFormat;
+
+  // Overlap-safe capture batches this frame may open before the remaining
+  // readers share the final snapshot. See Scene.sceneColorCaptureBatches.
+  final int _maxCaptureBatches;
   final bool _bindSceneDepth;
+  final bool _suppressPlanarReflections;
   final double _time;
+  final List<Plane> _cullingPlanes;
+  // Replaces the camera's frustum for culling when set (a view group's
+  // combined frustum).
+  final Frustum? _cullingFrustum;
+  final bool _includeOffscreen;
 
   static const gpu.PixelFormat _hdrFormat = gpu.PixelFormat.r16g16b16a16Float;
 
   @override
   String get name => 'ScenePass';
 
+  /// Whether draws in this pass suppress planar reflection sampling (the
+  /// pass is itself a planar capture, which must not recurse).
+  @visibleForTesting
+  bool get debugSuppressesPlanarReflections => _suppressPlanarReflections;
+
+  /// The node-layer mask this pass draws.
+  @visibleForTesting
+  int get debugLayerMask => _layerMask;
+
   @override
   void execute(RenderGraphContext context) {
     final width = _dimensions.width.toInt();
     final height = _dimensions.height.toInt();
+    _conflictIds = _renderDepthConflictIds(context);
 
     final capture = _captureOpaqueColor;
+    // With MSAA the color targets are resolve destinations with no depth
+    // attachment; without it they carry the scene depth, whose ring differs
+    // between the captured and transient cases. Each setup keeps its own
+    // pooled texture (see TransientTextureDescriptor.attachmentKey).
+    final attachmentKey = _enableMsaa
+        ? 'resolve'
+        : capture || _displayReferredLayer
+        ? 'depth_stored'
+        : 'depth_transient';
     final hdrColor = context.texturePool.acquire(
       TransientTextureDescriptor.color(
         width: width,
         height: height,
         format: _hdrFormat,
         debugName: 'hdr_scene_color',
+        attachmentKey: attachmentKey,
       ),
     );
-    // The split's depth must survive across the two passes, so it cannot be
-    // tile-transient there.
+    // Depth must outlive the render pass that wrote it whenever a later pass
+    // re-attaches it: a capture splits the scene across passes, and the
+    // display-referred layer draws in a pass of its own. Tile-transient
+    // storage does not survive that, so those cases take device memory.
+    // Shader-read usage is a separate question and only the capture path
+    // samples it.
+    final keepDepth = capture || _displayReferredLayer;
     final depth = context.texturePool.acquire(
-      TransientTextureDescriptor.depth(
+      TransientTextureDescriptor(
         width: width,
         height: height,
-        format: gpu.gpuContext.defaultDepthStencilFormat,
+        format: depthRasterOf(_camera).depthStencilFormat,
         sampleCount: _enableMsaa ? 4 : 1,
-        shaderReadable: capture,
+        storageMode: keepDepth
+            ? gpu.StorageMode.devicePrivate
+            : gpu.StorageMode.deviceTransient,
+        enableShaderReadUsage: capture,
         debugName: 'scene_depth',
       ),
     );
-    // The opaque-phase snapshot translucent materials sample (refraction).
-    final opaqueColor = capture
+    // Screen-reading translucent batches alternate between these targets so
+    // each batch can sample the fully composed color behind it.
+    final alternateColor = capture
         ? context.texturePool.acquire(
             TransientTextureDescriptor.color(
               width: width,
               height: height,
               format: _hdrFormat,
-              debugName: 'opaque_scene_color',
+              debugName: 'alternate_scene_color',
+              attachmentKey: attachmentKey,
             ),
           )
         : null;
-    // The multisample color target. Tile-transient normally; when the pass
-    // splits it must be stored and reloaded, so it becomes device-resident
-    // (a cost paid only when a material requests the snapshot).
+    // Split passes seed this attachment from resolved scene color instead of
+    // relying on multisample contents surviving between render passes.
     gpu.Texture? msaaColor;
     if (_enableMsaa) {
       msaaColor = context.texturePool.acquire(
@@ -162,37 +290,25 @@ class ScenePass extends RenderGraphPass {
           height: height,
           format: _hdrFormat,
           sampleCount: 4,
-          storageMode: capture
-              ? gpu.StorageMode.devicePrivate
-              : gpu.StorageMode.deviceTransient,
+          storageMode: gpu.StorageMode.deviceTransient,
           enableShaderReadUsage: false,
           debugName: 'hdr_scene_color_msaa',
         ),
       );
     }
 
-    final colorAttachment = gpu.ColorAttachment(
-      texture: capture ? (msaaColor ?? opaqueColor!) : hdrColor,
-    );
+    final colorAttachment = gpu.ColorAttachment(texture: msaaColor ?? hdrColor);
     if (_enableMsaa) {
       colorAttachment.texture = msaaColor!;
-      if (capture) {
-        // Resolve the opaque phase into the snapshot while keeping the
-        // multisample contents for the translucent pass to continue on.
-        colorAttachment.resolveTexture = opaqueColor;
-        colorAttachment.storeAction =
-            gpu.StoreAction.storeAndMultisampleResolve;
-      } else {
-        colorAttachment.resolveTexture = hdrColor;
-        colorAttachment.storeAction = gpu.StoreAction.multisampleResolve;
-      }
+      colorAttachment.resolveTexture = hdrColor;
+      colorAttachment.storeAction = gpu.StoreAction.multisampleResolve;
     }
     final target = gpu.RenderTarget.singleColor(
       colorAttachment,
       depthStencilAttachment: gpu.DepthStencilAttachment(
         texture: depth,
-        depthClearValue: 1.0,
-        depthStoreAction: capture
+        depthClearValue: depthRasterOf(_camera).clearDepth,
+        depthStoreAction: keepDepth
             ? gpu.StoreAction.store
             : gpu.StoreAction.dontCare,
       ),
@@ -227,46 +343,81 @@ class ScenePass extends RenderGraphPass {
       );
     }
     final camera = _camera;
-    final projection = camera.projection;
-    final tanHalfFovY = projection is PerspectiveProjection
-        ? math.tan(projection.fovRadiansY / 2.0)
-        : 0.0;
-    final tanHalfFovX = height > 0 ? tanHalfFovY * width / height : 0.0;
+    final cameraForward = camera.forward.normalized();
+    final cameraRight = camera.up.cross(cameraForward)..normalize();
+    final cameraUp = cameraForward.cross(cameraRight)..normalize();
+    final projection = ProjectionParams.of(camera.projection, _dimensions);
+    // Froxel clustering for this view (views with uniform light channels);
+    // its data texture rides the per-object index sampler slot.
+    final froxels = _punctualLighting.internalBuffer?.buildFroxels(
+      cameraPosition: camera.position,
+      forward: cameraForward,
+      right: cameraRight,
+      up: cameraUp,
+      projection: projection,
+    );
     final lighting = Lighting(
       environmentMap: _environmentMap,
       environmentMapB: _environmentMapB,
       diffuseShTexture: shComposite,
+      irradianceField: _irradianceField,
       environmentBlend: _environmentBlend,
       environmentIntensity: _environmentIntensity,
       environmentTransform: _environmentTransform,
       directionalLight: _directionalLight,
       directionalLightDirection: _directionalLightDirection,
       punctualParamsTexture: _punctualLighting.paramsTexture,
-      punctualIndexTexture: _punctualLighting.indexTexture,
+      punctualIndexTexture: froxels?.texture ?? _punctualLighting.indexTexture,
       punctualParamsCount: _punctualLighting.paramsCount,
-      punctualIndexWidth: _punctualLighting.indexWidth,
-      punctualIndexHeight: _punctualLighting.indexHeight,
-      // Spot shadows share the atlas, so only sample them when it was produced.
+      punctualIndexWidth: froxels?.width ?? _punctualLighting.indexWidth,
+      punctualIndexHeight: froxels?.height ?? _punctualLighting.indexHeight,
+      froxels: froxels,
+      // Spot and point shadows share the atlas, so only sample them when it
+      // was produced.
       spotShadowCount: shadowMap == null
           ? 0
           : _punctualLighting.spotShadowCount,
-      spotShadowDepthBias: _punctualLighting.spotShadowDepthBias,
-      spotShadowNormalBias: _punctualLighting.spotShadowNormalBias,
-      spotShadowSoftness: _punctualLighting.spotShadowSoftness,
+      pointShadowTileCount: shadowMap == null
+          ? 0
+          : _punctualLighting.pointShadowTileCount,
+      rectAreaLightCount: _punctualLighting.rectAreaLightCount,
       shadowMap: shadowMap,
+      shadowAtlas: shadowMap == null
+          ? null
+          : context.blackboard.get<ShadowAtlasLayout>(
+              kShadowAtlasLayoutBlackboardKey,
+            ),
       cascades: shadowMap == null ? const [] : _cascades,
       ssaoMap: ssaoMap,
       specularOcclusionMode: ssaoMap == null ? 0.0 : _specularOcclusionMode,
+      ssaoDirectLightAffect: ssaoMap == null ? 0.0 : _ssaoDirectLightAffect,
+      ssaoMultiBounce: ssaoMap == null ? 0.0 : _ssaoMultiBounce,
+      ssaoBentNormals: ssaoMap != null && _ssaoBentNormals,
+      ssaoContactShadows: ssaoMap != null && _ssaoContactShadows,
+      ssaoIndirectLight: ssaoMap != null && _ssaoIndirectLight,
       viewportSize: _dimensions,
       fog: _fog,
       sceneDepthLinear: _bindSceneDepth
           ? context.blackboard.get<gpu.Texture>(kLinearDepthBlackboardKey)
           : null,
       cameraPosition: camera.position,
-      cameraForward: camera.forward.normalized(),
-      tanHalfFovX: tanHalfFovX,
-      tanHalfFovY: tanHalfFovY,
+      cameraForward: cameraForward,
+      cameraRight: cameraRight,
+      cameraUp: cameraUp,
+      projectionScaleX: projection.scaleX,
+      projectionScaleY: projection.scaleY,
+      projectionOffsetX: projection.offsetX,
+      projectionOffsetY: projection.offsetY,
+      orthographic: projection.orthographic,
       time: _time,
+      planarReflectionsSuppressed: _suppressPlanarReflections,
+      surfaceDebugViews: _debugView?.drawsSurfaceViews ?? false,
+    );
+    // TODO(lighting-features-passes): skip the occlusion pass and irradiance
+    // field updates for a compiled-out feature, whose output nothing reads.
+    debugWarnCompiledOutLightingFeatures(
+      lighting.usedLightingFeatures,
+      compiledOutLightingFeatures,
     );
 
     final commandBuffer = gpu.gpuContext.createCommandBuffer();
@@ -298,58 +449,445 @@ class ScenePass extends RenderGraphPass {
       _dimensions,
       lighting,
       _layerMask,
+      _cullingPlanes,
+      !_includeOffscreen,
+      cameraTransform: _cameraTransform,
+      displayReferredCameraTransform: _displayReferredCameraTransform,
+      debugView: _debugView,
+      primaryView: _primaryView,
+      cullingFrustum: _cullingFrustum,
     );
-    _renderScene.cull(encoder.frustum, encoder.submit);
+    final cullWatch = profileRendering ? (Stopwatch()..start()) : null;
+    if (_includeOffscreen) {
+      for (final item in _renderScene.items) {
+        encoder.submit(item);
+      }
+    } else {
+      final rejected = _renderScene.cull(
+        encoder.frustum,
+        encoder.submit,
+        additionalPlanes: _cullingPlanes,
+      );
+      // A rejected subtree never reaches `encoder.submit`, so nothing else
+      // counts the items in it.
+      activeRenderCounters.submitted += rejected;
+      activeRenderCounters.culled += rejected;
+    }
+    cullWatch?.stop();
 
-    if (!capture) {
+    if (!capture || !encoder.hasPendingSceneColorReaders) {
+      final flushWatch = profileRendering ? (Stopwatch()..start()) : null;
       encoder.flush();
+      _encodeDebugOverlays(renderPass, context.transientsBuffer, encoder);
+      flushWatch?.stop();
+      if (profileRendering) {
+        _recordProfile(
+          cullWatch!.elapsedMicroseconds,
+          flushWatch!.elapsedMicroseconds,
+        );
+      }
       rendererSubmissions.submit(commandBuffer);
+      _encodeDisplayReferredLayer(context, encoder, depth, width, height);
+      if (ssaoMap != null) context.texturePool.releaseScoped(ssaoMap);
       context.blackboard.set(kSceneColorBlackboardKey, hdrColor);
       return;
     }
 
-    // Split path: finish the opaque phase (pass 1 resolves/stores the
-    // snapshot), then draw translucents in a second pass that can sample it.
+    final flushWatch = profileRendering ? (Stopwatch()..start()) : null;
+    // Finish opaque draws and the backmost ordinary translucent run in the
+    // initial target. Later screen-reading batches alternate targets. Readers
+    // with disjoint projected bounds share a capture, while overlapping
+    // readers get the accumulated color produced by the preceding batch.
     encoder.flushOpaque();
-    rendererSubmissions.submit(commandBuffer);
-    lighting.opaqueSceneColor = opaqueColor;
-
-    final translucentAttachment = gpu.ColorAttachment(
-      texture: _enableMsaa ? msaaColor! : hdrColor,
-      loadAction: _enableMsaa ? gpu.LoadAction.load : gpu.LoadAction.dontCare,
-    );
-    if (_enableMsaa) {
-      translucentAttachment.resolveTexture = hdrColor;
-      translucentAttachment.storeAction = gpu.StoreAction.multisampleResolve;
+    if (encoder.hasPendingTranslucent &&
+        !encoder.nextTranslucentBatchReadsSceneColor) {
+      encoder.flushNextTranslucentBatch();
     }
-    final translucentTarget = gpu.RenderTarget.singleColor(
-      translucentAttachment,
-      depthStencilAttachment: gpu.DepthStencilAttachment(
-        texture: depth,
-        depthLoadAction: gpu.LoadAction.load,
-        depthClearValue: 1.0,
+    if (!encoder.hasPendingTranslucent) {
+      _encodeDebugOverlays(renderPass, context.transientsBuffer, encoder);
+    }
+    rendererSubmissions.submit(commandBuffer);
+
+    var currentColor = hdrColor;
+    var nextColor = alternateColor!;
+    gpu.Texture? transmissionAtlas;
+    List<gpu.Texture>? transmissionMips;
+    var captureBatch = 0;
+    while (encoder.hasPendingTranslucent) {
+      assert(encoder.nextTranslucentBatchReadsSceneColor);
+      final shareFinalSnapshot =
+          captureBatch == _maxCaptureBatches - 1 &&
+          encoder.pendingSceneColorReaderCount > 1;
+      // A cap the scene chose is not worth a warning; the built-in maximum is.
+      if (shareFinalSnapshot &&
+          _maxCaptureBatches == maxSceneColorCaptureBatches &&
+          !_reportedSceneColorPassCap) {
+        _reportedSceneColorPassCap = true;
+        debugPrint(
+          'Scene color readers exceeded $maxSceneColorCaptureBatches '
+          'overlap-safe batches. Remaining layers share the final snapshot.',
+        );
+      }
+      lighting.opaqueSceneColor = currentColor;
+      lighting.filteredSceneColor = null;
+      lighting.transmissionFilterBandCount = 0;
+      final readsFilteredSceneColor = shareFinalSnapshot
+          ? encoder.pendingTranslucentReadsFilteredSceneColor
+          : encoder.nextSceneColorBatchReadsFilteredSceneColor;
+      if (readsFilteredSceneColor) {
+        final bands = transmissionFilterBandCount(width, height);
+        if (bands > 0) {
+          transmissionAtlas ??= context.texturePool.acquire(
+            TransientTextureDescriptor.color(
+              width: width,
+              height: math.max(1, height >> 1),
+              format: _hdrFormat,
+              debugName: 'filtered_scene_color',
+            ),
+          );
+          transmissionMips ??= <gpu.Texture>[
+            for (var level = 1; level <= bands; level++)
+              context.texturePool.acquire(
+                TransientTextureDescriptor.color(
+                  width: math.max(1, width >> level),
+                  height: math.max(1, height >> level),
+                  format: _hdrFormat,
+                  debugName: 'transmission_filter_$level',
+                ),
+              ),
+          ];
+          _encodeTransmissionFilter(
+            context,
+            currentColor,
+            transmissionAtlas,
+            transmissionMips,
+          );
+          lighting.filteredSceneColor = transmissionAtlas;
+          lighting.transmissionFilterBandCount = bands;
+        }
+      }
+
+      final attachment = gpu.ColorAttachment(
+        texture: _enableMsaa ? msaaColor! : nextColor,
+      );
+      if (_enableMsaa) {
+        attachment.resolveTexture = nextColor;
+        attachment.storeAction = gpu.StoreAction.multisampleResolve;
+      }
+      final translucentTarget = gpu.RenderTarget.singleColor(
+        attachment,
+        depthStencilAttachment: gpu.DepthStencilAttachment(
+          texture: depth,
+          depthLoadAction: gpu.LoadAction.load,
+          depthStoreAction: gpu.StoreAction.store,
+          depthClearValue: depthRasterOf(_camera).clearDepth,
+        ),
+      );
+      final translucentCommands = gpu.gpuContext.createCommandBuffer();
+      final translucentPass = translucentCommands.createRenderPass(
+        translucentTarget,
+      );
+      _encodeCopy(translucentPass, currentColor);
+      if (shareFinalSnapshot) {
+        // TODO(transmission-batching): replace the shared tail with a bounded
+        // per-pixel resolve that preserves every overlapping layer.
+        encoder.flushTranslucent(translucentPass: translucentPass);
+      } else {
+        encoder.flushNextSceneColorBatch(translucentPass: translucentPass);
+      }
+      if (!encoder.hasPendingTranslucent) {
+        _encodeDebugOverlays(
+          translucentPass,
+          context.transientsBuffer,
+          encoder,
+        );
+      }
+      rendererSubmissions.submit(translucentCommands);
+
+      final completedColor = nextColor;
+      nextColor = currentColor;
+      currentColor = completedColor;
+      captureBatch++;
+    }
+
+    _encodeDisplayReferredLayer(context, encoder, depth, width, height);
+    if (ssaoMap != null) context.texturePool.releaseScoped(ssaoMap);
+    context.blackboard.set(kSceneColorBlackboardKey, currentColor);
+    flushWatch?.stop();
+    if (profileRendering) {
+      _recordProfile(
+        cullWatch?.elapsedMicroseconds ?? 0,
+        flushWatch?.elapsedMicroseconds ?? 0,
+      );
+    }
+  }
+
+  // Draws the display-referred surfaces into their own display-encoded layer,
+  // sharing the scene's depth attachment so opaque geometry occludes them.
+  // The layer is composited onto the resolved image by
+  // DisplayReferredCompositePass, past the tone curve.
+  void _encodeDisplayReferredLayer(
+    RenderGraphContext context,
+    SceneEncoder encoder,
+    gpu.Texture depth,
+    int width,
+    int height,
+  ) {
+    if (!_displayReferredLayer || !encoder.hasDisplayReferred) return;
+
+    final format = _displayReferredFormat;
+    if (format == null) return;
+    final layer = context.texturePool.acquire(
+      TransientTextureDescriptor.color(
+        width: width,
+        height: height,
+        format: format,
+        debugName: 'display_referred_color',
       ),
     );
-    final translucentCommands = gpu.gpuContext.createCommandBuffer();
-    final translucentPass = translucentCommands.createRenderPass(
-      translucentTarget,
-    );
-    if (!_enableMsaa) {
-      // Without a multisample attachment to carry across the split, replay
-      // the snapshot into the final HDR target before drawing over it.
-      _encodeCopy(translucentPass, opaqueColor!);
+    // The depth attachment carries the scene's sample count, so the layer's
+    // own color must match it and resolve down, exactly as the scene targets
+    // do.
+    gpu.Texture? msaaLayer;
+    if (_enableMsaa) {
+      msaaLayer = context.texturePool.acquire(
+        TransientTextureDescriptor(
+          width: width,
+          height: height,
+          format: format,
+          sampleCount: 4,
+          storageMode: gpu.StorageMode.deviceTransient,
+          enableShaderReadUsage: false,
+          debugName: 'display_referred_color_msaa',
+        ),
+      );
     }
-    encoder.flushTranslucent(translucentPass: translucentPass);
-    rendererSubmissions.submit(translucentCommands);
 
-    context.blackboard.set(kOpaqueSceneColorBlackboardKey, opaqueColor!);
-    context.blackboard.set(kSceneColorBlackboardKey, hdrColor);
+    final attachment = gpu.ColorAttachment(
+      texture: msaaLayer ?? layer,
+      clearValue: Vector4.zero(),
+    );
+    if (_enableMsaa) {
+      attachment.resolveTexture = layer;
+      attachment.storeAction = gpu.StoreAction.multisampleResolve;
+    }
+    final commands = gpu.gpuContext.createCommandBuffer();
+    final pass = commands.createRenderPass(
+      gpu.RenderTarget.singleColor(
+        attachment,
+        depthStencilAttachment: gpu.DepthStencilAttachment(
+          texture: depth,
+          depthLoadAction: gpu.LoadAction.load,
+          depthStoreAction: gpu.StoreAction.dontCare,
+          depthClearValue: depthRasterOf(_camera).clearDepth,
+        ),
+      ),
+    );
+    encoder.flushDisplayReferred(pass);
+    rendererSubmissions.submit(commands);
+
+    context.blackboard.set(kDisplayReferredBlackboardKey, layer);
+  }
+
+  // The object-id images the depth conflict overlay compares (random nudges,
+  // the same negated, and other nudges in reversed draw order), drawn before
+  // the scene when the overlay is on, else null.
+  List<gpu.Texture>? _conflictIds;
+
+  // Seeds the overlay's nudges, new every frame so a pair nudged alike in
+  // one frame is caught in the next.
+  static int _conflictFrame = 0;
+
+  static final gpu.Shader _conflictOverlayShader =
+      baseShaderLibrary['DepthConflictOverlayFragment']!;
+
+  static final gpu.SamplerOptions _nearestClamp = gpu.SamplerOptions(
+    minFilter: gpu.MinMagFilter.nearest,
+    magFilter: gpu.MinMagFilter.nearest,
+    mipFilter: gpu.MipFilter.nearest,
+    widthAddressMode: gpu.SamplerAddressMode.clampToEdge,
+    heightAddressMode: gpu.SamplerAddressMode.clampToEdge,
+  );
+
+  List<gpu.Texture>? _renderDepthConflictIds(RenderGraphContext context) {
+    final frame = _debugView;
+    final camera = _camera;
+    if (frame == null || camera is! ViewportBoundCamera) return null;
+    if (!frame.overlays.contains(DebugOverlay.depthConflicts) &&
+        !frame.splitOverlays.contains(DebugOverlay.depthConflicts)) {
+      return null;
+    }
+    final width = _dimensions.width.toInt();
+    final height = _dimensions.height.toInt();
+    final ids = DepthConflictIds(
+      renderScene: _renderScene,
+      camera: camera,
+      size: _dimensions,
+      layerMask: _layerMask,
+    );
+    final random = math.Random(_conflictFrame++);
+    final first = ids.randomNudges(random);
+    final second = ids.randomNudges(random);
+    final depth = context.texturePool.acquire(
+      TransientTextureDescriptor.depth(
+        width: width,
+        height: height,
+        format: depthRasterOf(camera).depthStencilFormat,
+        debugName: 'depth_conflict_depth',
+      ),
+    );
+    return [
+      for (var i = 0; i < 3; i++)
+        () {
+          final target = context.texturePool.acquire(
+            TransientTextureDescriptor.color(
+              width: width,
+              height: height,
+              format: gpu.PixelFormat.r8g8b8a8UNormInt,
+              debugName: 'depth_conflict_ids_$i',
+            ),
+          );
+          ids.draw(
+            target: target,
+            depth: depth,
+            transients: context.transientsBuffer,
+            reverseOrder: i == 2,
+            nudge: switch (i) {
+              0 => (id) => first[id],
+              1 => (id) => -first[id],
+              _ => (id) => second[id],
+            },
+          );
+          return target;
+        }(),
+    ];
+  }
+
+  // Marks the pixels the id images disagree on, over the finished scene.
+  void _encodeDepthConflictOverlay(
+    gpu.RenderPass pass,
+    TransientWriter transients,
+  ) {
+    final ids = _conflictIds;
+    if (ids == null) return;
+    pass.clearBindings();
+    pass.bindPipeline(
+      resolvePipeline(_copyVertexShader, _conflictOverlayShader),
+    );
+    pass.setDepthWriteEnable(false);
+    pass.setDepthCompareOperation(gpu.CompareFunction.always);
+    pass.setCullMode(gpu.CullMode.none);
+    pass.setColorBlendEnable(true);
+    pass.setColorBlendEquation(
+      gpu.ColorBlendEquation(
+        colorBlendOperation: gpu.BlendOperation.add,
+        sourceColorBlendFactor: gpu.BlendFactor.one,
+        destinationColorBlendFactor: gpu.BlendFactor.oneMinusSourceAlpha,
+        alphaBlendOperation: gpu.BlendOperation.add,
+        sourceAlphaBlendFactor: gpu.BlendFactor.one,
+        destinationAlphaBlendFactor: gpu.BlendFactor.oneMinusSourceAlpha,
+      ),
+    );
+    bindVertexBufferCompat(pass, _quadView, 6);
+    const names = ['id_nudged', 'id_opposite', 'id_reordered'];
+    for (var i = 0; i < 3; i++) {
+      pass.bindTexture(
+        _conflictOverlayShader.cachedUniformSlot(names[i]),
+        ids[i],
+        sampler: _nearestClamp,
+      );
+    }
+    final info = Float32List(4)
+      ..[0] = _time
+      ..[1] = 6.0
+      ..[2] = 0.85;
+    pass.bindUniform(
+      _conflictOverlayShader.cachedUniformSlot('DepthConflictInfo'),
+      transients.emplace(ByteData.sublistView(info)),
+    );
+    drawCompat(pass, 6);
+  }
+
+  // Draws the debug overlays (wireframe) into the pass the scene finished
+  // in, so they depth-test against the scene's own depth attachment.
+  void _encodeDebugOverlays(
+    gpu.RenderPass pass,
+    TransientWriter transients,
+    SceneEncoder encoder,
+  ) {
+    final frame = _debugView;
+    if (frame == null) return;
+    void encode(Set<DebugOverlay> overlays) {
+      if (overlays.isEmpty) return;
+      if (overlays.contains(DebugOverlay.depthConflicts)) {
+        _encodeDepthConflictOverlay(pass, transients);
+      }
+      encodeWireframeOverlay(
+        pass: pass,
+        transients: transients,
+        renderScene: _renderScene,
+        frustum: encoder.frustum,
+        cameraTransform: encoder.cameraTransform,
+        raster: depthRasterOf(_camera),
+        cameraPosition: _camera.position,
+        layerMask: _layerMask,
+        cullingPlanes: _cullingPlanes,
+        includeOffscreen: _includeOffscreen,
+        frame: frame,
+        overlays: overlays,
+      );
+    }
+
+    if (frame.splitPixels < 0) {
+      encode(frame.overlays);
+      return;
+    }
+    // Split: the view's overlays right of it, the split view's left.
+    final width = _dimensions.width.toInt();
+    final height = _dimensions.height.toInt();
+    final edge = frame.splitPixels.ceil().clamp(0, width);
+    if (edge < width && frame.overlays.isNotEmpty) {
+      pass.setScissor(
+        gpu.Scissor(x: edge, width: width - edge, height: height),
+      );
+      encode(frame.overlays);
+    }
+    if (edge > 0 && frame.splitOverlays.isNotEmpty) {
+      pass.setScissor(gpu.Scissor(width: edge, height: height));
+      encode(frame.splitOverlays);
+    }
+    pass.setScissor(gpu.Scissor(width: width, height: height));
+  }
+
+  static void _recordProfile(int cullMicros, int flushMicros) {
+    _profile.add('cull', cullMicros, trackMax: true);
+    _profile.add('flush', flushMicros, trackMax: true);
+    final snapshot = _profile.endSample();
+    if (snapshot == null) return;
+    // ignore: avoid_print
+    print(
+      'FLUTTER_SCENE_PROFILE_DETAIL '
+      'cull_mean_us=${snapshot.mean('cull')} '
+      'cull_max_us=${snapshot.max('cull')} '
+      'flush_mean_us=${snapshot.mean('flush')} '
+      'flush_max_us=${snapshot.max('flush')}',
+    );
   }
 
   static final gpu.Shader _copyVertexShader =
       baseShaderLibrary['FullscreenVertex']!;
   static final gpu.Shader _copyFragmentShader =
       baseShaderLibrary['CopyFragment']!;
+  static final gpu.Shader _transmissionFilterShader =
+      baseShaderLibrary['BloomDownsampleFragment']!;
+
+  static final gpu.SamplerOptions _linearClamp = gpu.SamplerOptions(
+    minFilter: gpu.MinMagFilter.linear,
+    magFilter: gpu.MinMagFilter.linear,
+    mipFilter: gpu.MipFilter.nearest,
+    widthAddressMode: gpu.SamplerAddressMode.clampToEdge,
+    heightAddressMode: gpu.SamplerAddressMode.clampToEdge,
+  );
 
   // Two triangles of NDC positions covering the screen (6 vec2s).
   static final gpu.DeviceBuffer _quadBuffer = gpu.gpuContext
@@ -367,19 +905,97 @@ class ScenePass extends RenderGraphPass {
     lengthInBytes: 6 * 2 * 4,
   );
 
-  /// Replays [source] over the whole target: the first draw of the split's
-  /// translucent pass on the non-MSAA path. Depth writes/tests off so it
-  /// composites under nothing and disturbs no depth.
+  /// Copies [source] over a whole color target.
   void _encodeCopy(gpu.RenderPass pass, gpu.Texture source) {
     final pipeline = resolvePipeline(_copyVertexShader, _copyFragmentShader);
     pass.bindPipeline(pipeline);
     pass.setDepthWriteEnable(false);
     pass.setDepthCompareOperation(gpu.CompareFunction.always);
+    pass.setColorBlendEnable(false);
+    pass.setCullMode(gpu.CullMode.none);
     bindVertexBufferCompat(pass, _quadView, 6);
     pass.bindTexture(
-      _copyFragmentShader.getUniformSlot('source_texture'),
+      _copyFragmentShader.cachedUniformSlot('source_texture'),
       source,
     );
     drawCompat(pass, 6);
+  }
+
+  /// Builds a compact horizontal atlas of recursively filtered scene color.
+  void _encodeTransmissionFilter(
+    RenderGraphContext context,
+    gpu.Texture source,
+    gpu.Texture atlas,
+    List<gpu.Texture> mips,
+  ) {
+    var previous = source;
+    for (final mip in mips) {
+      _encodeTransmissionDownsample(context, previous, mip);
+      previous = mip;
+    }
+
+    final commandBuffer = gpu.gpuContext.createCommandBuffer();
+    final pass = commandBuffer.createRenderPass(
+      gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: atlas)),
+    );
+    pass.bindPipeline(resolvePipeline(_copyVertexShader, _copyFragmentShader));
+    pass.setColorBlendEnable(false);
+    pass.setDepthWriteEnable(false);
+    pass.setDepthCompareOperation(gpu.CompareFunction.always);
+    pass.setCullMode(gpu.CullMode.none);
+    bindVertexBufferCompat(pass, _quadView, 6);
+
+    for (var index = 0; index < mips.length; index++) {
+      final level = index + 1;
+      final mip = mips[index];
+      pass.setViewport(
+        gpu.Viewport(
+          x: transmissionFilterBandOffset(source.width, level),
+          y: 0,
+          width: mip.width,
+          height: mip.height,
+        ),
+      );
+      pass.bindTexture(
+        _copyFragmentShader.cachedUniformSlot('source_texture'),
+        mip,
+        sampler: _linearClamp,
+      );
+      drawCompat(pass, 6);
+    }
+    rendererSubmissions.submit(commandBuffer);
+  }
+
+  void _encodeTransmissionDownsample(
+    RenderGraphContext context,
+    gpu.Texture source,
+    gpu.Texture target,
+  ) {
+    final commandBuffer = gpu.gpuContext.createCommandBuffer();
+    final pass = commandBuffer.createRenderPass(
+      gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: target)),
+    );
+    pass.bindPipeline(
+      resolvePipeline(_copyVertexShader, _transmissionFilterShader),
+    );
+    pass.setColorBlendEnable(false);
+    pass.setDepthWriteEnable(false);
+    pass.setDepthCompareOperation(gpu.CompareFunction.always);
+    pass.setCullMode(gpu.CullMode.none);
+    bindVertexBufferCompat(pass, _quadView, 6);
+    pass.bindTexture(
+      _transmissionFilterShader.cachedUniformSlot('source'),
+      source,
+      sampler: _linearClamp,
+    );
+    final filterInfo = Float32List(4)
+      ..[0] = 1.0 / source.width
+      ..[1] = 1.0 / source.height;
+    pass.bindUniform(
+      _transmissionFilterShader.cachedUniformSlot('BloomFilterInfo'),
+      context.transientsBuffer.emplace(ByteData.sublistView(filterInfo)),
+    );
+    drawCompat(pass, 6);
+    rendererSubmissions.submit(commandBuffer);
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:scene/scene.dart';
 import 'package:flutter_scene_editor_core/flutter_scene_editor_core.dart';
 import 'package:flutter_scene_mcp/flutter_scene_mcp.dart';
@@ -229,6 +231,95 @@ void documentTests() {
       );
     });
 
+    test(
+      'session tools route through the host hooks and gate on them',
+      () async {
+        final log = <String>[];
+        final surface = EditorToolSurface(
+          () => null,
+          runProject: () async {
+            log.add('run');
+            return true;
+          },
+          stopProject: () async => log.add('stop'),
+          hotRestart: () async {
+            log.add('restart');
+            return true;
+          },
+          hotReload: () async {
+            log.add('reload');
+            return true;
+          },
+          reloadScene: () async {
+            log.add('reloadScene');
+            return true;
+          },
+          appState: () => {'state': 'running', 'appId': 'app-1'},
+          listComponentTypes: () => [
+            {'type': 'spin', 'doc': 'Spins.', 'provenance': 'live'},
+          ],
+          describeComponentType: (type) => type == 'spin'
+              ? {
+                  'type': 'spin',
+                  'properties': [
+                    {'name': 'speed', 'kind': 'number'},
+                  ],
+                }
+              : null,
+        );
+        final names = surface.bootstrapTools().map((t) => t.name);
+        expect(
+          names,
+          containsAll([
+            'run_project',
+            'stop_project',
+            'hot_restart',
+            'hot_reload',
+            'reload_scene',
+            'get_app_state',
+          ]),
+        );
+        expect(await surface.dispatch('run_project', {}), {
+          'ok': true,
+          'started': true,
+        });
+        expect(await surface.dispatch('hot_restart', {}), {'ok': true});
+        expect(await surface.dispatch('hot_reload', {}), {'ok': true});
+        expect(await surface.dispatch('reload_scene', {}), {'ok': true});
+        expect(
+          (await surface.dispatch('get_app_state', {}))['state'],
+          'running',
+        );
+        final types = await surface.dispatch('list_component_types', {});
+        expect((types['types'] as List).single, {
+          'type': 'spin',
+          'doc': 'Spins.',
+          'provenance': 'live',
+        });
+        final described = await surface.dispatch('describe_component_type', {
+          'type': 'spin',
+        });
+        expect(described['type'], 'spin');
+        expect(
+          () => surface.dispatch('describe_component_type', {'type': 'nope'}),
+          throwsA(isA<ToolError>()),
+        );
+        await surface.dispatch('stop_project', {});
+        expect(log, ['run', 'restart', 'reload', 'reloadScene', 'stop']);
+
+        // A headless surface offers none of them.
+        final headless = EditorToolSurface(() => null);
+        expect(
+          headless.bootstrapTools().map((t) => t.name),
+          isNot(contains('hot_restart')),
+        );
+        expect(
+          () => headless.dispatch('hot_restart', {}),
+          throwsA(isA<ToolError>()),
+        );
+      },
+    );
+
     test('new/open/save route through the host hooks', () async {
       final log = <String>[];
       final surface = EditorToolSurface(
@@ -265,6 +356,224 @@ void documentTests() {
         throwsA(
           isA<ToolError>().having((e) => e.message, 'message', 'never saved'),
         ),
+      );
+    });
+  });
+
+  group('render graph tools', () {
+    test('hidden without providers, offered with them', () async {
+      final bare = _surface().bootstrapTools().map((t) => t.name).toSet();
+      expect(bare, isNot(contains('list_render_passes')));
+      expect(bare, isNot(contains('set_viewport_debug_mode')));
+
+      final session = EditorSession(
+        SceneDocument(allocator: IdAllocator(session: 1)),
+      );
+      final surface = EditorToolSurface(
+        () => session,
+        renderGraphCapture: ({required thumbnails, maxDimension}) async => {
+          'thumbnails': thumbnails,
+          'maxDimension': maxDimension,
+        },
+        renderGraphImage: (key, options) async =>
+            ScreenshotResult(pngBytes: Uint8List(0), width: 1, height: 1),
+        renderGraphPixel: (key, x, y) async => {'key': key, 'x': x, 'y': y},
+        renderGraphScan: () async => {'offenders': const []},
+        depthConflictScan: (options) async => {
+          'conflicts': const [],
+          'options': options,
+        },
+        listDebugModes: () => [
+          {'id': 'final', 'label': 'Final output', 'active': true},
+        ],
+        setDebugMode: (id) async {},
+      );
+      final names = surface.bootstrapTools().map((t) => t.name).toSet();
+      expect(
+        names,
+        containsAll({
+          'list_render_passes',
+          'capture_render_graph',
+          'get_pass_output',
+          'read_pass_pixel',
+          'scan_for_nans',
+          'scan_for_depth_conflicts',
+          'list_viewport_debug_modes',
+          'set_viewport_debug_mode',
+        }),
+      );
+      final depth = await surface.dispatch('scan_for_depth_conflicts', {
+        'width': 640,
+        'limit': 5,
+      });
+      expect(depth['options'], {'width': 640, 'limit': 5});
+      await expectLater(
+        surface.dispatch('scan_for_depth_conflicts', {'height': 0}),
+        throwsA(isA<ToolError>()),
+      );
+      final imageTools = {
+        for (final def in surface.bootstrapTools())
+          if (def.returnsImage) def.name,
+      };
+      expect(imageTools, contains('get_pass_output'));
+
+      final metadata = await surface.dispatch('list_render_passes', {});
+      expect(metadata['thumbnails'], isFalse);
+      final capture = await surface.dispatch('capture_render_graph', {
+        'maxDimension': 128,
+      });
+      expect(capture['thumbnails'], isTrue);
+      expect(capture['maxDimension'], 128);
+      final pixel = await surface.dispatch('read_pass_pixel', {
+        'key': 'scene_color',
+        'x': 3,
+        'y': 4,
+      });
+      expect(pixel['x'], 3);
+      final modes = await surface.dispatch('list_viewport_debug_modes', {});
+      expect((modes['modes'] as List), hasLength(1));
+      final set = await surface.dispatch('set_viewport_debug_mode', {
+        'mode': 'final',
+      });
+      expect(set['ok'], isTrue);
+      final image = await surface.dispatchImage('get_pass_output', {
+        'key': 'scene_color',
+      });
+      expect(image['mimeType'], 'image/png');
+    });
+
+    test('introspection tools are hidden without their providers', () {
+      final names = _surface().bootstrapTools().map((t) => t.name).toSet();
+      expect(
+        names.intersection({
+          'get_render_stats',
+          'list_draws',
+          'get_draw',
+          'list_shaders',
+          'get_shader_info',
+          'save_render_graph_capture',
+        }),
+        isEmpty,
+      );
+    });
+
+    test('introspection tools dispatch to their providers', () async {
+      final session = EditorSession(
+        SceneDocument(allocator: IdAllocator(session: 1)),
+      );
+      Map<String, Object?>? drawOptions;
+      final surface = EditorToolSurface(
+        () => session,
+        readRenderStats: (frames) => {'frames': frames, 'frameCount': 7},
+        listDraws: (options) async {
+          drawOptions = options;
+          return {'total': 0, 'draws': const [], 'skips': const {}};
+        },
+        readDraw: (pass, order) async => {'pass': pass, 'order': order},
+        listShaders: () async => {'bundles': const []},
+        readShaderInfo: (name, {backend, includeSource = false}) async => {
+          'name': name,
+          'backend': backend,
+          'includeSource': includeSource,
+        },
+        saveRenderCapture: (path, {required includeImages}) async => {
+          'path': path,
+          'includeImages': includeImages,
+        },
+      );
+      expect(
+        surface.bootstrapTools().map((t) => t.name).toSet(),
+        containsAll({
+          'get_render_stats',
+          'list_draws',
+          'get_draw',
+          'list_shaders',
+          'get_shader_info',
+          'save_render_graph_capture',
+        }),
+      );
+
+      final stats = await surface.dispatch('get_render_stats', {'frames': 30});
+      expect(stats['frames'], 30);
+      expect(await surface.dispatch('get_render_stats', {}), {
+        'frames': 0,
+        'frameCount': 7,
+      });
+
+      await surface.dispatch('list_draws', {
+        'pass': 'opaque',
+        'node': '/Root',
+        'limit': 10,
+      });
+      expect(drawOptions!['pass'], 'opaque');
+      expect(drawOptions!['limit'], 10);
+
+      final draw = await surface.dispatch('get_draw', {'pass': 2, 'order': 5});
+      expect(draw['pass'], 2);
+      expect(draw['order'], 5);
+
+      final shader = await surface.dispatch('get_shader_info', {
+        'name': 'TextureFragment',
+        'backend': 'vulkan',
+        'includeSource': true,
+      });
+      expect(shader['backend'], 'vulkan');
+      expect(shader['includeSource'], isTrue);
+      expect(
+        (await surface.dispatch('get_shader_info', {'name': 'x'}))['backend'],
+        isNull,
+      );
+
+      final saved = await surface.dispatch('save_render_graph_capture', {
+        'path': '/tmp/capture.json',
+      });
+      expect(saved['path'], '/tmp/capture.json');
+      expect(saved['includeImages'], isTrue);
+      expect(await surface.dispatch('list_shaders', {}), {'bundles': const []});
+    });
+
+    test('introspection tools reject bad arguments', () async {
+      final session = EditorSession(
+        SceneDocument(allocator: IdAllocator(session: 1)),
+      );
+      final surface = EditorToolSurface(
+        () => session,
+        listDraws: (options) async => const {},
+        readDraw: (pass, order) async => const {},
+        saveRenderCapture: (path, {required includeImages}) async => const {},
+      );
+      expect(
+        () => surface.dispatch('list_draws', {'pass': true}),
+        throwsA(isA<ToolError>()),
+      );
+      expect(
+        () => surface.dispatch('list_draws', {'node': 3}),
+        throwsA(isA<ToolError>()),
+      );
+      expect(
+        () => surface.dispatch('get_draw', {'pass': 'opaque'}),
+        throwsA(isA<ToolError>()),
+      );
+      expect(
+        () => surface.dispatch('save_render_graph_capture', {}),
+        throwsA(isA<ToolError>()),
+      );
+      // A tool whose provider is null stays unavailable rather than crashing.
+      expect(
+        () => surface.dispatch('get_render_stats', {}),
+        throwsA(isA<ToolError>()),
+      );
+    });
+
+    test('image dispatch rejects non-image tools and vice versa', () {
+      final surface = _surface();
+      expect(
+        () => surface.dispatch('screenshot_viewport', {}),
+        throwsA(isA<ToolError>()),
+      );
+      expect(
+        () => surface.dispatchImage('describe_scene', {}),
+        throwsA(isA<ToolError>()),
       );
     });
   });

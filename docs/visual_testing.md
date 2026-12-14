@@ -19,9 +19,12 @@
 
 ## 3. Методика
 
-1. Запустить приложение на macOS или физическом устройстве: `cd example &&
-   fvm flutter run -d macos --enable-flutter-gpu --enable-impeller`
-   (исходники проектов — в `example/assets`, отдельный staging не нужен).
+1. Запустить приложение на macOS, Windows или физическом устройстве: `cd
+   example && fvm flutter run -d macos --enable-flutter-gpu
+   --enable-impeller` (или `-d windows --enable-flutter-gpu`; исходники
+   проектов — в `example/assets`, отдельный staging не нужен). На Windows
+   автоматизация снимков — `fvm dart run tool/windows_parity.dart <фича>...`,
+   результаты кладутся в `temp/screenshots/windows/`.
 2. Открыть проверяемую фичу по диплинку или через интерфейс.
 3. Сделать **встроенный** снимок движковым механизмом
    (`SceneViewport.capture` + `saveScreenshot`); системный захват экрана не

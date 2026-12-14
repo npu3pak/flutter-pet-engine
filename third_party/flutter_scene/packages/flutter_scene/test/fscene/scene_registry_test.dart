@@ -1,5 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:scene/scene.dart';
+import 'package:flutter_scene/src/components/component.dart';
+import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
 import 'package:flutter_scene/src/fscene/stream/stream.dart' show unloadSubtree;
 import 'package:flutter_scene/src/hot_reload/hot_reload_coordinator.dart';
 import 'package:flutter_scene/src/importer/scene_registry.dart';
@@ -60,6 +65,53 @@ void main() {
         throwsA(isA<StateError>()),
       );
     });
+
+    test('top-level loads scan each asset bundle once', () async {
+      clearSceneTemplateCache();
+      const key = 'packages/app/flutter_scene/scene/assets/shared.fsceneb';
+      final document = SceneDocument()
+        ..addNode(NodeSpec(id: const LocalId(9, 1), name: 'root'), root: true);
+      final bundle = _BytesAssetBundle({key: writeFsceneb(document)});
+
+      try {
+        await loadScene('assets/shared', bundle: bundle);
+        await loadScene('assets/shared', bundle: bundle);
+
+        expect(bundle.manifestLoads, 1);
+      } finally {
+        clearSceneTemplateCache();
+      }
+    });
+
+    test(
+      'hot reload and clearSceneTemplateCache re-scan the asset manifest',
+      () async {
+        clearSceneTemplateCache();
+        const keyA = 'packages/app/flutter_scene/scene/assets/a.fsceneb';
+        const keyB = 'packages/app/flutter_scene/scene/assets/b.fsceneb';
+        final docA = SceneDocument()
+          ..addNode(NodeSpec(id: const LocalId(1, 1), name: 'a'), root: true);
+        final docB = SceneDocument()
+          ..addNode(NodeSpec(id: const LocalId(2, 1), name: 'b'), root: true);
+        final bundle = _BytesAssetBundle({keyA: writeFsceneb(docA)});
+
+        try {
+          final nodeA = await loadScene('assets/a', bundle: bundle);
+          expect(nodeA.getChildByName('a'), isNotNull);
+          expect(bundle.manifestLoads, 1);
+
+          bundle.assets[keyB] = writeFsceneb(docB);
+          bundle.clear();
+          clearSceneTemplateCache();
+
+          final nodeB = await loadScene('assets/b', bundle: bundle);
+          expect(nodeB.getChildByName('b'), isNotNull);
+          expect(bundle.manifestLoads, 2);
+        } finally {
+          clearSceneTemplateCache();
+        }
+      },
+    );
 
     test(
       'requires package disambiguation for duplicate source paths',
@@ -210,6 +262,43 @@ void main() {
     });
   });
 
+  test('nested prefab references resolve relative to each document', () async {
+    const hostKey =
+        'packages/app/flutter_scene/scene/assets/levels/host.fsceneb';
+    const wrapperKey =
+        'packages/app/flutter_scene/scene/assets/levels/parts/wrapper.fsceneb';
+    const modelKey =
+        'packages/app/flutter_scene/scene/assets/levels/models/model.fsceneb';
+
+    final model = SceneDocument();
+    final modelRoot = model.createNode(name: 'modelRoot', root: true);
+    final detail = model.createNode(name: 'model');
+    modelRoot.children.add(detail.id);
+    final wrapper = SceneDocument();
+    wrapper.createNode(name: 'wrapper', root: true).instance =
+        PrefabInstanceSpec(source: const AssetRef('../models/model.glb'));
+    final host = SceneDocument();
+    host.createNode(name: 'host', root: true).instance = PrefabInstanceSpec(
+      source: const AssetRef('parts/wrapper.fscene'),
+    );
+
+    final bundle = _BytesAssetBundle({
+      hostKey: writeFsceneb(host),
+      wrapperKey: writeFsceneb(wrapper),
+      modelKey: writeFsceneb(model),
+    });
+    final registry = await SceneRegistry.load(
+      assetKeys: const [hostKey, wrapperKey, modelKey],
+    );
+
+    final root = await registry.loadScene(
+      'assets/levels/host.fscene',
+      bundle: bundle,
+    );
+
+    expect(root.getChildByName('model'), isNotNull);
+  });
+
   group('streamed subtrees', () {
     test(
       'loadSubtree streams by source path and hot-reloads in place',
@@ -272,6 +361,112 @@ void main() {
   });
 
   group('scene templates', () {
+    test('does not retain a claim when realization throws', () async {
+      clearSceneTemplateCache();
+      const key = 'packages/app/flutter_scene/scene/assets/throwing.fsceneb';
+      final document = SceneDocument();
+      document.addNode(
+        NodeSpec(
+          id: const LocalId(3, 3),
+          name: 'throwing-root',
+          components: [ComponentSpec('throwing')],
+        ),
+        root: true,
+      );
+      final bundle = _BytesAssetBundle({key: writeFsceneb(document)});
+      final registry = await SceneRegistry.load(assetKeys: const [key]);
+      final codecs = FsceneComponentRegistry()..register(_ThrowingCodec());
+
+      try {
+        await expectLater(
+          registry.loadScene(
+            'assets/throwing',
+            bundle: bundle,
+            registry: codecs,
+          ),
+          throwsA(isA<StateError>()),
+        );
+
+        expect(await releaseScene('assets/throwing', bundle: bundle), isFalse);
+        expect(sceneTemplateCacheCount(), 0);
+      } finally {
+        clearSceneTemplateCache();
+      }
+    });
+
+    test('a failed load leaves nothing cached for the next one', () async {
+      clearSceneTemplateCache();
+      const key = 'packages/app/flutter_scene/scene/assets/retry.fsceneb';
+      Uint8List named(String name) {
+        final doc = SceneDocument();
+        doc.addNode(NodeSpec(id: const LocalId(3, 5), name: name), root: true);
+        return writeFsceneb(doc);
+      }
+
+      final bundle = _BytesAssetBundle({key: named('one')});
+      final registry = await SceneRegistry.load(assetKeys: const [key]);
+
+      try {
+        final root = await registry.loadScene('assets/retry', bundle: bundle);
+        expect(root.getChildByName('one'), isNotNull);
+
+        // A hot reload replaces the cached template with the freshly re-read
+        // one, so a later load of the same scene shares the reloaded
+        // resources instead of rebuilding them.
+        bundle.assets[key] = named('two');
+        HotReloadCoordinator.instance.onReassemble();
+        await _settle(() => root.getChildByName('two') != null);
+        expect(sceneTemplateCacheCount(), 1);
+
+        // With the cache emptied, a failing read must not cache the failure.
+        clearSceneTemplateCache();
+        bundle.failLoads = true;
+        Object? error;
+        try {
+          await registry.loadScene('assets/retry', bundle: bundle);
+        } catch (e) {
+          error = e;
+        }
+        expect(error, isA<StateError>());
+        expect(sceneTemplateCacheCount(), 0);
+
+        // The read succeeds again, so the next load retries rather than
+        // replaying the cached failure.
+        bundle.failLoads = false;
+        final fresh = await registry.loadScene('assets/retry', bundle: bundle);
+        expect(fresh.getChildByName('two'), isNotNull);
+      } finally {
+        clearSceneTemplateCache();
+      }
+    });
+
+    test('release during another load keeps the shared template', () async {
+      clearSceneTemplateCache();
+      const key = 'packages/app/flutter_scene/scene/assets/pending.fsceneb';
+      final document = SceneDocument();
+      document.addNode(
+        NodeSpec(id: const LocalId(3, 4), name: 'pending-root'),
+        root: true,
+      );
+      final bundle = _DeferredSceneBundle(key);
+      final registry = await SceneRegistry.load(assetKeys: const [key]);
+
+      try {
+        final first = registry.loadScene('assets/pending', bundle: bundle);
+        await bundle.waitUntilSceneRead();
+        final second = registry.loadScene('assets/pending', bundle: bundle);
+
+        expect(await releaseScene('assets/pending', bundle: bundle), isFalse);
+        bundle.completeScene(writeFsceneb(document));
+        await Future.wait([first, second]);
+
+        expect(sceneTemplateCacheCount(), 1);
+        expect(await releaseScene('assets/pending', bundle: bundle), isTrue);
+      } finally {
+        clearSceneTemplateCache();
+      }
+    });
+
     test('repeat loads share the cached template', () async {
       const key = 'packages/app/flutter_scene/scene/assets/shared.fsceneb';
       final doc = SceneDocument();
@@ -330,6 +525,20 @@ Future<void> _settle(bool Function() done) async {
   }
 }
 
+/// The asset manifest keys: the binary one, and the web's, which wraps the
+/// same bytes as a base64 JSON string.
+bool _isManifest(String key) =>
+    key == 'AssetManifest.bin' || key == 'AssetManifest.bin.json';
+
+ByteData _manifest(String key, Map<String, Object> entries) {
+  final bin = const StandardMessageCodec().encodeMessage(entries)!;
+  if (key == 'AssetManifest.bin') return bin;
+  final json = jsonEncode(
+    base64.encode(bin.buffer.asUint8List(bin.offsetInBytes, bin.lengthInBytes)),
+  );
+  return ByteData.sublistView(utf8.encode(json));
+}
+
 final class _BytesAssetBundle extends CachingAssetBundle {
   _BytesAssetBundle(this.assets);
 
@@ -337,14 +546,62 @@ final class _BytesAssetBundle extends CachingAssetBundle {
 
   /// Successful [load] calls per key.
   final Map<String, int> loadCounts = {};
+  int manifestLoads = 0;
+
+  /// Fails every scene read while set, standing in for a transient asset
+  /// read error.
+  bool failLoads = false;
 
   @override
   Future<ByteData> load(String key) async {
+    if (_isManifest(key)) {
+      manifestLoads++;
+      return _manifest(key, {
+        for (final asset in assets.keys) asset: <Object>[],
+      });
+    }
+    if (failLoads) throw StateError('Asset read failed: $key');
     final bytes = assets[key];
     if (bytes == null) {
       throw StateError('Missing test asset: $key');
     }
     loadCounts[key] = (loadCounts[key] ?? 0) + 1;
     return ByteData.sublistView(bytes);
+  }
+}
+
+final class _ThrowingCodec extends ComponentCodec {
+  @override
+  String get type => 'throwing';
+
+  @override
+  Component? realize(ComponentSpec spec, RealizeContext context) {
+    throw StateError('intentional realization failure');
+  }
+
+  @override
+  ComponentSpec? serialize(Component component, SerializeContext context) =>
+      null;
+}
+
+final class _DeferredSceneBundle extends CachingAssetBundle {
+  _DeferredSceneBundle(this.sceneKey);
+
+  final String sceneKey;
+  final _sceneRead = Completer<void>();
+  final _sceneBytes = Completer<ByteData>();
+
+  Future<void> waitUntilSceneRead() => _sceneRead.future;
+
+  void completeScene(Uint8List bytes) {
+    _sceneBytes.complete(ByteData.sublistView(bytes));
+  }
+
+  @override
+  Future<ByteData> load(String key) async {
+    if (_isManifest(key)) return _manifest(key, {sceneKey: <Object>[]});
+    if (key != sceneKey) throw StateError('Unknown test asset: $key');
+    _sceneRead.complete();
+    return _sceneBytes.future;
   }
 }

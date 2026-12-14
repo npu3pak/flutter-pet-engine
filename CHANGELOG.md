@@ -3,6 +3,28 @@
 Краткий список версий пакета `pet_engine`. Версия записывается в журналы
 визуальных проверок приложений. API и форматы — в `docs/`.
 
+## 0.1.0-dev.4
+
+- **Flutter 3.50.3 stable и `flutter_scene` 0.24.6.** Вендоренный форк
+  синхронизирован с upstream-тегом целиком; `.fvmrc` закрепляет stable через
+  FVM, SDK-ограничения подняты до Dart 3.14 / Flutter 3.50.
+- **Наработки форка перенесены:** экранно-параллельные билборды, пиксельная
+  толщина линий и `expandLineSegments`, `Fog.minOpacity` и
+  `fogStartOverride`, `Material.blendOrder`, unlit-MASK, opaque-спрайты,
+  метаданные `PreprocessedMaterial`, glTF spec-gloss fallback, одноцветный
+  `r32Float`-depth (уже в upstream), `GpuCapabilities` для Android-бэкенда.
+- **Намотка граней — CCW (breaking upstream 0.23):** собственная геометрия
+  движка (`GeometryBuilder`, `PrimitiveBatch`, `ModelRenderer`,
+  `PolyhedronGeometry`, CSG-листы) переведена на CCW; зеркало X, lookAt и
+  билборды не тронуты.
+- **Ассеты:** `.fmat` собираются в `flutter_scene_generated/`; хуки
+  переведены на `generatedTree` без `dataAssetsIfAvailable`.
+- **Windows:** в `example` добавлена Windows-цель с программно включённым
+  Flutter GPU (`set_enable_flutter_gpu(true)`).
+- **API/рантайм:** обработка ошибки `initializeStaticResources`, новый
+  alpha-masked depth pre-draw, `BillboardGeometry.scaleSizesWithNode`,
+  выбор бэкенда Metal/Vulkan/GLES на актуальном `flutter_gpu`.
+
 ## 0.1.0-dev.3
 
 - **Редактирование многогранников** — движок закрывает потребности

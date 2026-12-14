@@ -16,8 +16,17 @@
 uniform FrameInfo {
   mat4 camera_transform;
   vec3 camera_position;
+  float depth_bias;
+  // The draw's depth-layer offset (xy) and one instance tie-break rank's
+  // (zw), see ApplyDepthOffset.
+  vec4 depth_offset;
+  // The color body's slope-scaled offsets, unused here: this stage reads no
+  // normal, so it matches the position-only velocity pass instead.
+  vec4 depth_slope;
 }
 frame_info;
+
+#include <depth_bias.glsl>
 
 in vec3 position;
 
@@ -40,19 +49,37 @@ void main() {
   VertexInputs vertex;
   vertex.position = position;
   vertex.normal = vec3(0.0);
+  vertex.tangent = vec4(0.0);
   vertex.world_position = model_position.xyz;
   vertex.world_normal = vec3(0.0);
+  vertex.world_tangent = vec4(0.0);
   vertex.uv = vec2(0.0);
+  vertex.uv1 = vec2(0.0);
   vertex.color = vec4(0.0);
   vertex.camera_position = frame_info.camera_position;
+  vertex.model_transform = model_transform;
   Vertex(vertex);
 
   v_position = vertex.world_position;
-  gl_Position = frame_info.camera_transform * vec4(vertex.world_position, 1.0);
+  vec3 draw_position = ApplyDepthBias(
+      vertex.world_position, frame_info.camera_transform,
+      frame_info.camera_position, frame_info.depth_bias);
+  vec4 clip_position = frame_info.camera_transform * vec4(draw_position, 1.0);
+  gl_Position = ApplyDepthOffset(
+      clip_position, frame_info.depth_offset, model_transform_3.xyz,
+      frame_info.camera_transform, draw_position, frame_info.camera_position);
   v_viewvector = frame_info.camera_position - vertex.world_position;
   v_normal = vec3(0.0);
   v_texture_coords = vec2(0.0);
+  v_texture_coords_1 = vec2(0.0);
   v_color = vec4(0.0);
+  v_tangent = vec4(0.0);
+
+#ifdef MATERIAL_INSTANCE_VARYINGS
+  // Forward the material's declared per-instance attributes to the fragment
+  // stage (defined only when Surface() reads one through its accessor).
+  MATERIAL_INSTANCE_VARYINGS
+#endif
 
 #ifdef HAS_MATERIAL_VERTEX
   // Keep the position input and the instance-rate model_transform columns

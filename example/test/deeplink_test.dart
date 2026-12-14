@@ -207,7 +207,10 @@ void main() {
       'ready': true,
     });
 
-    expect(path, endsWith('temp/screenshots/shot.png'));
+    expect(
+      path.replaceAll('\\', '/'),
+      endsWith('temp/screenshots/shot.png'),
+    );
     expect(File(path).readAsBytesSync(), bytes);
     final sidecar = File(path.replaceAll('.png', '.json'));
     expect(sidecar.existsSync(), isTrue);

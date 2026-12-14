@@ -9,6 +9,7 @@ import 'package:flutter_scene/src/fmat/fmat_ast.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/material/material.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 class _ParamSlot {
   _ParamSlot(this.type, this.offsetBytes, {this.sourceColor = false});
@@ -24,9 +25,19 @@ class _ParamSlot {
 }
 
 class _SamplerSlot {
-  _SamplerSlot(this.defaultPlaceholder);
+  _SamplerSlot(this.defaultPlaceholder, [this.type = FmatType.sampler2d]) {
+    if (type == FmatType.sampler2DArray && !gpu.supportsTextureArrays) {
+      throw UnsupportedError(
+        'This material declares a sampler2DArray, but this backend has no '
+        '2D-array textures (see Texture2DArray.isSupported).',
+      );
+    }
+  }
 
   final FmatHintKind? defaultPlaceholder;
+
+  /// The declared sampler type, which the bound texture's type must match.
+  final FmatType type;
   gpu.Texture? texture;
   gpu.SamplerOptions? sampler;
 }
@@ -43,6 +54,11 @@ class _SamplerSlot {
 ///  * the dynamic [operator []=]: dispatches on the declared type and throws on
 ///    a mismatch;
 ///  * [rawBlock] / [offsetOf]: a raw escape hatch for hot loops.
+///
+/// Typed getters ([getFloat], [getVec4], [getColor], ...) mirror the setters
+/// and read back the effective value, the explicitly assigned value if set,
+/// otherwise the sidecar default. [getParameter] is the type-erased
+/// equivalent, and [parameters] enumerates every declared parameter.
 /// {@category Materials}
 class MaterialParameters {
   MaterialParameters._(
@@ -51,6 +67,8 @@ class MaterialParameters {
     this._layout,
     this._samplers,
   );
+
+  static final gpu.SamplerOptions _defaultSampler = gpu.SamplerOptions();
 
   /// Builds parameters from a shader's reflection plus a `.fmat` sidecar entry.
   ///
@@ -63,7 +81,7 @@ class MaterialParameters {
   ) {
     final blockName =
         (metadata['uniform_block'] as String?) ?? 'MaterialParams';
-    final slot = shader.getUniformSlot(blockName);
+    final slot = shader.cachedUniformSlot(blockName);
     final sizeInBytes = slot.sizeInBytes ?? 0;
 
     final layout = <String, _ParamSlot>{};
@@ -92,14 +110,7 @@ class MaterialParameters {
       if (defaultValue != null) defaults[name] = defaultValue;
     }
 
-    final samplers = <String, _SamplerSlot>{};
-    for (final raw in (metadata['samplers'] as List?) ?? const []) {
-      final s = (raw as Map).cast<String, Object?>();
-      final hint = (s['hint'] as Map?)?.cast<String, Object?>();
-      samplers[s['name'] as String] = _SamplerSlot(
-        _hintKind(hint?['kind'] as String?),
-      );
-    }
+    final samplers = _samplerSlotsFromMetadata(metadata);
 
     final params = MaterialParameters._(
       blockName,
@@ -107,6 +118,7 @@ class MaterialParameters {
       layout,
       samplers,
     );
+    params._defaults = defaults;
     defaults.forEach(params._applyDefault);
     return params;
   }
@@ -120,6 +132,8 @@ class MaterialParameters {
     required Map<String, ({FmatType type, int offset, bool sourceColor})>
     parameters,
     Map<String, FmatHintKind?> samplers = const {},
+    Map<String, FmatType> samplerTypes = const {},
+    Map<String, Object> defaults = const {},
   }) {
     final layout = {
       for (final e in parameters.entries)
@@ -130,14 +144,18 @@ class MaterialParameters {
         ),
     };
     final samplerSlots = {
-      for (final e in samplers.entries) e.key: _SamplerSlot(e.value),
+      for (final e in samplers.entries)
+        e.key: _SamplerSlot(e.value, samplerTypes[e.key] ?? FmatType.sampler2d),
     };
-    return MaterialParameters._(
+    final params = MaterialParameters._(
       blockName,
       ByteData(blockSizeBytes),
       layout,
       samplerSlots,
     );
+    params._defaults = Map.of(defaults);
+    defaults.forEach(params._applyDefault);
+    return params;
   }
 
   String _blockName;
@@ -153,6 +171,12 @@ class MaterialParameters {
 
   final Map<String, Object> _assigned = <String, Object>{};
 
+  /// Sidecar-declared defaults by parameter name, raw as authored (a `num`
+  /// for scalars, a `List` for vectors and matrices). Absent for a parameter
+  /// with no declared default. Kept in sync with the current layout across
+  /// [updateFromMetadata].
+  Map<String, Object> _defaults = <String, Object>{};
+
   /// The values explicitly assigned through the typed setters, keyed by
   /// parameter name, as last set (vectors and matrices are stored as defensive
   /// copies; textures appear as their live `gpu.Texture`). Sidecar defaults
@@ -165,6 +189,27 @@ class MaterialParameters {
 
   /// The names of the sampler parameters in this material.
   Iterable<String> get samplerNames => _samplers.keys;
+
+  /// Whether a scalar/vector parameter named [name] is declared.
+  bool hasParameter(String name) => _layout.containsKey(name);
+
+  /// Whether a sampler parameter named [name] is declared.
+  bool hasSampler(String name) => _samplers.containsKey(name);
+
+  /// Whether [name] is declared with type [type]. Lets a caller writing to
+  /// many materials at once ([MaterialGroup]) skip a member that spells the
+  /// same name with a different type, instead of the setter throwing partway.
+  @internal
+  bool hasParameterOfType(String name, FmatType type) =>
+      _layout[name]?.type == type;
+
+  /// Whether [name] was explicitly set on this instance, as opposed to left
+  /// at the sidecar default. Throws [ArgumentError] if [name] is not a
+  /// declared parameter.
+  bool isParameterAssigned(String name) {
+    _slot(name, null);
+    return _assigned.containsKey(name);
+  }
 
   /// The raw uniform-block bytes, for the hot-loop escape hatch. Pair with
   /// [offsetOf]; you own correctness (type and std140 layout) here.
@@ -186,7 +231,7 @@ class MaterialParameters {
   void updateFromMetadata(gpu.Shader shader, Map<String, Object?> metadata) {
     final newBlockName =
         (metadata['uniform_block'] as String?) ?? 'MaterialParams';
-    final slot = shader.getUniformSlot(newBlockName);
+    final slot = shader.cachedUniformSlot(newBlockName);
 
     final newLayout = <String, _ParamSlot>{};
     final newDefaults = <String, Object>{};
@@ -207,21 +252,12 @@ class MaterialParameters {
       if (defaultValue != null) newDefaults[name] = defaultValue;
     }
 
-    final newSamplerHints = <String, FmatHintKind?>{};
-    for (final raw in (metadata['samplers'] as List?) ?? const []) {
-      final s = (raw as Map).cast<String, Object?>();
-      final hint = (s['hint'] as Map?)?.cast<String, Object?>();
-      newSamplerHints[s['name'] as String] = _hintKind(
-        hint?['kind'] as String?,
-      );
-    }
-
     _applyRefresh(
       newBlockName,
       slot.sizeInBytes ?? 0,
       newLayout,
       newDefaults,
-      newSamplerHints,
+      _samplerSlotsFromMetadata(metadata),
     );
   }
 
@@ -236,6 +272,7 @@ class MaterialParameters {
     parameters,
     Map<String, Object> defaults = const {},
     Map<String, FmatHintKind?> samplers = const {},
+    Map<String, FmatType> samplerTypes = const {},
   }) {
     final layout = {
       for (final e in parameters.entries)
@@ -245,7 +282,27 @@ class MaterialParameters {
           sourceColor: e.value.sourceColor,
         ),
     };
-    _applyRefresh(blockName, blockSizeBytes, layout, defaults, samplers);
+    _applyRefresh(blockName, blockSizeBytes, layout, defaults, {
+      for (final e in samplers.entries)
+        e.key: _SamplerSlot(e.value, samplerTypes[e.key] ?? FmatType.sampler2d),
+    });
+  }
+
+  /// The sampler slots a sidecar entry declares, unbound. A sidecar written
+  /// before sampler types were recorded declares only 2D samplers.
+  static Map<String, _SamplerSlot> _samplerSlotsFromMetadata(
+    Map<String, Object?> metadata,
+  ) {
+    final slots = <String, _SamplerSlot>{};
+    for (final raw in (metadata['samplers'] as List?) ?? const []) {
+      final s = (raw as Map).cast<String, Object?>();
+      final hint = (s['hint'] as Map?)?.cast<String, Object?>();
+      slots[s['name'] as String] = _SamplerSlot(
+        _hintKind(hint?['kind'] as String?),
+        FmatType.fromToken((s['type'] as String?) ?? '') ?? FmatType.sampler2d,
+      );
+    }
+    return slots;
   }
 
   void _applyRefresh(
@@ -253,7 +310,7 @@ class MaterialParameters {
     int newBlockSizeBytes,
     Map<String, _ParamSlot> newLayout,
     Map<String, Object> newDefaults,
-    Map<String, FmatHintKind?> newSamplerHints,
+    Map<String, _SamplerSlot> newSamplerSlots,
   ) {
     final newBlock = ByteData(newBlockSizeBytes);
 
@@ -280,12 +337,13 @@ class MaterialParameters {
       }
     }
 
-    // Rebuild samplers, preserving user-bound textures by name.
+    // Rebuild samplers, preserving user-bound textures by name while the
+    // sampler keeps its type.
     final newSamplers = <String, _SamplerSlot>{};
-    for (final entry in newSamplerHints.entries) {
-      final samplerSlot = _SamplerSlot(entry.value);
+    for (final entry in newSamplerSlots.entries) {
+      final samplerSlot = entry.value;
       final old = _samplers[entry.key];
-      if (old != null) {
+      if (old != null && old.type == samplerSlot.type) {
         samplerSlot.texture = old.texture;
         samplerSlot.sampler = old.sampler;
       }
@@ -296,6 +354,7 @@ class MaterialParameters {
     _block = newBlock;
     _layout = newLayout;
     _samplers = newSamplers;
+    _defaults = Map.of(newDefaults);
     _overridden.removeWhere(
       (name) => !newLayout.containsKey(name) && !newSamplers.containsKey(name),
     );
@@ -303,6 +362,30 @@ class MaterialParameters {
       (name, _) =>
           !newLayout.containsKey(name) && !newSamplers.containsKey(name),
     );
+  }
+
+  /// Copies the full parameter state (block bytes, explicit-set tracking, and
+  /// sampler bindings) from [other], which must have been built from the same
+  /// compiled shader entry so the layouts agree. The editor uses this to apply
+  /// a re-realized material onto the live instance in place.
+  void copyStateFrom(MaterialParameters other) {
+    if (other._block.lengthInBytes == _block.lengthInBytes) {
+      Uint8List.sublistView(
+        _block,
+      ).setAll(0, Uint8List.sublistView(other._block));
+    }
+    _overridden
+      ..clear()
+      ..addAll(other._overridden);
+    _assigned
+      ..clear()
+      ..addAll(other._assigned);
+    for (final entry in _samplers.entries) {
+      final source = other._samplers[entry.key];
+      entry.value
+        ..texture = source?.texture
+        ..sampler = source?.sampler;
+    }
   }
 
   void setFloat(String name, double value) {
@@ -370,11 +453,123 @@ class MaterialParameters {
     if (slot == null) {
       throw ArgumentError('Unknown sampler parameter "$name".');
     }
+    _checkTextureType(name, slot.type, texture);
     _overridden.add(name);
     _assigned[name] = texture;
     slot.texture = texture;
     slot.sampler = sampler;
   }
+
+  /// Restores a sampler to its declared placeholder.
+  @internal
+  void clearTexture(String name) {
+    final slot = _samplers[name];
+    if (slot == null) {
+      throw ArgumentError('Unknown sampler parameter "$name".');
+    }
+    _overridden.remove(name);
+    _assigned.remove(name);
+    slot.texture = null;
+    slot.sampler = null;
+  }
+
+  /// Effective value of a float parameter, the assigned value if set,
+  /// otherwise the sidecar default. Throws on an unknown name or wrong type.
+  double getFloat(String name) =>
+      _block.getFloat32(_slot(name, FmatType.float_).offsetBytes, Endian.host);
+
+  /// Effective value of an int parameter, the assigned value if set,
+  /// otherwise the sidecar default. Throws on an unknown name or wrong type.
+  int getInt(String name) =>
+      _block.getInt32(_slot(name, FmatType.int_).offsetBytes, Endian.host);
+
+  /// Effective value of a vec2 parameter, the assigned value if set,
+  /// otherwise the sidecar default. Throws on an unknown name or wrong type.
+  Vector2 getVec2(String name) {
+    final f = _readFloats(_slot(name, FmatType.vec2).offsetBytes, 2);
+    return Vector2(f[0], f[1]);
+  }
+
+  /// Effective value of a vec3 parameter, the assigned value if set,
+  /// otherwise the sidecar default. Throws on an unknown name or wrong type.
+  Vector3 getVec3(String name) {
+    final f = _readFloats(_slot(name, FmatType.vec3).offsetBytes, 3);
+    return Vector3(f[0], f[1], f[2]);
+  }
+
+  /// Effective value of a vec4 parameter, the assigned value if set,
+  /// otherwise the sidecar default. Throws on an unknown name or wrong type.
+  Vector4 getVec4(String name) {
+    final f = _readFloats(_slot(name, FmatType.vec4).offsetBytes, 4);
+    return Vector4(f[0], f[1], f[2], f[3]);
+  }
+
+  /// Effective value of a mat4 parameter, the assigned value if set,
+  /// otherwise the sidecar default. Throws on an unknown name or wrong type.
+  Matrix4 getMat4(String name) =>
+      Matrix4.fromList(_readFloats(_slot(name, FmatType.mat4).offsetBytes, 16));
+
+  /// Effective value of a vec4 parameter as a [Color], the assigned value if
+  /// set, otherwise the sidecar default. For a `source_color`-hinted
+  /// parameter the rgb channels are sRGB-encoded back from the stored linear
+  /// value, the inverse of [setColor]; alpha is read as-is. A non-source_color
+  /// parameter reads its raw channels unencoded. Throws on an unknown name or
+  /// wrong type.
+  Color getColor(String name) {
+    final slot = _slot(name, FmatType.vec4);
+    final f = _readFloats(slot.offsetBytes, 4);
+    var r = f[0], g = f[1], b = f[2];
+    if (slot.sourceColor) {
+      r = _linearToSrgb(r);
+      g = _linearToSrgb(g);
+      b = _linearToSrgb(b);
+    }
+    return Color.from(alpha: f[3], red: r, green: g, blue: b);
+  }
+
+  /// The texture bound to sampler [name], or null when unset. The engine
+  /// binds the declared placeholder at draw time for an unset sampler, so
+  /// that placeholder is never surfaced here. Throws on an unknown sampler
+  /// name.
+  gpu.Texture? getTexture(String name) {
+    final slot = _samplers[name];
+    if (slot == null) {
+      throw ArgumentError('Unknown sampler parameter "$name".');
+    }
+    return slot.texture;
+  }
+
+  /// Effective value of a declared parameter, boxed as [double], [int],
+  /// [Vector2], [Vector3], [Vector4], or [Matrix4] matching its declared
+  /// type. For samplers use [getTexture]. Throws on an unknown name.
+  Object getParameter(String name) {
+    final type = _slot(name, null).type;
+    return switch (type) {
+      FmatType.float_ => getFloat(name),
+      FmatType.int_ => getInt(name),
+      FmatType.vec2 => getVec2(name),
+      FmatType.vec3 => getVec3(name),
+      FmatType.vec4 => getVec4(name),
+      FmatType.mat4 => getMat4(name),
+      // Samplers are declared separately (see _samplers) and never appear in
+      // _layout, so _slot never returns one of these for a plain parameter.
+      FmatType.sampler2d ||
+      FmatType.samplerCube ||
+      FmatType.sampler2DArray => throw StateError('unreachable: sampler type'),
+    };
+  }
+
+  /// Every declared scalar/vector parameter (not samplers, see
+  /// [samplerNames]), with its GLSL type spelling and sidecar-declared
+  /// default (null if none was declared).
+  Iterable<({String name, String type, Object? defaultValue})> get parameters =>
+      _layout.entries.map(
+        (e) => (
+          name: e.key,
+          type: e.value.type.glslType,
+          defaultValue: _defaults[e.key],
+        ),
+      );
 
   /// Dynamic, type-checked assignment. Dispatches on the parameter's declared
   /// type and throws if [value]'s runtime type does not match.
@@ -418,7 +613,7 @@ class MaterialParameters {
   ) {
     if (_block.lengthInBytes > 0) {
       pass.bindUniform(
-        shader.getUniformSlot(_blockName),
+        shader.cachedUniformSlot(_blockName),
         transientsBuffer.emplace(_block),
       );
     }
@@ -434,9 +629,9 @@ class MaterialParameters {
     for (final entry in _samplers.entries) {
       final slot = entry.value;
       pass.bindTexture(
-        shader.getUniformSlot(entry.key),
-        slot.texture ?? _placeholder(slot.defaultPlaceholder),
-        sampler: slot.sampler ?? gpu.SamplerOptions(),
+        shader.cachedUniformSlot(entry.key),
+        slot.texture ?? _placeholder(slot.type, slot.defaultPlaceholder),
+        sampler: slot.sampler ?? _defaultSampler,
       );
     }
   }
@@ -460,6 +655,11 @@ class MaterialParameters {
       _block.setFloat32(offset + i * 4, values[i], Endian.host);
     }
   }
+
+  List<double> _readFloats(int offset, int count) => [
+    for (var i = 0; i < count; i++)
+      _block.getFloat32(offset + i * 4, Endian.host),
+  ];
 
   void _setDynamic(String name, FmatType type, Object value) {
     if (type == FmatType.float_ && value is num) {
@@ -534,17 +734,74 @@ class MaterialParameters {
     }
   }
 
-  gpu.Texture _placeholder(FmatHintKind? kind) => switch (kind) {
-    FmatHintKind.defaultNormal => Material.normalPlaceholder(null),
-    // White is the neutral fallback; dedicated black/transparent
-    // placeholders are a future addition.
-    _ => Material.whitePlaceholder(null),
-  };
+  /// Throws when [texture] cannot be bound to a sampler of [type]. Metal and
+  /// Vulkan reject a 2D-array texture on a 2D sampler (and the reverse) at
+  /// draw time, and WebGL2 samples it as black, so the mismatch is caught
+  /// where it is made.
+  static void _checkTextureType(
+    String name,
+    FmatType type,
+    gpu.Texture texture,
+  ) {
+    final isArray = gpu.isTexture2DArray(texture);
+    final String? expected = switch (type) {
+      FmatType.sampler2DArray when !isArray => 'a 2D-array texture',
+      FmatType.sampler2d when isArray => 'a 2D texture',
+      _ => null,
+    };
+    if (expected != null) {
+      throw ArgumentError(
+        'Sampler "$name" is a ${type.glslType} and needs $expected, but a '
+        '${texture.textureType.name} texture was set.',
+      );
+    }
+  }
+
+  gpu.Texture _placeholder(FmatType type, FmatHintKind? kind) {
+    if (type == FmatType.sampler2DArray) {
+      return _arrayPlaceholders[kind] ??= _arrayPlaceholder(kind);
+    }
+    return switch (kind) {
+      FmatHintKind.defaultNormal => Material.normalPlaceholder(null),
+      FmatHintKind.defaultBlack => Material.getBlackPlaceholderTexture(),
+      FmatHintKind.defaultTransparent =>
+        Material.getTransparentPlaceholderTexture(),
+      // White is the neutral fallback for default_white and for no hint.
+      _ => Material.whitePlaceholder(null),
+    };
+  }
+
+  /// One-layer 1x1 placeholders for array samplers, which cannot take the 2D
+  /// ones [Material] keeps, keyed by hint.
+  static final Map<FmatHintKind?, gpu.Texture> _arrayPlaceholders = {};
+
+  static gpu.Texture _arrayPlaceholder(FmatHintKind? kind) {
+    final texture = gpu.createTexture2DArray(
+      gpu.StorageMode.hostVisible,
+      1,
+      1,
+      1,
+    );
+    final rgba = switch (kind) {
+      FmatHintKind.defaultNormal => 0xFFFF7F7F,
+      FmatHintKind.defaultBlack => 0xFF000000,
+      FmatHintKind.defaultTransparent => 0x00000000,
+      _ => 0xFFFFFFFF,
+    };
+    texture.overwrite(Uint32List.fromList([rgba]).buffer.asByteData());
+    return texture;
+  }
 }
 
-// sRGB -> linear matching pbr.glsl's SRGBToLinear, which is pow(color, kGamma)
-// with kGamma = 2.2.
-double _srgbToLinear(double c) => math.pow(c, 2.2).toDouble();
+// sRGB -> linear matching pbr.glsl's SRGBToLinear on the GPU.
+double _srgbToLinear(double c) =>
+    c <= 0.04045 ? c / 12.92 : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
+
+// linear -> sRGB, the inverse of _srgbToLinear, for reading a source_color
+// parameter back out through getColor.
+double _linearToSrgb(double c) => c <= 0.0031308
+    ? c * 12.92
+    : 1.055 * math.pow(c, 1 / 2.4).toDouble() - 0.055;
 
 FmatHintKind? _hintKind(String? kind) => switch (kind) {
   'default_white' => FmatHintKind.defaultWhite,

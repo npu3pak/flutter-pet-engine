@@ -102,6 +102,9 @@ class TrailComponent extends MeshComponent {
   /// out naturally.
   bool emitting = true;
 
+  /// The recorded path's capacity, fixed at construction.
+  int get maxPoints => _geometry.maxPoints;
+
   final _TrailGeometry _geometry;
   final List<Vector3> _worldPoints = [];
   final List<double> _bornTimes = [];
@@ -297,6 +300,7 @@ class _TrailGeometry extends MeshGeometry {
     Matrix4 cameraTransform,
     Vector3 cameraPosition, {
     gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
   }) {
     if (_localPoints.length == maxPoints) {
       // Expand toward the camera in local space (the points' space), so

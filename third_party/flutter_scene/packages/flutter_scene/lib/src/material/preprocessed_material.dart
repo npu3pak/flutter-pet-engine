@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_scene/src/fmat/fmat_ast.dart';
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
@@ -5,25 +7,26 @@ import 'package:flutter_scene/src/hot_reload/hot_reloadable_fmat.dart';
 import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/material/engine_lighting.dart';
 import 'package:flutter_scene/src/material/environment.dart';
+import 'package:flutter_scene/src/material/instance_attributes.dart';
+import 'package:flutter_scene/src/material/vertex_attributes.dart';
 import 'package:flutter_scene/src/material/material.dart';
 import 'package:flutter_scene/src/material/material_parameters.dart';
+import 'package:flutter_scene/src/material/physically_based_material.dart';
 import 'package:flutter_scene/src/render/custom_render_pass.dart';
 import 'package:flutter_scene/src/render/frame_transients.dart';
+import 'package:flutter_scene/src/texture/texture2d.dart';
+import 'package:vector_math/vector_math.dart' show Vector3;
+import 'package:flutter_scene/src/render/uniform_slots.dart';
 
 /// A material driven by a `.fmat` custom-material shader and its sidecar
 /// metadata (produced at build time by `buildMaterials`).
 ///
-/// Construct one from a shader bundle entry and its metadata, then set
-/// parameters by name through [parameters]:
+/// Prefer `loadFmatMaterial`, which resolves the generated DataAssets by the
+/// checked-in `.fmat` source path, then set parameters through [parameters]:
 ///
 /// ```dart
-/// final library = (await gpu.loadShaderLibraryAsync('build/shaderbundles/materials.shaderbundle'))!;
-/// final metadata = jsonDecode(await rootBundle.loadString(
-///     'build/shaderbundles/materials.fmat.json')) as Map<String, Object?>;
-/// final toon = PreprocessedMaterial(
-///   fragmentShader: library['Toon']!,
-///   metadata: (metadata['Toon'] as Map).cast<String, Object?>(),
-/// )..parameters.setColor('base_color', const Color(0xff8844ff));
+/// final toon = await loadFmatMaterial('assets/toon.fmat');
+/// toon.parameters.setColor('base_color', const Color(0xff8844ff));
 /// ```
 ///
 /// A `lit` material is lit by the engine's physically based pipeline (the
@@ -32,29 +35,57 @@ import 'package:flutter_scene/src/render/frame_transients.dart';
 /// comes from the material's metadata.
 /// {@category Materials}
 class PreprocessedMaterial extends Material implements HotReloadableFmat {
+  @override
+  bool get participatesInDebugViews => true;
+
   PreprocessedMaterial({
     required gpu.Shader fragmentShader,
     required Map<String, Object?> metadata,
     Map<String, gpu.Shader>? vertexShaders,
-  }) : _shadingModel = _parseShadingModel(metadata['shading_model']),
+    gpu.Shader? radianceCubeFragmentShader,
+  }) : _cubeFragmentShader = radianceCubeFragmentShader,
+       _shadingModel = _parseShadingModel(metadata['shading_model']),
        _blending = _parseBlending(metadata['blending']),
        _culling = _parseCulling(metadata['culling']),
+       _depthWrite = metadata['depth_write'] == true,
+       _effectsDepth = metadata['effects_depth'] == true,
+       _depthCompare = _parseDepthCompare(metadata['depth_test']),
        _sceneInputs = _parseSceneInputs(metadata['engine_inputs']),
+       _environmentLighting = metadata['environment_lighting'] != false,
+       _instanceAttributes = InstanceAttributeSchema.fromMetadata(metadata),
+       _vertexAttributes = VertexAttributeSchema.fromMetadata(metadata),
+       _usesPlanarReflection = parsePlanarReflectionInput(
+         metadata['engine_inputs'],
+       ),
+       _sceneColorReach = _parseSceneColorReach(metadata['scene_color_reach']),
        _metadata = Map.unmodifiable(metadata),
        _vertexShaders = vertexShaders,
        parameters = MaterialParameters.fromMetadata(fragmentShader, metadata) {
     setFragmentShader(fragmentShader);
+    _declaredDepthLayer = _parseDepthLayer(metadata['depth_layer']);
+    depthLayer = _declaredDepthLayer;
   }
 
   Map<String, Object?> _metadata;
 
   /// The sidecar metadata this material was built from: the declared parameter
   /// schema (`parameters`, `samplers`), render state, and engine inputs. Kept
-  /// in sync by [updateFromMetadata] on hot reload.
+  /// in sync by [updateFromMetadata] on hot reload. (pet_engine fork helper.)
   Map<String, Object?> get metadata => _metadata;
 
-  /// Parses the sidecar's `engine_inputs` list (`scene_color`,
-  /// `scene_depth`) into the [RenderInput]s the material requests.
+  // The `.fmat`'s `depth_layer:`, reapplied on reload only when it changes so
+  // a layer set at runtime survives an unrelated edit.
+  int _declaredDepthLayer = 0;
+
+  /// The `depth_layer:` this material's `.fmat` declares, the [depthLayer]
+  /// it starts with.
+  @internal
+  int get declaredDepthLayer => _declaredDepthLayer;
+
+  static int _parseDepthLayer(Object? value) =>
+      value is num ? value.toInt() : 0;
+
+  /// Parses the sidecar's `engine_inputs` list into requested render inputs.
   static Set<RenderInput> _parseSceneInputs(Object? value) {
     if (value is! List) return const {};
     final inputs = <RenderInput>{};
@@ -62,6 +93,8 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
       switch (entry) {
         case 'scene_color':
           inputs.add(RenderInput.opaqueSceneColor);
+        case 'filtered_scene_color':
+          inputs.add(RenderInput.filteredSceneColor);
         case 'scene_depth':
           inputs.add(RenderInput.depth);
       }
@@ -69,26 +102,284 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
     return inputs;
   }
 
+  /// Whether the sidecar's `engine_inputs` declares `planar_reflection`.
+  @visibleForTesting
+  static bool parsePlanarReflectionInput(Object? value) =>
+      value is List && value.contains('planar_reflection');
+
+  /// Reads the sidecar's `scene_color_reach` (local units), or null for a
+  /// material that may sample anywhere on screen.
+  static double? _parseSceneColorReach(Object? value) =>
+      value is num ? value.toDouble() : null;
+
   Set<RenderInput> _sceneInputs;
+
+  // False when the material supplies its own indirect light
+  // (`environment_lighting: false`), so the engine IBL samplers are absent.
+  bool _environmentLighting;
+  bool _usesPlanarReflection;
+  double? _sceneColorReach;
+  gpu.Shader? _shadowFragmentShader;
+  gpu.Shader? _cubeFragmentShader;
+  gpu.Shader? _cubeShadowFragmentShader;
+
+  /// Sets the fragment shader used when a shadow atlas is active.
+  @internal
+  void setShadowFragmentShader(gpu.Shader shader) {
+    _shadowFragmentShader = shader;
+  }
+
+  /// Sets the variants compiled for a cubemap prefiltered radiance, used when
+  /// the bound environment carries that layout. [shadow] is the twin for a
+  /// draw that also binds a shadow atlas.
+  @internal
+  void setRadianceCubeFragmentShaders(gpu.Shader shader, {gpu.Shader? shadow}) {
+    _cubeFragmentShader = shader;
+    _cubeShadowFragmentShader = shadow;
+  }
+
+  Map<DepthSurfaceKind, gpu.Shader>? _depthSurfaceShaders;
+
+  /// Sets the depth-pass fragments named by a sidecar's `depth_surface` map,
+  /// looking each entry up with [shaderFor]. Missing entries leave the
+  /// engine's depth shaders in place for that pass.
+  @internal
+  void setDepthSurfaceShadersFromMetadata(
+    Map<String, Object?> metadata,
+    gpu.Shader? Function(String entryName) shaderFor,
+  ) {
+    final meta = metadata['depth_surface'];
+    if (meta is! Map) {
+      setDepthSurfaceShaders(null);
+      return;
+    }
+    setDepthSurfaceShaders({
+      for (final kind in DepthSurfaceKind.values)
+        if (meta[kind.sidecarKey] case final String entry)
+          if (shaderFor(entry) case final gpu.Shader shader) kind: shader,
+    });
+  }
+
+  /// Sets the material's own depth-pass fragments (see
+  /// [Material.depthSurfaceShader]), resolved by the loader from the
+  /// sidecar's `depth_surface` map.
+  @internal
+  void setDepthSurfaceShaders(Map<DepthSurfaceKind, gpu.Shader>? shaders) {
+    _depthSurfaceShaders = shaders == null || shaders.isEmpty ? null : shaders;
+  }
+
+  @override
+  @internal
+  gpu.Shader? depthSurfaceShader(DepthSurfaceKind kind) =>
+      _depthSurfaceShaders?[kind];
+
+  @override
+  @internal
+  void bindDepthSurface(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer, {
+    required Vector3 cameraPosition,
+    required Vector3 cameraForward,
+  }) {
+    // Surface() may read the camera through either engine block, which the
+    // variant always keeps (FragInfo exists only in lit shaders). Both are
+    // zero apart from the camera.
+    if (shadingModel != FmatShadingModel.unlit) {
+      _bindCameraBlock(
+        pass,
+        shader,
+        transientsBuffer,
+        'FragInfo',
+        cameraPosition,
+        cameraForward,
+      );
+    }
+    _bindCameraBlock(
+      pass,
+      shader,
+      transientsBuffer,
+      'ViewInfo',
+      cameraPosition,
+      cameraForward,
+    );
+    parameters.bind(pass, shader, transientsBuffer);
+    pass.bindUniform(
+      shader.cachedUniformSlot('FragmentKeepAlive'),
+      transientsBuffer.emplace(_zeroKeepAlive),
+    );
+  }
+
+  static void _bindCameraBlock(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer,
+    String name,
+    Vector3 position,
+    Vector3 forward,
+  ) {
+    final slot = shader.cachedUniformSlot(name);
+    final size = slot.sizeInBytes;
+    if (size == null || size == 0) return;
+    final data = ByteData(size);
+    void put(String member, Vector3 v) {
+      final offset = slot.getMemberOffsetInBytes(member);
+      if (offset == null || offset + 12 > size) return;
+      data
+        ..setFloat32(offset, v.x, Endian.little)
+        ..setFloat32(offset + 4, v.y, Endian.little)
+        ..setFloat32(offset + 8, v.z, Endian.little);
+    }
+
+    put('camera_position', position);
+    put('camera_forward', forward);
+    pass.bindUniform(slot, transientsBuffer.emplace(data));
+  }
+
+  @override
+  gpu.Shader? get radianceCubeFragmentShader =>
+      _cubeFragmentShader ?? super.radianceCubeFragmentShader;
+
+  /// Whether this material draws with its baked-lightmap variant, which reads
+  /// the diffuse ambient from a lightmap instead of the environment's SH
+  /// coefficients (and so declares no `sh_coefficients` sampler).
+  ///
+  /// The shaders assigned here must already be the lightmap entries; this only
+  /// tells [bind] which engine resources those entries declare.
+  @protected
+  bool get usesLightmapVariant => false;
+
+  /// Binds the lightmap sampler and its `LightmapInfo` block, called only when
+  /// [usesLightmapVariant] is true. See
+  /// [EngineLightingUniforms.bindLightmap].
+  @protected
+  void bindLightmap(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer,
+  ) {}
+
+  @override
+  gpu.Shader fragmentShaderForLighting(Lighting lighting) {
+    final shadow = lighting.shadowMap != null;
+    // The layout variant wins over the shadow one: a shadow variant in the
+    // wrong layout would be handed a texture its sampler cannot read, while
+    // dropping the shadow variant only loses the shadow term.
+    if (usesRadianceCubeVariant(lighting)) {
+      return shadow
+          ? (_cubeShadowFragmentShader ?? _cubeFragmentShader!)
+          : _cubeFragmentShader!;
+    }
+    return shadow ? (_shadowFragmentShader ?? fragmentShader) : fragmentShader;
+  }
+
+  static final Float32List _fragInfoScratch = Float32List(
+    EngineLightingUniforms.fragInfoFloatCount,
+  );
+  static final ByteData _fragInfoBytes = ByteData.sublistView(_fragInfoScratch);
+
+  /// Packs the engine lighting fields plus this draw's punctual-light slice
+  /// into the shared `FragInfo` scratch, then lets [adjustEngineLighting]
+  /// apply per-material overrides before the caller emplaces it.
+  void _packEngineFragInfo(Lighting lighting, EnvironmentMap env) {
+    final fragInfo = _fragInfoScratch..fillRange(0, _fragInfoScratch.length, 0);
+    EngineLightingUniforms.packInto(
+      fragInfo,
+      lighting,
+      env,
+      nodeChannelMask: lightChannelMask,
+      modelScaleX: modelScaleX,
+      modelScaleY: modelScaleY,
+      modelScaleZ: modelScaleZ,
+    );
+    // radiance_blend.zw [162]/[163]: this item's punctual-light slice
+    // (count, offset) into the per-frame light-index buffer.
+    fragInfo[162] = lightListCount.toDouble();
+    fragInfo[163] = lightListOffset.toDouble();
+    adjustEngineLighting(fragInfo);
+  }
+
+  /// Hook for subclasses to override packed `FragInfo` lighting fields for
+  /// this draw (a per-material shadow softness, say) without touching any
+  /// scene-wide setting. Runs after the engine fields are packed and before
+  /// the block is uploaded. The base implementation changes nothing.
+  @protected
+  void adjustEngineLighting(Float32List fragInfo) {}
 
   @override
   Set<RenderInput> get sceneInputs => _sceneInputs;
 
+  @override
+  @internal
+  bool get usesPlanarReflection => _usesPlanarReflection;
+
+  @override
+  double? get sceneColorSampleBoundsExpansion => _sceneColorReach;
+
   /// The material's parameters, set by name. See [MaterialParameters].
   final MaterialParameters parameters;
+
+  bool _depthMasked = false;
+  TextureSource? _depthMaskTexture;
+  TextureTransform _depthMaskTransform = TextureTransform();
+  double _depthMaskCutoff = 0.5;
+  double _depthMaskAlpha = 1.0;
+  int _depthMaskTexCoord = 0;
+
+  /// Configures cutout coverage for the depth-writing passes: the camera
+  /// depth, the shadow maps, and the main pass's coverage pre-draw, which is
+  /// what cuts the surface out on screen.
+  ///
+  /// [masked] defaults to whether a [texture] is given; pass true to mask by
+  /// the constant and vertex-color alpha alone (sampling white).
+  @protected
+  void configureDepthAlphaMask({
+    bool? masked,
+    required TextureSource? texture,
+    TextureTransform? transform,
+    int texCoord = 0,
+    double cutoff = 0.5,
+    double alpha = 1.0,
+  }) {
+    _depthMasked = masked ?? texture != null;
+    _depthMaskTexture = texture;
+    _depthMaskTransform = transform ?? TextureTransform();
+    _depthMaskTexCoord = texCoord.clamp(0, 1);
+    _depthMaskCutoff = cutoff;
+    _depthMaskAlpha = alpha;
+  }
 
   /// The generated vertex shaders for a `vertex { }` material, keyed by the
   /// variant the geometry selects (`'unskinned'`, `'skinned'`, `'depth'`), or
   /// null when the material does not customize the vertex stage. Resolved by
   /// the loader from the sidecar's `vertex` map and the shader bundle.
-  final Map<String, gpu.Shader>? _vertexShaders;
+  Map<String, gpu.Shader>? _vertexShaders;
 
   @override
   gpu.Shader? materialVertexShader(String variant) => _vertexShaders?[variant];
 
   /// The generated vertex-stage shaders for a `vertex { }` material, or null
-  /// when the material does not customize the vertex stage.
+  /// when the material does not customize the vertex stage. (pet_engine fork
+  /// helper used by `ShaderMaterial.instance()`.)
   Map<String, gpu.Shader>? get vertexShaders => _vertexShaders;
+
+  InstanceAttributeSchema? _instanceAttributes;
+
+  @override
+  InstanceAttributeSchema? get instanceAttributes => _instanceAttributes;
+
+  VertexAttributeSchema? _vertexAttributes;
+
+  @override
+  VertexAttributeSchema? get vertexAttributes => _vertexAttributes;
+
+  /// Replaces the generated vertex variants after a shader-library refresh (a
+  /// hot-reloaded `.fmat` gaining, losing, or recompiling its `vertex { }`
+  /// block). Pair with [updateFromMetadata].
+  @internal
+  void updateVertexShaders(Map<String, gpu.Shader>? shaders) {
+    _vertexShaders = shaders;
+  }
 
   // 16 zero bytes (a std140 vec4) for the VertexKeepAlive block below.
   static final ByteData _zeroKeepAlive = ByteData(16);
@@ -111,18 +402,20 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
     // so the optimizer cannot strip a declared attribute when a Vertex() hook
     // replaces the outputs, and zero makes it invisible.
     pass.bindUniform(
-      vertexShader.getUniformSlot('VertexKeepAlive'),
+      vertexShader.cachedUniformSlot('VertexKeepAlive'),
       transientsBuffer.emplace(_zeroKeepAlive),
     );
   }
 
-  /// Whether the engine runs its lighting ([FmatShadingModel.lit]) or the
-  /// shader's color is output directly ([FmatShadingModel.unlit]).
+  /// The engine shading model used by this material.
   FmatShadingModel get shadingModel => _shadingModel;
 
   FmatShadingModel _shadingModel;
   FmatBlending _blending;
   FmatCulling _culling;
+  bool _depthWrite;
+  bool _effectsDepth;
+  gpu.CompareFunction _depthCompare;
 
   /// Re-reads the render state and parameters from a regenerated [fragmentShader]
   /// and sidecar [metadata] (a hot-reloaded `.fmat`), in place.
@@ -139,8 +432,26 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
     _shadingModel = _parseShadingModel(metadata['shading_model']);
     _blending = _parseBlending(metadata['blending']);
     _culling = _parseCulling(metadata['culling']);
+    _depthWrite = metadata['depth_write'] == true;
+    _effectsDepth = metadata['effects_depth'] == true;
+    _depthCompare = _parseDepthCompare(metadata['depth_test']);
     _sceneInputs = _parseSceneInputs(metadata['engine_inputs']);
+    _environmentLighting = metadata['environment_lighting'] != false;
+    // A reloaded declaration is a new schema object, which invalidates the
+    // widened vertex layouts and instance buffers keyed on the old one.
+    _instanceAttributes = InstanceAttributeSchema.fromMetadata(metadata);
+    _vertexAttributes = VertexAttributeSchema.fromMetadata(metadata);
+    _usesPlanarReflection = parsePlanarReflectionInput(
+      metadata['engine_inputs'],
+    );
+    _sceneColorReach = _parseSceneColorReach(metadata['scene_color_reach']);
     _metadata = Map.unmodifiable(metadata);
+    final declaredDepthLayer = _parseDepthLayer(metadata['depth_layer']);
+    if (declaredDepthLayer != _declaredDepthLayer) {
+      _declaredDepthLayer = declaredDepthLayer;
+      depthLayer = declaredDepthLayer;
+    }
+    markMaterialSceneInputsChanged();
     setFragmentShader(fragmentShader);
     parameters.updateFromMetadata(fragmentShader, metadata);
   }
@@ -156,57 +467,145 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
     Lighting lighting,
   ) {
     pass.setCullMode(renderCullMode);
-    pass.setWindingOrder(gpu.WindingOrder.counterClockwise);
+    pass.setWindingOrder(gpu.WindingOrder.clockwise);
+    final shader = fragmentShaderForLighting(lighting);
 
-    if (shadingModel == FmatShadingModel.lit) {
-      final env = environment ?? lighting.environmentMap;
-      final fragInfo = Float32List(EngineLightingUniforms.fragInfoFloatCount);
-      EngineLightingUniforms.packInto(fragInfo, lighting, env);
-      // radiance_blend.zw [162]/[163]: this item's punctual-light slice
-      // (count, offset) into the per-frame light-index buffer.
-      fragInfo[162] = lightListCount.toDouble();
-      fragInfo[163] = lightListOffset.toDouble();
+    if (shadingModel == FmatShadingModel.shadowCatcher) {
+      _packEngineFragInfo(lighting, lighting.environmentMap);
       pass.bindUniform(
-        fragmentShader.getUniformSlot('FragInfo'),
-        transientsBuffer.emplace(ByteData.sublistView(fragInfo)),
+        shader.cachedUniformSlot('FragInfo'),
+        transientsBuffer.emplace(_fragInfoBytes),
       );
-      EngineLightingUniforms.bindEngineTextures(
-        pass,
-        fragmentShader,
-        lighting,
-        env,
-      );
-      if (_sceneInputs.isNotEmpty) {
-        EngineLightingUniforms.bindSceneInputTextures(
+      // The catcher's generated fragment samples only the shadow atlas, the
+      // occlusion chain, and (in its shadow variant) the punctual textures.
+      // The radiance/BRDF/SH samplers and the fog block are compiled out of
+      // it, and binding an absent slot fails, so it takes its own bind set.
+      EngineLightingUniforms.bindShadowCatcherTextures(pass, shader, lighting);
+    } else {
+      final lit = shadingModel != FmatShadingModel.unlit;
+      final env = environment ?? lighting.environmentMap;
+      // An unlit material that declares engine inputs carries the FragInfo
+      // block too (the screen-UV mapping, the input gates, and the camera
+      // basis its accessors unproject with), but none of the lighting
+      // samplers, so it costs no texture unit. The generated shader declares
+      // the block only in that case, so this condition must match the
+      // emitter's.
+      if (lit || _sceneInputs.isNotEmpty) {
+        _packEngineFragInfo(lighting, env);
+        pass.bindUniform(
+          shader.cachedUniformSlot('FragInfo'),
+          transientsBuffer.emplace(_fragInfoBytes),
+        );
+        if (_sceneInputs.isNotEmpty) {
+          EngineLightingUniforms.bindSceneInputTextures(
+            pass,
+            shader,
+            lighting,
+            _sceneInputs,
+          );
+        }
+      }
+      if (lit) {
+        // TODO(material-permutations): add an SSAO sampler to filtered scene
+        // color permutations without exceeding the backend sampler limit.
+        EngineLightingUniforms.bindEngineTextures(
           pass,
-          fragmentShader,
+          shader,
           lighting,
-          _sceneInputs,
+          env,
+          bindSsao:
+              _environmentLighting &&
+              !_sceneInputs.contains(RenderInput.filteredSceneColor),
+          bindEnvironment: _environmentLighting,
+          bindShadows: lighting.shadowMap != null,
+          bindDiffuseSh: !usesLightmapVariant,
+          cubeShader: usesRadianceCubeVariant(lighting),
+        );
+        if (usesLightmapVariant) {
+          bindLightmap(pass, shader, transientsBuffer);
+        }
+        if (_usesPlanarReflection) {
+          _bindPlanarReflection(pass, shader, transientsBuffer, lighting);
+        }
+        // Lit `.fmat` shaders include the lighting framework (and thus
+        // fog.glsl), so they carry the FogInfo block. Unlit `.fmat` shaders do
+        // not; fog on those is a TODO(fog): give the unlit `.fmat` template
+        // the fog block.
+        EngineLightingUniforms.bindFog(
+          pass,
+          shader,
+          transientsBuffer,
+          lighting,
         );
       }
-      // Lit `.fmat` shaders include the lighting framework (and thus fog.glsl),
-      // so they carry the FogInfo block. Unlit `.fmat` shaders do not; fog on
-      // those is a TODO(fog): give the unlit `.fmat` template the fog block.
-      EngineLightingUniforms.bindFog(
-        pass,
-        fragmentShader,
-        transientsBuffer,
-        lighting,
-      );
     }
+    // Every shading model's Surface() and debug hook may read
+    // GetViewDirection.
+    EngineLightingUniforms.bindViewInfo(
+      pass,
+      shader,
+      transientsBuffer,
+      lighting,
+    );
 
-    parameters.bind(pass, fragmentShader, transientsBuffer);
+    parameters.bind(pass, shader, transientsBuffer);
     // Bind the fragment keep-alive block (name matches kFragmentKeepAliveBlock
     // in the emitter) to zero. The generated fragment references every
-    // declared parameter resource through it (the MaterialParams block and
-    // any unreferenced samplers) so none can be optimized out; the emitter
-    // declares it whenever the material has any parameter.
-    if (parameters.hasAnyParameters) {
+    // declared resource through it (the MaterialParams block, any unreferenced
+    // sampler, and the engine scene inputs) so none can be optimized out; the
+    // emitter declares it whenever the material has a parameter or an engine
+    // input, so this condition must match. `planar_reflection` is an engine
+    // input to the emitter but not a scene input here, so it is named
+    // separately.
+    if (parameters.hasAnyParameters ||
+        _sceneInputs.isNotEmpty ||
+        _usesPlanarReflection) {
       pass.bindUniform(
-        fragmentShader.getUniformSlot('FragmentKeepAlive'),
+        shader.cachedUniformSlot('FragmentKeepAlive'),
         transientsBuffer.emplace(_zeroKeepAlive),
       );
     }
+  }
+
+  static final gpu.SamplerOptions _planarReflectionSampler = gpu.SamplerOptions(
+    minFilter: gpu.MinMagFilter.linear,
+    magFilter: gpu.MinMagFilter.linear,
+    widthAddressMode: gpu.SamplerAddressMode.clampToEdge,
+    heightAddressMode: gpu.SamplerAddressMode.clampToEdge,
+  );
+
+  static final Float32List _planarReflectionScratch = Float32List(20);
+  static final ByteData _planarReflectionBytes = ByteData.sublistView(
+    _planarReflectionScratch,
+  );
+
+  // Binds the planar capture routed by this surface's reflector, or a black
+  // placeholder with the gate off when none applies this draw (no reflector
+  // routed one, or the draw is inside a capture, which must not recurse).
+  void _bindPlanarReflection(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer,
+    Lighting lighting,
+  ) {
+    final frame = lighting.planarReflectionsSuppressed
+        ? null
+        : planarReflectionFrame;
+    // PlanarReflectionInfo: mat4 view_projection + vec4 params (x gate).
+    final info = _planarReflectionScratch..fillRange(0, 20, 0);
+    if (frame != null) {
+      info.setAll(0, frame.viewProjection.storage);
+      info[16] = 1.0;
+    }
+    pass.bindUniform(
+      shader.cachedUniformSlot('PlanarReflectionInfo'),
+      transientsBuffer.emplace(_planarReflectionBytes),
+    );
+    pass.bindTexture(
+      shader.cachedUniformSlot('planar_reflection'),
+      frame?.texture ?? Material.getBlackPlaceholderTexture(),
+      sampler: _planarReflectionSampler,
+    );
   }
 
   @override
@@ -214,7 +613,79 @@ class PreprocessedMaterial extends Material implements HotReloadableFmat {
 
   @override
   @internal
-  gpu.CullMode get renderCullMode => _cullMode(_culling);
+  bool get depthAlphaMasked => _depthMasked;
+
+  static final gpu.SamplerOptions _depthMaskSampler = gpu.SamplerOptions(
+    minFilter: gpu.MinMagFilter.linear,
+    magFilter: gpu.MinMagFilter.linear,
+    mipFilter: gpu.MipFilter.linear,
+    widthAddressMode: gpu.SamplerAddressMode.repeat,
+    heightAddressMode: gpu.SamplerAddressMode.repeat,
+  );
+
+  static final Float32List _depthMaskScratch = Float32List(12);
+  static final ByteData _depthMaskBytes = ByteData.sublistView(
+    _depthMaskScratch,
+  );
+
+  @override
+  @internal
+  void bindDepthAlphaMask(
+    gpu.RenderPass pass,
+    gpu.Shader shader,
+    TransientWriter transientsBuffer,
+  ) {
+    final transform = _depthMaskTransform;
+    final rotation = transform.rotation;
+    _depthMaskScratch
+      ..[0] = _depthMaskCutoff
+      ..[1] = _depthMaskAlpha
+      ..[2] = 1.0
+      ..[3] = 0.0
+      ..[4] = transform.offset.x
+      ..[5] = transform.offset.y
+      ..[6] = transform.scale.x
+      ..[7] = transform.scale.y
+      ..[8] = math.cos(rotation)
+      ..[9] = math.sin(rotation)
+      ..[10] = _depthMaskTexCoord.toDouble()
+      ..[11] = 0.0;
+    pass.bindUniform(
+      shader.cachedUniformSlot('MaskInfo'),
+      transientsBuffer.emplace(_depthMaskBytes),
+    );
+    final source = _depthMaskTexture;
+    final resolved = resolveTextureSource(source);
+    pass.bindTexture(
+      shader.cachedUniformSlot('mask_texture'),
+      Material.whitePlaceholder(resolved),
+      sampler: samplerOrPlaceholder(
+        resolved,
+        textureSourceSampler(source) ?? _depthMaskSampler,
+      ),
+    );
+  }
+
+  @override
+  @internal
+  gpu.CullMode get renderCullMode {
+    if (_culling == FmatCulling.back && doubleSided) {
+      return gpu.CullMode.none;
+    }
+    return _cullMode(_culling);
+  }
+
+  @override
+  @internal
+  bool get translucentDepthWrite => _depthWrite;
+
+  @override
+  @internal
+  bool get translucentEffectsDepth => _depthWrite || _effectsDepth;
+
+  @override
+  @internal
+  gpu.CompareFunction get depthCompare => _depthCompare;
 }
 
 gpu.CullMode _cullMode(FmatCulling culling) => switch (culling) {
@@ -223,11 +694,23 @@ gpu.CullMode _cullMode(FmatCulling culling) => switch (culling) {
   FmatCulling.none => gpu.CullMode.none,
 };
 
-FmatShadingModel _parseShadingModel(Object? value) =>
-    value == 'unlit' ? FmatShadingModel.unlit : FmatShadingModel.lit;
+FmatShadingModel _parseShadingModel(Object? value) => switch (value) {
+  'unlit' => FmatShadingModel.unlit,
+  'physical' => FmatShadingModel.physical,
+  'shadowCatcher' => FmatShadingModel.shadowCatcher,
+  _ => FmatShadingModel.lit,
+};
 
-FmatBlending _parseBlending(Object? value) =>
-    value == 'alpha' ? FmatBlending.alpha : FmatBlending.opaque;
+FmatBlending _parseBlending(Object? value) => switch (value) {
+  'alpha' => FmatBlending.alpha,
+  'additive' => FmatBlending.additive,
+  _ => FmatBlending.opaque,
+};
+
+gpu.CompareFunction _parseDepthCompare(Object? value) => switch (value) {
+  'always' => gpu.CompareFunction.always,
+  _ => gpu.CompareFunction.lessEqual,
+};
 
 FmatCulling _parseCulling(Object? value) => switch (value) {
   'front' => FmatCulling.front,

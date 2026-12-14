@@ -23,10 +23,30 @@ class _StubGeometry extends Geometry {
     Matrix4 cameraTransform,
     Vector3 cameraPosition, {
     gpu.Shader? shaderOverride,
+    double depthBias = 0.0,
   }) {
     throw UnsupportedError('Stub geometry is not renderable');
   }
 }
+
+/// The first triangle's normal implied by its corner order.
+Vector3 _windingNormal(MeshData data) {
+  Vector3 corner(int c) {
+    final v = data.indices?[c] ?? c;
+    return Vector3(
+      data.positions[v * 3],
+      data.positions[v * 3 + 1],
+      data.positions[v * 3 + 2],
+    );
+  }
+
+  final a = corner(0);
+  return (corner(1) - a).cross(corner(2) - a)..normalize();
+}
+
+/// The first vertex's carried normal.
+Vector3 _firstNormal(MeshData data) =>
+    Vector3(data.normals![0], data.normals![1], data.normals![2]);
 
 /// A unit quad, two triangles sharing the diagonal 0-2.
 MeshData _quad() {
@@ -38,6 +58,7 @@ MeshData _quad() {
       0, 1, 0,
     ]),
     texCoords: Float32List.fromList([0, 0, 1, 0, 1, 1, 0, 1]),
+    texCoords1: Float32List.fromList([0.1, 0.2, 0.9, 0.2, 0.9, 0.8, 0.1, 0.8]),
     indices: [0, 1, 2, 0, 2, 3],
   );
 }
@@ -106,6 +127,10 @@ void main() {
       // Texture coordinates carry through per corner.
       expect(out.texCoords!.sublist(0, 2), [0, 0]);
       expect(out.texCoords!.sublist(10, 12), [0, 1]);
+      expect(out.texCoords1![0], closeTo(0.1, 1e-6));
+      expect(out.texCoords1![1], closeTo(0.2, 1e-6));
+      expect(out.texCoords1![10], closeTo(0.1, 1e-6));
+      expect(out.texCoords1![11], closeTo(0.8, 1e-6));
     });
 
     test('assigns the face normal to every corner', () {
@@ -132,6 +157,46 @@ void main() {
       );
       final out = quad.unweld();
       expect(out.normals![2], -1);
+    });
+
+    test('keepVertexNormals carries source normals through per corner', () {
+      final quad = MeshData(
+        positions: _quad().positions,
+        vertexCount: 4,
+        normals: Float32List.fromList([
+          0, 0, 1, //
+          0.1, 0, 1, //
+          0, 0.1, 1, //
+          -0.1, 0, 1,
+        ]),
+        indices: [0, 1, 2, 0, 2, 3],
+      );
+
+      // Default (false): every corner still gets the shared face normal,
+      // faceted, not smooth.
+      final faceted = quad.unweld();
+      expect(faceted.normals!.sublist(0, 3), faceted.normals!.sublist(3, 6));
+      expect(faceted.normals!.sublist(0, 3), faceted.normals!.sublist(6, 9));
+
+      // keepVertexNormals: true carries each corner's own source vertex
+      // normal, so the two triangles disagree at the shared corners.
+      final smooth = quad.unweld(keepVertexNormals: true);
+      expect(smooth.normals!.sublist(0, 3), quad.normals!.sublist(0, 3));
+      expect(smooth.normals!.sublist(3, 6), quad.normals!.sublist(3, 6));
+      expect(smooth.normals!.sublist(6, 9), quad.normals!.sublist(6, 9));
+      // Second triangle, corners 0/2/3 -> source vertices 0, 2, 3.
+      expect(smooth.normals!.sublist(9, 12), quad.normals!.sublist(0, 3));
+      expect(smooth.normals!.sublist(12, 15), quad.normals!.sublist(6, 9));
+      expect(smooth.normals!.sublist(15, 18), quad.normals!.sublist(9, 12));
+    });
+
+    test('keepVertexNormals has no effect without source normals', () {
+      final out = _quad().unweld(keepVertexNormals: true);
+      for (var v = 0; v < out.vertexCount; v++) {
+        expect(out.normals![v * 3], 0);
+        expect(out.normals![v * 3 + 1], 0);
+        expect(out.normals![v * 3 + 2].abs(), 1);
+      }
     });
 
     test('attaches the canned per-triangle attributes', () {
@@ -223,6 +288,9 @@ void main() {
       expect(merged.indices, hasLength(12));
       expect(merged.indices!.sublist(6, 9), [4, 5, 6]);
       expect(merged.positions.length, 24);
+      expect(merged.texCoords1, hasLength(16));
+      expect(merged.texCoords1![8], closeTo(0.1, 1e-6));
+      expect(merged.texCoords1![9], closeTo(0.2, 1e-6));
     });
 
     test('synthesizes indices for unindexed parts', () {
@@ -265,6 +333,164 @@ void main() {
         vertexCount: 3,
       );
       expect(() => MeshData.merge([tagged(1), untagged]), throwsArgumentError);
+    });
+  });
+
+  group('transformed', () {
+    test('places positions and carries indices through', () {
+      final moved = _quad().transformed(
+        Matrix4.translation(Vector3(1, 2, 3))..scaleByDouble(2, 1, 1, 1),
+      );
+      expect(moved.positions.sublist(0, 3), [1, 2, 3]);
+      expect(moved.positions.sublist(3, 6), [3, 2, 3]);
+      expect(moved.indices, _quad().indices);
+      expect(moved.texCoords, _quad().texCoords);
+    });
+
+    test('carries normals by the inverse transpose', () {
+      // A triangle in the x = y plane, so its normal is not axis aligned and
+      // a non-uniform scale moves it somewhere the plain matrix would not.
+      final data = MeshData.build(
+        positions: Float32List.fromList([
+          0, 0, 0, //
+          1, 1, 0, //
+          0, 0, 1,
+        ]),
+      );
+      final scaled = data.transformed(Matrix4.diagonal3(Vector3(2, 1, 1)));
+
+      // Recompute the face normal from the transformed corners; the carried
+      // normal has to agree with it.
+      final p = scaled.positions;
+      final edge1 = Vector3(p[3] - p[0], p[4] - p[1], p[5] - p[2]);
+      final edge2 = Vector3(p[6] - p[0], p[7] - p[1], p[8] - p[2]);
+      final face = edge1.cross(edge2)..normalize();
+
+      final carried = Vector3(
+        scaled.normals![0],
+        scaled.normals![1],
+        scaled.normals![2],
+      );
+      expect(carried.dot(face).abs(), closeTo(1.0, 1e-5));
+    });
+
+    test('flips tangent handedness through a mirror', () {
+      final data = MeshData(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        vertexCount: 3,
+        tangents: Float32List.fromList([
+          1, 0, 0, 1, //
+          1, 0, 0, 1, //
+          1, 0, 0, -1,
+        ]),
+      );
+      final mirrored = data.transformed(Matrix4.diagonal3(Vector3(1, 1, -1)));
+      expect(mirrored.tangents![3], -1);
+      expect(mirrored.tangents![11], 1);
+
+      final plain = data.transformed(Matrix4.diagonal3(Vector3(1, 1, 2)));
+      expect(plain.tangents![3], 1);
+    });
+
+    test('reverses triangle winding through a mirror', () {
+      // The winding normal and the carried normal have to keep agreeing, or
+      // the mesh renders inside out and collides against its own back faces.
+      final data = MeshData.build(
+        positions: Float32List.fromList([
+          0, 0, 0, //
+          1, 0, 0, //
+          0, 0, 1,
+        ]),
+        // Matching the corner order's own normal, (0, -1, 0).
+        normals: Float32List.fromList([
+          0, -1, 0, //
+          0, -1, 0, //
+          0, -1, 0,
+        ]),
+        indices: [0, 1, 2],
+      );
+      expect(_windingNormal(data).dot(_firstNormal(data)), greaterThan(0));
+
+      // The handedness flip a glTF model carries at its root.
+      final mirrored = data.transformed(Matrix4.diagonal3(Vector3(1, 1, -1)));
+      expect(mirrored.indices, [0, 2, 1]);
+      expect(
+        _windingNormal(mirrored).dot(_firstNormal(mirrored)),
+        greaterThan(0),
+      );
+    });
+
+    test('indexes an unindexed triangle list to carry the flip', () {
+      final soup = MeshData.build(
+        positions: Float32List.fromList([
+          0, 0, 0, //
+          1, 0, 0, //
+          0, 0, 1, //
+          2, 0, 0, //
+          3, 0, 0, //
+          2, 0, 1,
+        ]),
+      );
+      expect(soup.indices, isNull);
+
+      final mirrored = soup.transformed(Matrix4.diagonal3(Vector3(1, 1, -1)));
+      expect(mirrored.indices, [0, 2, 1, 3, 5, 4]);
+    });
+
+    test('leaves winding alone without a mirror', () {
+      final scaled = _quad().transformed(Matrix4.diagonal3(Vector3(2, 3, 4)));
+      expect(scaled.indices, _quad().indices);
+
+      final points = MeshData(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        vertexCount: 3,
+        indices: [0, 1, 2],
+        primitiveType: gpu.PrimitiveType.point,
+      );
+      // Winding is meaningless off a triangle list, mirror or not.
+      expect(points.transformed(Matrix4.diagonal3(Vector3(1, 1, -1))).indices, [
+        0,
+        1,
+        2,
+      ]);
+    });
+
+    test('leaves a singular transform without NaN normals', () {
+      final flattened = _quad().transformed(
+        Matrix4.diagonal3(Vector3(1, 1, 0)),
+      );
+      expect(flattened.normals!.every((v) => v.isFinite), isTrue);
+    });
+  });
+
+  group('collision shapes', () {
+    test('toTriMeshShape copies positions and flattens indices', () {
+      final shape = _quad().toTriMeshShape();
+      expect(shape.vertices, hasLength(12));
+      expect(shape.indices, [0, 1, 2, 0, 2, 3]);
+    });
+
+    test('toTriMeshShape synthesizes indices for a triangle soup', () {
+      final soup = MeshData.build(
+        positions: Float32List.fromList([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+      );
+      expect(soup.toTriMeshShape().indices, [0, 1, 2]);
+    });
+
+    test('toTriMeshShape rejects meshes with no triangles', () {
+      final points = MeshData(
+        positions: Float32List.fromList([0, 0, 0]),
+        vertexCount: 1,
+        primitiveType: gpu.PrimitiveType.point,
+      );
+      expect(points.toTriMeshShape, throwsStateError);
+    });
+
+    test('toConvexHullShape copies the positions', () {
+      final hull = _quad().toConvexHullShape();
+      expect(hull.points, hasLength(12));
+      hull.points[0] = 99;
+      expect(_quad().positions[0], 0);
     });
   });
 

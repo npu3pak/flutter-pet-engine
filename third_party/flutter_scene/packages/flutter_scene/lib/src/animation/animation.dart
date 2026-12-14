@@ -1,7 +1,6 @@
 part of '../animation.dart';
 
-/// One of the three node-local transform components an animation channel
-/// can drive.
+/// The node-local property an animation channel can drive.
 enum AnimationProperty {
   /// Animates [Node.localTransform]'s translation.
   translation,
@@ -11,6 +10,12 @@ enum AnimationProperty {
 
   /// Animates [Node.localTransform]'s scale.
   scale,
+
+  /// Animates the node's morph target weights (see [Node.setMorphWeights]).
+  weights,
+
+  /// Animates the property [BindKey.path] names (see [resolveAnimatedPath]).
+  path,
 }
 
 /// Identifies a single animation target as a (node name, property) pair.
@@ -20,21 +25,28 @@ enum AnimationProperty {
 /// subtree (including cloned subtrees).
 class BindKey implements Comparable<BindKey> {
   /// Name of the [Node] this channel targets, matched via
-  /// [Node.getChildByName].
+  /// the bind root itself or [Node.getChildByName].
   final String nodeName;
 
   /// Which component of the node's transform this channel drives.
   final AnimationProperty property;
 
+  /// The property an [AnimationProperty.path] channel drives, relative to
+  /// the node.
+  final String? path;
+
   /// Creates a key that targets [nodeName] / [property].
   BindKey({
     required this.nodeName,
     this.property = AnimationProperty.translation,
-  });
+    this.path,
+  }) : assert((property == AnimationProperty.path) == (path != null));
 
   @override
   int compareTo(BindKey other) {
-    if (nodeName == other.nodeName && property == other.property) {
+    if (nodeName == other.nodeName &&
+        property == other.property &&
+        path == other.path) {
       return 0;
     }
     return -1;

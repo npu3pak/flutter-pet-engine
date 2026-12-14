@@ -1,20 +1,32 @@
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_scene/gpu.dart' as gpu;
 import 'package:flutter_scene/scene.dart';
 // ignore: implementation_imports
+import 'package:flutter_scene/src/gpu/gpu.dart' as gpu_shim;
+// ignore: implementation_imports
+import 'package:flutter_scene/src/render/radiance_layout.dart';
+// ignore: implementation_imports
+import 'package:flutter_scene/src/texture/basisu/basis_ktx2_loader.dart';
+// ignore: implementation_imports
 import 'package:flutter_scene/src/texture/compressed_texture.dart';
 // ignore: implementation_imports
+import 'package:flutter_scene/src/texture/half_float.dart';
+// ignore: implementation_imports
+import 'package:flutter_scene/src/texture/ktx2/ktx2.dart';
+// ignore: implementation_imports
 import 'package:flutter_scene/src/texture/ktx2_image.dart';
+import 'package:smoke_render/synthetic_morph_glb.dart';
 import 'package:vector_math/vector_math.dart' as vm;
 
 /// Side length of the captured render, in logical pixels. Fixed for
 /// determinism (independent of window size).
-const double kSmokeSize = 512;
+const int kSmokeSize = 512;
 
 /// Distinctive background behind the scene so the sanity assertions can tell
 /// rendered geometry from empty space.
@@ -27,10 +39,68 @@ final GlobalKey smokeSceneKey = GlobalKey();
 /// A deterministic smoke scene: a builder that produces a [Scene] and the
 /// camera to view it from. No animation, no wall-clock input.
 class SmokeScene {
-  const SmokeScene(this.id, this.setup);
+  const SmokeScene(
+    this.id,
+    this.setup, {
+    this.preload,
+    this.paint,
+    this.warmupFrames = 0,
+    this.requiredFrames = 1,
+    this.fullCoverage = false,
+    this.colorPassCounters,
+    this.maxDepthConflictPixels,
+  });
 
   final String id;
-  final ({Scene scene, PerspectiveCamera camera}) Function() setup;
+  final ({Scene scene, Camera camera}) Function() setup;
+  final Future<void> Function()? preload;
+
+  /// Draws the frame in place of `scene.render(camera, canvas)`, for a scene
+  /// that exercises another render entry point (view groups, render to an
+  /// external target).
+  final void Function(Scene scene, Camera camera, Canvas canvas, Size size)?
+  paint;
+
+  /// Counters the captured frame's `ScenePass` must report exactly, keyed
+  /// as `RenderCounters.toJson` names them. For pinning a statistic the
+  /// image cannot show.
+  final Map<String, int>? colorPassCounters;
+
+  /// Frames to render before the capture, for a feature that converges over
+  /// time instead of resolving in one frame.
+  ///
+  /// The capture loop always pumps its own settling frames, so this only
+  /// raises the count. It is deterministic despite running on wall-clock
+  /// time because every temporal blend here clamps its rate exponent at a
+  /// 60 Hz cadence, and the smoke lanes render well below that.
+  final int warmupFrames;
+
+  /// Frames every lane renders before the capture, for a scene that changes
+  /// after its first frame. Unlike [warmupFrames], this holds on the Android
+  /// lanes, which otherwise settle one frame.
+  final int requiredFrames;
+
+  /// Whether drawn content reaches the corners, meaning they are geometry or
+  /// glow (bloom over the transparent background) rather than the clear color.
+  final bool fullCoverage;
+
+  /// When set, the scene is probed for depth conflicts (z-fighting) after the
+  /// capture, and at most this many probe pixels may change hands.
+  final int? maxDepthConflictPixels;
+}
+
+/// Runs [action] on the scene's second tick, once a frame has drawn what it
+/// replaces.
+class _AfterFirstFrame extends Component {
+  _AfterFirstFrame(this.action);
+
+  final void Function() action;
+  int _ticks = 0;
+
+  @override
+  void update(double deltaSeconds) {
+    if (++_ticks == 2) action();
+  }
 }
 
 /// The fixed three-quarter view shared by the scenes.
@@ -54,6 +124,24 @@ Node _cuboid(vm.Vector4 baseColor, double metallic, double roughness) {
     ..vertexColorWeight = 0.0;
   return Node(mesh: Mesh(CuboidGeometry(vm.Vector3(1, 1, 1)), material))
     ..localTransform = vm.Matrix4.rotationY(0.6) * vm.Matrix4.rotationX(0.3);
+}
+
+Node _directionalLightNode(vm.Vector3 direction, DirectionalLight light) =>
+    Node()..addComponent(DirectionalLightComponent.aimed(light, direction));
+
+void _configureAmbientOcclusion(Scene scene) {
+  scene.ambientOcclusion
+    ..enabled = true
+    ..radius = 1.0
+    ..bias = 0.0
+    ..horizonAngle = 0.06
+    ..intensity = 1.5
+    ..power = 1.5
+    ..detail = 0.5
+    ..directLightAffect = 0.59
+    ..sampleCount = 24
+    ..halfResolution = false
+    ..depthMipChain = true;
 }
 
 /// A deterministic anisotropic Gaussian splat cloud (degree-1 SH) for the
@@ -104,23 +192,58 @@ GaussianSplats _splatCloud() {
 /// synchronous [SmokeScene] setup closures can build a [PreprocessedMaterial].
 gpu.ShaderLibrary? _materialsLibrary;
 Map<String, Object?>? _materialsMetadata;
+PhysicallyBasedMaterial? _layeredPhysicalMaterial;
+PhysicallyBasedMaterial? _transmissionPhysicalMaterial;
 
 /// Loads the `buildMaterials` output (bundle plus parameter sidecar) once. Call
 /// before pumping a scene that uses a custom material.
 Future<void> loadSmokeMaterials() async {
   if (_materialsLibrary != null) return;
+  // These scenes build their materials by hand, so they resolve the compiled
+  // bundle and its sidecar through the registry instead of loadFmatMaterial.
+  final index = (await FmatMaterialRegistry.load())
+      .resolve('assets/custom_material.fmat')
+      .index;
   _materialsLibrary = await gpu.loadShaderLibraryAsync(
-    'build/shaderbundles/materials.shaderbundle',
+    index.shaderBundleAssetKey,
   );
-  final sidecar = await rootBundle.loadString(
-    'build/shaderbundles/materials.fmat.json',
-  );
+  final sidecar = await rootBundle.loadString(index.sidecarAssetKey);
   _materialsMetadata = (jsonDecode(sidecar) as Map).cast<String, Object?>();
+  _rawPairLibrary = await gpu.loadShaderLibraryAsync(
+    await gpu.resolveShaderBundleKey('smoke'),
+  );
+  _layeredPhysicalMaterial = PhysicallyBasedMaterial()
+    ..baseColorFactor = vm.Vector4(0.45, 0.08, 0.03, 1.0)
+    ..metallicFactor = 0.1
+    ..roughnessFactor = 0.45
+    ..clearcoat = 0.9
+    ..clearcoatRoughness = 0.12
+    ..sheenColor = vm.Vector4(0.35, 0.08, 0.03, 1.0)
+    ..sheenRoughness = 0.35
+    ..anisotropy = 0.55
+    ..anisotropyRotation = 0.4
+    ..iridescence = 0.35
+    ..iridescenceThicknessMinimum = 180.0
+    ..iridescenceThicknessMaximum = 360.0;
+  _transmissionPhysicalMaterial = PhysicallyBasedMaterial()
+    ..baseColorFactor = vm.Vector4(0.72, 0.92, 1.0, 1.0)
+    ..metallicFactor = 0.0
+    ..roughnessFactor = 0.08
+    ..transmission = 0.78
+    ..ior = 1.45
+    ..thickness = 0.7
+    ..attenuationColor = vm.Vector4(0.55, 0.85, 1.0, 1.0)
+    ..attenuationDistance = 2.5
+    ..dispersion = 0.25;
 }
 
+/// The hand-written shader pair pre-loaded by [loadSmokeMaterials], so the
+/// synchronous scene setup can build a [ShaderMaterial] from both stages.
+gpu.ShaderLibrary? _rawPairLibrary;
+
 /// Builds a `PreprocessedMaterial` for the named `.fmat`, resolving its
-/// generated vertex variants from the sidecar's variant map (as the DataAssets
-/// loader does), since these scenes build the material by hand.
+/// generated vertex variants from the sidecar's variant map (as
+/// `loadFmatMaterial` does), since these scenes build the material by hand.
 PreprocessedMaterial _fmatMaterial(String name) {
   final metadata = (_materialsMetadata![name] as Map).cast<String, Object?>();
   final vertexMeta = (metadata['vertex'] as Map?)?.cast<String, Object?>();
@@ -132,8 +255,246 @@ PreprocessedMaterial _fmatMaterial(String name) {
         };
   return PreprocessedMaterial(
     fragmentShader: _materialsLibrary![name]!,
+    radianceCubeFragmentShader: _materialsLibrary!['${name}Cube'],
     metadata: metadata,
     vertexShaders: vertexShaders,
+  );
+}
+
+/// The lit cutout card loaded by [_loadLitCutout].
+PreprocessedMaterial? _litCutoutMaterial;
+
+/// Loads the lit cutout through the public loader, which wires its own
+/// depth-pass fragments the way an app's material gets them.
+Future<void> _loadLitCutout() async {
+  await loadSmokeMaterials();
+  _litCutoutMaterial ??= await loadFmatMaterial('assets/lit_cutout.fmat');
+}
+
+/// The pre-baked environment preloaded by [loadPrebakedIbl].
+EnvironmentMap? _prebakedIblEnvironment;
+
+/// Linear radiance the pre-baked cubemap fixture fills [face] with at [level].
+///
+/// Six saturated hues, one per face, so a face-order or handedness mistake
+/// puts a visibly wrong color in the reflection. The level ladder dims each
+/// step of the roughness chain, so a mip-to-roughness mistake reads as the
+/// wrong brightness on the wrong sphere.
+vm.Vector3 _iblFaceColor(int face, int level) {
+  final base = switch (face) {
+    0 => vm.Vector3(1.60, 0.07, 0.07), // +X red
+    1 => vm.Vector3(0.07, 1.15, 1.50), // -X cyan
+    2 => vm.Vector3(1.60, 1.45, 0.45), // +Y warm white
+    3 => vm.Vector3(0.05, 0.09, 0.60), // -Y deep blue
+    4 => vm.Vector3(0.08, 1.30, 0.12), // +Z green
+    _ => vm.Vector3(1.55, 0.60, 0.07), // -Z orange
+  };
+  return base * (1.0 - level * 0.1);
+}
+
+/// The L2 basis of `diffuse_sh.dart`, transcribed so the fixture's projection
+/// lands in the domain the shader evaluates.
+Float64List _shBasis(vm.Vector3 d) => Float64List.fromList([
+  0.282095,
+  0.488603 * d.y,
+  0.488603 * d.z,
+  0.488603 * d.x,
+  1.092548 * d.x * d.y,
+  1.092548 * d.y * d.z,
+  0.315392 * (3.0 * d.z * d.z - 1.0),
+  1.092548 * d.x * d.z,
+  0.546274 * (d.x * d.x - d.y * d.y),
+]);
+
+/// Projects the fixture's base level onto the engine's irradiance-domain
+/// spherical harmonics, so the diffuse ambient carries the same per-face
+/// colors the reflections do.
+List<vm.Vector3> _iblDiffuseSh() {
+  const samples = 16; // per face axis
+  // Lambertian band factors over pi (A_l / pi), the convention the shader's
+  // coefficients already fold in.
+  const bandFactor = <double>[
+    1.0,
+    2.0 / 3.0,
+    2.0 / 3.0,
+    2.0 / 3.0,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+    0.25,
+  ];
+  final sh = [
+    for (var i = 0; i < kDiffuseShCoefficientCount; i++) vm.Vector3.zero(),
+  ];
+  var weightSum = 0.0;
+  for (var face = 0; face < 6; face++) {
+    final radiance = _iblFaceColor(face, 0);
+    for (var y = 0; y < samples; y++) {
+      for (var x = 0; x < samples; x++) {
+        final u = (x + 0.5) / samples, v = (y + 0.5) / samples;
+        final s = 2.0 * u - 1.0, t = 2.0 * v - 1.0;
+        // A cube texel's solid angle, falling off with the cube-to-sphere
+        // stretch; summed over all six faces it integrates to 4 pi.
+        final weight = math.pow(1.0 + s * s + t * t, -1.5).toDouble();
+        weightSum += weight;
+        final basis = _shBasis(radianceCubeFaceDirection(face, u, v));
+        for (var i = 0; i < kDiffuseShCoefficientCount; i++) {
+          sh[i].addScaled(radiance, basis[i] * weight);
+        }
+      }
+    }
+  }
+  final norm = 4.0 * math.pi / weightSum;
+  for (var i = 0; i < kDiffuseShCoefficientCount; i++) {
+    sh[i].scale(norm * bandFactor[i]);
+  }
+  return sh;
+}
+
+/// The pre-baked environment fixture: a KTX2 float16 cubemap whose eight mip
+/// levels are the engine's eight roughness bands, plus the diffuse
+/// coefficients in the file's own key/value metadata.
+///
+/// Built here rather than committed. The smallest face size the radiance
+/// layout accepts is [kMinRadianceCubeSize], so even a solid-color bake is a
+/// few megabytes of binary, and the engine ships no supercompressor to shrink
+/// it. Generating it with the engine's own KTX2 writer keeps the provenance in
+/// one readable place, the way the compressed_texture scene builds its payload.
+///
+/// TODO(ibl-ktx2-zstd): the payload is stored uncompressed, so the loader's
+/// zstd supercompression branch goes unrendered. Emit the levels zstd-framed
+/// once the engine carries a compressor (it ships only the decoder today),
+/// which also shrinks the fixture enough to commit as a file.
+Uint8List _prebakedIblKtx2() {
+  const size = kMinRadianceCubeSize;
+  const vkFormatRgba16Sfloat = 97;
+  final levels = <Ktx2Level>[];
+  for (var level = 0; level < kPrefilterBandCount; level++) {
+    final levelSize = math.max(1, size >> level);
+    final texels = levelSize * levelSize;
+    final payload = Uint8List(texels * 8 * 6);
+    final view = ByteData.sublistView(payload);
+    final alpha = floatToHalfBits(1.0);
+    for (var face = 0; face < 6; face++) {
+      final rgb = _iblFaceColor(face, level);
+      final r = floatToHalfBits(rgb.x);
+      final g = floatToHalfBits(rgb.y);
+      final b = floatToHalfBits(rgb.z);
+      var offset = face * texels * 8;
+      for (var i = 0; i < texels; i++) {
+        view.setUint16(offset, r, Endian.little);
+        view.setUint16(offset + 2, g, Endian.little);
+        view.setUint16(offset + 4, b, Endian.little);
+        view.setUint16(offset + 6, alpha, Endian.little);
+        offset += 8;
+      }
+    }
+    levels.add(Ktx2Level(data: payload));
+  }
+  return writeKtx2(
+    Ktx2Texture(
+      vkFormat: vkFormatRgba16Sfloat,
+      typeSize: 2,
+      pixelWidth: size,
+      pixelHeight: size,
+      faceCount: 6,
+      levels: levels,
+      keyValues: {kDiffuseShKtx2Key: encodeDiffuseShSidecar(_iblDiffuseSh())},
+      levelAlignment: 4,
+    ),
+  );
+}
+
+/// Loads the pre-baked environment once. Call before pumping the prebaked_ibl
+/// scene.
+Future<void> loadPrebakedIbl() async {
+  _prebakedIblEnvironment ??= await EnvironmentMap.fromKtx2Bytes(
+    _prebakedIblKtx2(),
+  );
+}
+
+/// A camera-facing unit quad carrying a UV1 set, the channel a lightmap
+/// samples by default.
+MeshGeometry _lightmapQuad() => MeshGeometry.fromArrays(
+  positions: Float32List.fromList([
+    -0.5, -0.5, 0, //
+    0.5, -0.5, 0,
+    0.5, 0.5, 0,
+    -0.5, 0.5, 0,
+  ]),
+  normals: Float32List.fromList([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+  texCoords: Float32List.fromList([0, 1, 1, 1, 1, 0, 0, 0]),
+  texCoords1: Float32List.fromList([0, 1, 1, 1, 1, 0, 0, 0]),
+  indices: <int>[0, 1, 2, 0, 2, 3],
+);
+
+/// Lightmaps sample raw linear radiance, so no mip chain (which would average
+/// an RGBM alpha into nonsense) and no wrap at the edges.
+const TextureSampling _lightmapSampling = TextureSampling(
+  mipmaps: false,
+  addressMode: gpu.SamplerAddressMode.clampToEdge,
+);
+
+/// A low-dynamic-range bake: a two-axis radiance gradient with a checker in
+/// blue, so a swapped UV axis, the wrong UV set, or a dropped intensity are
+/// all visible at a glance.
+Texture2D _gradientLightmap() {
+  const size = 64;
+  final pixels = Uint8List(size * size * 4);
+  for (var y = 0; y < size; y++) {
+    for (var x = 0; x < size; x++) {
+      final i = (y * size + x) * 4;
+      final u = x / (size - 1), v = y / (size - 1);
+      pixels[i] = (30 + 210 * u).round();
+      pixels[i + 1] = (30 + 210 * (1.0 - v)).round();
+      pixels[i + 2] = ((x >> 3) + (y >> 3)).isEven ? 220 : 50;
+      pixels[i + 3] = 255;
+    }
+  }
+  return Texture2D.fromPixels(
+    pixels,
+    size,
+    size,
+    content: TextureContent.data,
+    sampling: _lightmapSampling,
+  );
+}
+
+/// A high-dynamic-range bake packed as RGBM, a radial hot spot peaking well
+/// above 1.0. Only the decode branch can bring the core back, so a material
+/// that reads it as plain linear radiance renders a dim, flat patch.
+Texture2D _rgbmLightmap() {
+  const size = 64;
+  // The decode the lightmap shader applies is rgb * pow(a, 2.2) * 34.4932.
+  const range = 34.4932;
+  final pixels = Uint8List(size * size * 4);
+  for (var y = 0; y < size; y++) {
+    for (var x = 0; x < size; x++) {
+      final i = (y * size + x) * 4;
+      final dx = x / (size - 1) - 0.5, dy = y / (size - 1) - 0.5;
+      final falloff = math.exp(-24.0 * (dx * dx + dy * dy));
+      final radiance = vm.Vector3(0.16, 0.10, 0.06)
+        ..addScaled(vm.Vector3(3.2, 2.1, 0.9), falloff);
+      final peak = math.max(math.max(radiance.x, radiance.y), radiance.z);
+      // Quantize alpha upward so the reconstructed scale never clips a channel.
+      final alpha = (math.pow(peak / range, 1.0 / 2.2) * 255.0).ceil().clamp(
+        1,
+        255,
+      );
+      final scale = math.pow(alpha / 255.0, 2.2).toDouble() * range;
+      pixels[i] = (radiance.x / scale * 255.0).round().clamp(0, 255);
+      pixels[i + 1] = (radiance.y / scale * 255.0).round().clamp(0, 255);
+      pixels[i + 2] = (radiance.z / scale * 255.0).round().clamp(0, 255);
+      pixels[i + 3] = alpha;
+    }
+  }
+  return Texture2D.fromPixels(
+    pixels,
+    size,
+    size,
+    content: TextureContent.data,
+    sampling: _lightmapSampling,
   );
 }
 
@@ -145,6 +506,165 @@ Node? _skinnedModel;
 /// skinned_animation scene.
 Future<void> loadSmokeModels() async {
   _skinnedModel ??= await Node.fromGlbAsset('assets_src/two_triangles.glb');
+}
+
+/// The skinned and morphed model preloaded by [loadMorphSkinnedModel], the
+/// same model at rest weights beside it as the reference, and an unskinned
+/// copy at the same weights.
+Node? _morphSkinnedModel;
+Node? _morphSkinnedRest;
+Node? _morphUnskinnedModel;
+
+/// Imports the synthetic skinned and morphed GLB and pins its morph weights.
+/// The bytes are built in code (see `synthetic_morph_glb.dart`), so the scene
+/// needs no committed fixture. The clone keeps every weight at zero, so both
+/// copies share one geometry and differ only by the morph blend.
+Future<void> loadMorphSkinnedModel() async {
+  if (_morphSkinnedModel != null) return;
+  final model = await Node.fromGlbBytes(buildMorphSkinnedGlb());
+  final rest = model.clone();
+  rest.meshNodes.first.setMorphWeights(const [0.0, 0.0, 0.0]);
+  final meshNode = model.meshNodes.first;
+  meshNode.setMorphWeights(kMorphSkinnedWeights);
+  final geometry = meshNode.mesh!.primitives.first.geometry;
+  if (geometry is! MorphedSkinnedGeometry || !geometry.usesGpuMorphing) {
+    throw StateError(
+      'morph_skinned expects GPU-morphed skinned geometry, got '
+      '${geometry.runtimeType}',
+    );
+  }
+  final unskinned = await Node.fromGlbBytes(
+    buildMorphSkinnedGlb(skinned: false),
+  );
+  final unskinnedMesh = unskinned.meshNodes.first;
+  unskinnedMesh.setMorphWeights(kMorphSkinnedWeights);
+  final unskinnedGeometry = unskinnedMesh.mesh!.primitives.first.geometry;
+  if (unskinnedGeometry is! MorphedUnskinnedGeometry ||
+      !unskinnedGeometry.usesGpuMorphing) {
+    throw StateError(
+      'morph_skinned expects GPU-morphed unskinned geometry, got '
+      '${unskinnedGeometry.runtimeType}',
+    );
+  }
+  _morphSkinnedRest = rest;
+  _morphSkinnedModel = model;
+  _morphUnskinnedModel = unskinned;
+}
+
+/// The skinned tube whose weights sum to 0.98, for the skinned_weight_sum
+/// scene. Its targets stay at rest, so only the skin deforms it.
+Node? _weightSumModel;
+
+Future<void> loadWeightSumModel() async {
+  _weightSumModel ??= await Node.fromGlbBytes(
+    buildMorphSkinnedGlb(weightSum: 0.98),
+  );
+}
+
+/// A 64x64 PNG, a one-texel black and white checkerboard, uploaded through
+/// the encoded-image path by [loadMipChecker]. Every level above the base
+/// averages to one flat gray, so a minified sample shows which light the
+/// chain was built in.
+const String _kMipCheckerPng =
+    'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAb0lEQVR42u3SsQ0AMBCEsNt/abJH3hU1'
+    'kle1ravd5fmqEUAAAQQQQAABBBBAAAEEEEAAAQQQQAABBBBAAAEEEEAAAQQQQAABBBBAAAEEEEAAAQQQ'
+    'QAABBBBAAAEEEEAAAQQQQAABBBBAAAEEEPBBH0+m2kofJeShAAAAAElFTkSuQmCC';
+
+Texture2D? _mipChecker;
+
+/// Decodes and uploads the checkerboard once, on whatever path the backend
+/// has for encoded images. Call before pumping the texture_mips scene.
+Future<void> loadMipChecker() async {
+  _mipChecker ??= await Texture2D.fromEncodedBytes(
+    base64Decode(_kMipCheckerPng),
+  );
+}
+
+/// The Draco-compressed KTX2-textured quads preloaded by [loadBasisuTextures].
+Node? _basisuQuads;
+
+/// The texture the build hook cooked to ETC1S.
+TextureSource? _etc1sCooked;
+
+/// Loads the basisu_textures scene's quads and cooked texture once.
+Future<void> loadBasisuTextures() async {
+  _basisuQuads ??= await Node.fromGlbAsset('assets/basisu_quads_draco.glb');
+  _etc1sCooked ??= await loadTexture('assets/etc1s_cooked.png');
+}
+
+/// The ETC1S KTX2 fixtures, by asset name.
+final Map<String, Uint8List> _etc1sFixtures = {};
+
+/// Loads the ETC1S fixtures once. Call before [buildEtc1sUploadScene].
+Future<void> loadEtc1sFixtures() async {
+  for (final name in ['etc1s_srgb_mips_64', 'etc1s_features_rgba_64']) {
+    if (_etc1sFixtures.containsKey(name)) continue;
+    final data = await rootBundle.load('assets/$name.ktx2');
+    _etc1sFixtures[name] = data.buffer.asUint8List(
+      data.offsetInBytes,
+      data.lengthInBytes,
+    );
+  }
+}
+
+/// One unlit quad showing fixture [name]'s base level uploaded as [upload],
+/// sampled nearest, or null when the device cannot sample that format.
+({Scene scene, Camera camera})? buildEtc1sUploadScene(
+  String name,
+  StandardKtx2Upload upload,
+) {
+  // Offer only the requested format's family, so the loader picks it.
+  final family = switch (upload) {
+    StandardKtx2Upload.etc2Rgb ||
+    StandardKtx2Upload.etc2Rgba => gpu_shim.TextureCompressionFamily.etc2,
+    StandardKtx2Upload.bc1 ||
+    StandardKtx2Upload.bc3 => gpu_shim.TextureCompressionFamily.bc,
+    _ => null,
+  };
+  if (family != null &&
+      !gpu_shim.gpuContext.supportsTextureCompression(family)) {
+    return null;
+  }
+  final CompressionSupport support = [?family];
+  final decoded = decodeStandardKtx2ForUpload(
+    (bytes: _etc1sFixtures[name]!, content: TextureContent.color),
+    mips: false,
+    support: support,
+  );
+  if (decoded.error != null || decoded.upload != upload) {
+    throw StateError(
+      '$name decoded to ${decoded.upload} (${decoded.error}), not $upload',
+    );
+  }
+  final texture = uploadStandardKtx2(decoded);
+  final material = UnlitMaterial()
+    ..baseColorTexture = GpuTextureSource(
+      texture,
+      sampler: gpu.SamplerOptions(
+        minFilter: gpu.MinMagFilter.nearest,
+        magFilter: gpu.MinMagFilter.nearest,
+        mipFilter: gpu.MipFilter.nearest,
+        widthAddressMode: gpu.SamplerAddressMode.clampToEdge,
+        heightAddressMode: gpu.SamplerAddressMode.clampToEdge,
+      ),
+    )
+    // Unmirror u, so frames read like the source image.
+    ..baseColorTextureTransform = TextureTransform(
+      offset: vm.Vector2(1, 0),
+      scale: vm.Vector2(-1, 1),
+    );
+  final scene = Scene();
+  scene.add(
+    Node(mesh: Mesh(PlaneGeometry(width: 1.8, depth: 1.8), material))
+      ..localTransform = vm.Matrix4.rotationX(math.pi / 2),
+  );
+  return (
+    scene: scene,
+    camera: PerspectiveCamera(
+      position: vm.Vector3(0, 0, 2.2),
+      target: vm.Vector3.zero(),
+    ),
+  );
 }
 
 /// A flat NxN grid in the XZ plane carrying a per-vertex `phase` custom
@@ -183,15 +703,1122 @@ MeshGeometry _phaseGrid() {
     ..setCustomAttribute('phase', phase, components: 1);
 }
 
+/// Outlines depth and normal edges from the engine's geometry buffers.
+class _ViewEdgesPass extends CustomRenderPass {
+  @override
+  String get name => 'view_edges';
+
+  @override
+  RenderStage get stage => RenderStage.afterScene;
+
+  @override
+  Set<RenderInput> get inputs => const {RenderInput.normals};
+
+  @override
+  void execute(RenderPassContext context) {
+    final depth = context.sceneDepthLinear;
+    if (depth == null) return;
+    context.applyShader(
+      _rawPairLibrary!['ViewEdgesFragment']!,
+      textures: {'input_depth': depth},
+      samplers: {
+        'input_depth': gpu.SamplerOptions(
+          minFilter: gpu.MinMagFilter.nearest,
+          magFilter: gpu.MinMagFilter.nearest,
+        ),
+      },
+      uniforms: {'PostCameraInfo': context.cameraInfo},
+      frameInfo: true,
+    );
+  }
+}
+
+class _NormalsProbePass extends CustomRenderPass {
+  @override
+  String get name => 'normals_probe';
+
+  @override
+  RenderStage get stage => RenderStage.afterScene;
+
+  @override
+  Set<RenderInput> get inputs => const {RenderInput.normals};
+
+  @override
+  void execute(RenderPassContext context) {}
+}
+
+/// A square of half-width [half] facing the camera at depth [z], colored by
+/// [corners] (one RGBA per corner). Both windings are indexed so culling
+/// never hides it.
+Node _depthBiasQuad(
+  Geometry geometry,
+  double half,
+  double z,
+  UnlitMaterial material, {
+  List<List<double>> corners = const [
+    [1, 1, 1, 1],
+    [1, 1, 1, 1],
+    [1, 1, 1, 1],
+    [1, 1, 1, 1],
+  ],
+}) {
+  const positions = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+  final vertices = Float32List(4 * 18);
+  for (var i = 0; i < 4; i++) {
+    final (x, y) = positions[i];
+    vertices.setAll(i * 18, [
+      x * half, y * half, 0, 0, 0, -1, //
+      (x + 1) / 2, (y + 1) / 2, 0, 0, ...corners[i], 0, 0, 0, 0,
+    ]);
+  }
+  geometry.uploadVertexData(
+    vertices,
+    4,
+    Uint16List.fromList([0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]),
+  );
+  return Node(mesh: Mesh(geometry, material))
+    ..localTransform = vm.Matrix4.translation(vm.Vector3(0, 0, z));
+}
+
+UnlitMaterial _depthBiasMaterial(vm.Vector4 color, {double depthBias = 0}) =>
+    UnlitMaterial()
+      ..baseColorFactor = color
+      ..alphaMode = color.w < 1 ? AlphaMode.blend : AlphaMode.opaque
+      ..doubleSided = true
+      ..depthBias = depthBias;
+
 /// The smoke scene set. Mostly procedural for determinism; the final scenes
 /// exercise a custom `.fmat` material compiled by the build hook.
+/// A cube of half extent [half] in the packed format `packed_vertex.vert`
+/// reads: float positions in one stream and, in another, one code per vertex,
+/// the face index plus eight times [palette].
+UnskinnedGeometry _packedBox(double half, int palette) {
+  final positions = Float32List(24 * 3);
+  final codes = Float32List(24);
+  final indices = Uint16List(36);
+  var v = 0;
+  var i = 0;
+  for (final axis in [0, 1, 2]) {
+    for (final sign in [1.0, -1.0]) {
+      final u = (axis + 1) % 3;
+      final w = (axis + 2) % 3;
+      final face = axis * 2 + (sign > 0 ? 0 : 1);
+      final first = v;
+      for (final (a, b) in [
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, 1.0),
+      ]) {
+        final p = [0.0, 0.0, 0.0]
+          ..[axis] = sign * half
+          ..[u] = a * half
+          ..[w] = b * half;
+        positions.setAll(v * 3, p);
+        codes[v++] = (face + palette * 8).toDouble();
+      }
+      // Counter-clockwise seen from outside along the face normal.
+      for (final corner in sign < 0 ? [0, 2, 1, 0, 3, 2] : [0, 1, 2, 0, 2, 3]) {
+        indices[i++] = first + corner;
+      }
+    }
+  }
+  return UnskinnedGeometry()
+    ..setVertexLayout(
+      const VertexLayoutDescriptor(
+        buffers: [
+          VertexBufferDescriptor(
+            strideInBytes: 12,
+            attributes: [
+              VertexAttributeDescriptor(
+                name: 'position',
+                format: gpu.VertexFormat.float32x3,
+              ),
+            ],
+          ),
+          VertexBufferDescriptor(
+            strideInBytes: 4,
+            attributes: [
+              VertexAttributeDescriptor(
+                name: 'packed_face',
+                format: gpu.VertexFormat.float32,
+              ),
+            ],
+          ),
+          // The engine's 80-byte instance record: the model transform columns
+          // and the instance color.
+          VertexBufferDescriptor(
+            strideInBytes: 80,
+            stepMode: gpu.VertexStepMode.instance,
+            attributes: [
+              VertexAttributeDescriptor(
+                name: 'model_transform_0',
+                format: gpu.VertexFormat.float32x4,
+              ),
+              VertexAttributeDescriptor(
+                name: 'model_transform_1',
+                format: gpu.VertexFormat.float32x4,
+                offsetInBytes: 16,
+              ),
+              VertexAttributeDescriptor(
+                name: 'model_transform_2',
+                format: gpu.VertexFormat.float32x4,
+                offsetInBytes: 32,
+              ),
+              VertexAttributeDescriptor(
+                name: 'model_transform_3',
+                format: gpu.VertexFormat.float32x4,
+                offsetInBytes: 48,
+              ),
+              VertexAttributeDescriptor(
+                name: 'instance_color',
+                format: gpu.VertexFormat.float32x4,
+                offsetInBytes: 64,
+              ),
+            ],
+          ),
+        ],
+      ),
+    )
+    ..uploadVertexStreams([positions, codes], 24, indices: indices)
+    ..setLocalBounds(
+      vm.Aabb3.minMax(vm.Vector3.all(-half), vm.Vector3.all(half)),
+      vm.Sphere.centerRadius(vm.Vector3.zero(), half * math.sqrt(3)),
+    );
+}
+
+/// The two eyes of a headset-like pair around [head], as camera nodes the way
+/// an XR rig places them: 64 mm apart along the head's right axis, each lens
+/// wider away from the nose (50 degrees out, 40 degrees in, 64 degrees up and
+/// down). The head node's transform is the inverse of the head camera's view
+/// matrix, so the eyes inherit its orientation exactly.
+({Camera left, Camera right}) _stereoEyes(Camera head) {
+  const ipd = 0.064;
+  const outer = 50 * vm.degrees2Radians;
+  const inner = 40 * vm.degrees2Radians;
+  // Tall enough that a half-width capture shows the lens unsquashed: the
+  // frustum's width over its height is one half, like the viewport's.
+  const vertical = 63.8 * vm.degrees2Radians;
+  final headTransform = vm.Matrix4.inverted(head.getViewMatrix());
+  Camera eye(double x, double left, double right) {
+    final node = Node()
+      ..localTransform =
+          headTransform * vm.Matrix4.translation(vm.Vector3(x, 0, 0));
+    node.addComponent(
+      CameraComponent(
+        projection: OffAxisProjection.fromAngles(
+          left: left,
+          right: right,
+          down: -vertical,
+          up: vertical,
+          near: 0.1,
+          far: 100.0,
+        ),
+      ),
+    );
+    return node.getComponent<CameraComponent>()!.toCamera();
+  }
+
+  return (
+    left: eye(-ipd / 2, -outer, inner),
+    right: eye(ipd / 2, -inner, outer),
+  );
+}
+
+const Rect _leftHalf = Rect.fromLTWH(0, 0, 0.5, 1);
+const Rect _rightHalf = Rect.fromLTWH(0.5, 0, 0.5, 1);
+
+/// A ground plane, two blocks, and a shadow-casting sun, lit so both eyes see
+/// shadow edges and a horizon.
+({Scene scene, Camera camera}) _stereoScene() {
+  final scene = Scene()..antiAliasingMode = AntiAliasingMode.none;
+  // Lit from behind the camera's left so the pole and block throw their
+  // shadows toward the viewer, across the plane both eyes see.
+  scene.add(
+    _directionalLightNode(
+      vm.Vector3(0.55, -1.0, 0.3),
+      DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
+    ),
+  );
+  final material = PhysicallyBasedMaterial()
+    ..baseColorFactor = vm.Vector4(0.75, 0.74, 0.70, 1.0)
+    ..metallicFactor = 0.0
+    ..roughnessFactor = 0.9
+    ..vertexColorWeight = 0.0;
+  scene.add(Node(mesh: Mesh(PlaneGeometry(width: 4.0, depth: 3.2), material)));
+  scene.add(
+    Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.16, 2.2, 0.16)), material))
+      ..localTransform = vm.Matrix4.translation(vm.Vector3(-0.5, 1.1, 0.2)),
+  );
+  scene.add(
+    Node(
+      mesh: Mesh(
+        CuboidGeometry(vm.Vector3(1.1, 0.12, 0.8)),
+        PhysicallyBasedMaterial()
+          ..baseColorFactor = vm.Vector4(0.85, 0.30, 0.20, 1.0)
+          ..roughnessFactor = 0.5
+          ..vertexColorWeight = 0.0,
+      ),
+    )..localTransform = vm.Matrix4.translation(vm.Vector3(0.7, 0.1, -0.4)),
+  );
+  return (scene: scene, camera: _shadowCamera());
+}
+
+// The texture an external-target scene renders into, kept across frames the
+// way a runtime keeps its swapchain.
+gpu.Texture? _externalPairTexture;
+
+// Renders [views] into one caller-owned texture the size of the capture and
+// draws it onto the canvas, the way an XR runtime consumes a frame.
+void _paintThroughExternalTarget(
+  Scene scene,
+  Canvas canvas,
+  Size size,
+  List<RenderView> Function(ExternalRenderTarget target) views,
+) {
+  final dpr =
+      ui.PlatformDispatcher.instance.implicitView?.devicePixelRatio ?? 1.0;
+  final width = (size.width * dpr).round();
+  final height = (size.height * dpr).round();
+  var texture = _externalPairTexture;
+  if (texture == null || texture.width != width || texture.height != height) {
+    texture = _externalPairTexture = gpu_shim.gpuContext.createTexture(
+      gpu_shim.StorageMode.devicePrivate,
+      width,
+      height,
+      enableRenderTargetUsage: true,
+      enableShaderReadUsage: true,
+    );
+  }
+  final target = ExternalRenderTarget.texture(texture);
+  scene.renderViewsToTargets([RenderViewGroup(views(target))], pixelRatio: dpr);
+  canvas.drawImageRect(
+    texture.asImage(),
+    Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    Offset.zero & size,
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+}
+
+/// The stereo scene with its two eyes, for the external-target comparison
+/// test.
+({Scene scene, Camera left, Camera right}) buildStereoPairScene() {
+  final built = _stereoScene();
+  final eyes = _stereoEyes(built.camera);
+  return (scene: built.scene, left: eyes.left, right: eyes.right);
+}
+
 final List<SmokeScene> kSmokeScenes = <SmokeScene>[
+  // Two off-axis eyes in one view group, rendered into one caller-owned
+  // texture the way an XR runtime takes a frame, so the frame culls once,
+  // renders the shadows once, and copies each eye into its half. The canvas
+  // and solo-eye paths are compared against this in the smoke test.
+  SmokeScene(
+    'stereo_pair',
+    _stereoScene,
+    fullCoverage: true,
+    paint: (scene, head, canvas, size) {
+      final eyes = _stereoEyes(head);
+      _paintThroughExternalTarget(
+        scene,
+        canvas,
+        size,
+        (target) => [
+          RenderView(
+            camera: eyes.left,
+            externalTarget: target,
+            viewport: _leftHalf,
+          ),
+          RenderView(
+            camera: eyes.right,
+            externalTarget: target,
+            viewport: _rightHalf,
+          ),
+        ],
+      );
+    },
+  ),
   // Diffuse-ish PBR under the default studio IBL.
   SmokeScene('pbr_cuboid', () {
     final scene = Scene();
     scene.add(_cuboid(vm.Vector4(0.85, 0.30, 0.20, 1.0), 0.1, 0.5));
     return (scene: scene, camera: _camera());
   }),
+  // Exercises the full-layout camera depth prepass requested by a custom
+  // normals consumer. The matching plain meshes collapse into one synthetic
+  // instanced draw.
+  SmokeScene('depth_post', () {
+    final scene = Scene();
+    scene.depthOfField
+      ..enabled = true
+      ..focusDistance = 5.0
+      ..fStop = 5.6
+      ..quality = DepthOfFieldQuality.low;
+    scene.addRenderPass(_NormalsProbePass());
+    final geometry = CuboidGeometry(vm.Vector3(0.65, 0.65, 0.65));
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.25, 0.65, 0.90, 1.0)
+      ..metallicFactor = 0.1
+      ..roughnessFactor = 0.5
+      ..vertexColorWeight = 0.0;
+    for (var i = -1; i <= 1; i++) {
+      scene.add(
+        Node(mesh: Mesh(geometry, material))
+          ..localTransform = vm.Matrix4.translation(
+            vm.Vector3(i * 0.85, i.abs() * -0.25, i * -0.2),
+          ),
+      );
+    }
+    return (scene: scene, camera: _camera());
+  }),
+  // AO over broad surfaces with contact continuing through both horizontal
+  // edges. This catches screen-axis bands and viewport-edge discontinuities.
+  SmokeScene('ambient_occlusion_edge', () {
+    final scene = Scene();
+    _configureAmbientOcclusion(scene);
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.78, 0.76, 0.72, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 8.0, depth: 2.4), material))
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(0, 0, -1.0)) *
+            vm.Matrix4.rotationX(math.pi * 0.5),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(8.0, 0.35, 0.35)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0, -0.72, -0.82)),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0, 4.0),
+        target: vm.Vector3(0, 0, -1.0),
+      ),
+    );
+  }),
+  // The ground-truth occlusion method with the visibility bitmask and
+  // multi-bounce enabled. Exercises the horizon-slice shader, the uint
+  // bitfield path (including the manual popcount on GLES/WebGL2), and the
+  // albedo-tinted bounce in the material shader. A thin bar over a plane
+  // checks the constant-thickness occluder model.
+  SmokeScene('ambient_occlusion_gtao', () {
+    final scene = Scene();
+    _configureAmbientOcclusion(scene);
+    scene.ambientOcclusion
+      ..method = AmbientOcclusionMethod.groundTruth
+      ..radius = 0.6
+      ..intensity = 1.5
+      ..sliceCount = 3
+      ..stepsPerSlice = 6
+      ..visibilityBitmask = true
+      ..thickness = 0.35
+      ..multiBounce = 1.0;
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.72, 0.5, 0.34, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 8.0, depth: 2.4), material))
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(0, 0, -1.0)) *
+            vm.Matrix4.rotationX(math.pi * 0.5),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(3.0, 0.12, 0.12)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0, -0.6, -0.9)),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.8, 0.8, 0.8)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(-1.6, -0.5, -1.1)),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0.4, 4.0),
+        target: vm.Vector3(0, -0.2, -1.0),
+      ),
+    );
+  }),
+  // Screen-space indirect light: a sunlit red wall beside a white floor and
+  // cuboid. The bitmask gather must bleed red bounce onto the floor and the
+  // cuboid's wall-facing side. Guards the fp16 chain, the sector-delta
+  // radiance credit, and the material composite across backends.
+  SmokeScene('ssgi', () {
+    final scene = Scene();
+    scene.environmentIntensity = 0.15;
+    scene.ambientOcclusion
+      ..enabled = true
+      ..method = AmbientOcclusionMethod.groundTruth
+      ..radius = 1.4
+      ..intensity = 1.0
+      ..sliceCount = 3
+      ..stepsPerSlice = 6
+      ..visibilityBitmask = true
+      ..thickness = 0.4
+      ..indirectLight = 8.0
+      ..halfResolution = false
+      ..depthMipChain = true;
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.85, -0.7, 0.25),
+        DirectionalLight(intensity: 3.0),
+      ),
+    );
+    final white = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.85, 0.85, 0.85, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    final red = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.9, 0.05, 0.03, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(Node(mesh: Mesh(PlaneGeometry(width: 2.8, depth: 2.2), white)));
+    // The red wall stands on the -x side, its sunlit face toward the floor.
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.2, 1.6, 2.2)), red))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(-1.4, 0.8, 0)),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.7, 0.9, 0.7)), white))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(-0.3, 0.45, 0.2)),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(2.4, 2.3, 3.8),
+        target: vm.Vector3(-0.45, 0.35, 0),
+      ),
+    );
+  }),
+  // Rect area lights via linearly transformed cosines: a warm wide panel and
+  // a cool tall panel over a glossy plane. Guards the LTC atlas tiles, the
+  // edge integration, and the stretched panel reflections across backends.
+  // The world-space irradiance field, in the rig that makes bounce light
+  // unmistakable: a small white room with an emissive red wall on one side
+  // and an emissive green wall on the other, a white occluder between them,
+  // and a dim key light so the room reads. Every colored texel on the white
+  // floor and ceiling arrived through the probe field.
+  //
+  // The room is deliberately small relative to the probe spacing. Screen-space
+  // injection only reaches the eight probes of the cell a surface sits in, so
+  // a wall lights the probes within about a cell of it and spreads outward one
+  // cell per frame through the scene-color feedback. That near-field reach is
+  // what this scene measures; a bake is what fills a large room's interior.
+  //
+  // The walls are solids thicker than a probe spacing, per the field's content
+  // rule.
+  SmokeScene(
+    'irradiance_field',
+    () {
+      final scene = Scene();
+      // Nearly no environment light, so the colored term is the field's.
+      scene.environmentIntensity = 0.02;
+      scene.exposure = 1.3;
+      scene.globalIllumination
+        ..enabled = true
+        ..volumeMode = IrradianceVolumeMode.fitScene
+        ..resolution = vm.Vector3(10, 6, 10)
+        ..intensity = 1.0
+        ..hysteresis = 0.85
+        ..visibility = 0.5
+        ..injectionResolution = IrradianceInjectionResolution.quarter;
+      scene.add(
+        _directionalLightNode(
+          vm.Vector3(0.1, -0.85, -0.5),
+          DirectionalLight(intensity: 1.6),
+        ),
+      );
+      PhysicallyBasedMaterial matte(
+        double r,
+        double g,
+        double b, {
+        vm.Vector4? emissive,
+      }) => PhysicallyBasedMaterial()
+        ..baseColorFactor = vm.Vector4(r, g, b, 1.0)
+        ..emissiveFactor = emissive ?? vm.Vector4.zero()
+        ..metallicFactor = 0.0
+        ..roughnessFactor = 0.95
+        ..vertexColorWeight = 0.0;
+      final white = matte(0.85, 0.85, 0.85);
+      void box(vm.Vector3 size, vm.Vector3 at, PhysicallyBasedMaterial m) {
+        scene.add(
+          Node(mesh: Mesh(CuboidGeometry(size), m))
+            ..localTransform = vm.Matrix4.translation(at),
+        );
+      }
+
+      // The back wall spans the full outer width and the side walls stop at
+      // its front face, so the walls abut rather than overlap. Overlapping
+      // corners would put two tops in one plane, which flicker (z-fighting)
+      // and resolve differently from one depth setup to the next.
+      box(vm.Vector3(3.4, 0.3, 3.4), vm.Vector3(0, -0.15, 0), white);
+      box(vm.Vector3(3.6, 2.0, 0.3), vm.Vector3(0, 1.0, -1.65), white);
+      box(
+        vm.Vector3(0.3, 2.0, 3.2),
+        vm.Vector3(-1.65, 1.0, 0.1),
+        matte(0.02, 0.02, 0.02, emissive: vm.Vector4(14.0, 0.45, 0.3, 1.0)),
+      );
+      box(
+        vm.Vector3(0.3, 2.0, 3.2),
+        vm.Vector3(1.65, 1.0, 0.1),
+        matte(0.02, 0.02, 0.02, emissive: vm.Vector4(0.15, 4.0, 0.28, 1.0)),
+      );
+      box(vm.Vector3(0.7, 1.1, 1.1), vm.Vector3(0, 0.55, -0.2), white);
+      return (
+        scene: scene,
+        camera: PerspectiveCamera(
+          position: vm.Vector3(0, 2.4, 4.9),
+          target: vm.Vector3(0, 0.35, 0),
+        ),
+      );
+    },
+    // The field converges over frames, and its first frame has no scene-color
+    // history to scatter from.
+    warmupFrames: 45,
+  ),
+  SmokeScene(
+    'taa',
+    () {
+      final scene = Scene();
+      scene.antiAliasingMode = AntiAliasingMode.taa;
+      scene.temporalAntiAliasing
+        ..sharpness = 0.4
+        ..jitterScale = 1.0;
+      scene.environmentIntensity = 0.4;
+      final sphere = SphereGeometry(radius: 1.0);
+      final shiny = PhysicallyBasedMaterial()
+        ..baseColorFactor = vm.Vector4(0.9, 0.2, 0.2, 1.0)
+        ..metallicFactor = 0.9
+        ..roughnessFactor = 0.1;
+      scene.add(Node(mesh: Mesh(sphere, shiny)));
+      scene.add(
+        _directionalLightNode(
+          vm.Vector3(-0.4, -0.9, -0.3),
+          DirectionalLight(intensity: 3.0),
+        ),
+      );
+      return (
+        scene: scene,
+        camera: PerspectiveCamera(
+          position: vm.Vector3(0, 1.2, 2.8),
+          target: vm.Vector3(0, 0, 0),
+        ),
+      );
+    },
+    warmupFrames: 16,
+    fullCoverage: true,
+  ),
+  SmokeScene('area_light', () {
+    final scene = Scene();
+    scene.environmentIntensity = 0.05;
+    // Aims a node's local +Z (the panel emission axis) at [target].
+    vm.Matrix4 aim(vm.Vector3 position, vm.Vector3 target) {
+      final forward = (target - position).normalized();
+      final right = vm.Vector3(0, 1, 0).cross(forward)..normalize();
+      final up = forward.cross(right).normalized();
+      return vm.Matrix4.columns(
+        vm.Vector4(right.x, right.y, right.z, 0),
+        vm.Vector4(up.x, up.y, up.z, 0),
+        vm.Vector4(forward.x, forward.y, forward.z, 0),
+        vm.Vector4(position.x, position.y, position.z, 1),
+      );
+    }
+
+    final floor = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.08, 0.08, 0.09, 1.0)
+      ..metallicFactor = 0.3
+      ..roughnessFactor = 0.2
+      ..vertexColorWeight = 0.0;
+    scene.add(Node(mesh: Mesh(PlaneGeometry(width: 4.4, depth: 3.4), floor)));
+    final subject = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.8, 0.78, 0.75, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.4
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.7, 0.9, 0.7)), subject))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0, 0.45, 0)),
+    );
+    scene.add(
+      Node()
+        ..addComponent(
+          RectAreaLightComponent(
+            RectAreaLight(
+              color: vm.Vector3(1.0, 0.7, 0.4),
+              intensity: 8.0,
+              width: 1.6,
+              height: 1.0,
+            ),
+          ),
+        )
+        ..localTransform = aim(
+          vm.Vector3(-1.4, 1.3, 1.0),
+          vm.Vector3(0, 0.45, 0),
+        ),
+    );
+    scene.add(
+      Node()
+        ..addComponent(
+          RectAreaLightComponent(
+            RectAreaLight(
+              color: vm.Vector3(0.35, 0.55, 1.0),
+              intensity: 6.0,
+              width: 0.4,
+              height: 1.8,
+            ),
+          ),
+        )
+        ..localTransform = aim(
+          vm.Vector3(1.5, 1.1, -0.6),
+          vm.Vector3(0, 0.45, 0),
+        ),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 1.6, 3.6),
+        target: vm.Vector3(0, 0.4, 0),
+      ),
+    );
+  }),
+  // Percentage-closer soft shadows plus screen-space contact shadows. The
+  // tall pillar's shadow must sharpen at its base and widen with distance
+  // (the PCSS blocker search), and the floating slab must catch a soft
+  // screen-space contact patch beneath its near edge. Guards the blocker
+  // search, the penumbra scaling, and the contact march across backends.
+  SmokeScene('soft_shadows', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.55, -1.0, -0.3),
+        DirectionalLight(
+          castsShadow: true,
+          shadowMaxDistance: 20.0,
+          shadowFilter: DirectionalShadowFilter.pcss,
+          angularRadius: 0.025,
+          shadowSoftness: 0.28,
+          contactShadows: true,
+          contactShadowDistance: 0.6,
+        ),
+      ),
+    );
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.75, 0.74, 0.70, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 4.0, depth: 3.2), material)),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.16, 2.2, 0.16)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(-0.5, 1.1, 0.2)),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(1.1, 0.12, 0.8)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0.7, 0.1, -0.4)),
+    );
+    // Framed farther back than _shadowCamera: the plane here is wider, and
+    // the narrow Android capture (412x512) otherwise crops the corners onto
+    // it, tripping the corners-clear sanity check.
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(3.3, 3.1, 3.8),
+        target: vm.Vector3(0, 0.2, 0),
+      ),
+    );
+  }),
+  // Punctual shadows: a shadow-casting point light between two blockers and a
+  // shadow-casting spot raking the same plane, with no directional light so
+  // the shadow atlas holds only punctual tiles. Guards the spot's perspective
+  // tile and the point light's six quadrant-packed cube faces (dominant-axis
+  // face selection, analytic depth reconstruction) across backends.
+  SmokeScene('punctual_shadows', () {
+    final scene = Scene();
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.75, 0.74, 0.70, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 4.0, depth: 3.2), material)),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.16, 1.4, 0.16)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(-0.7, 0.7, 0.2)),
+    );
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.9, 0.12, 0.7)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0.7, 0.45, -0.3)),
+    );
+    scene.add(
+      Node()
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0.1, 1.2, 0.1))
+        ..addComponent(
+          PointLightComponent(
+            PointLight(
+              intensity: 4.0,
+              range: 9.0,
+              castsShadow: true,
+              shadowMapResolution: 256,
+            ),
+          ),
+        ),
+    );
+    scene.add(
+      Node()
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(1.6, 2.2, 1.4))
+        ..addComponent(
+          SpotLightComponent(
+            SpotLight(
+              intensity: 8.0,
+              range: 12.0,
+              direction: vm.Vector3(-0.55, -1.0, -0.6),
+              outerConeAngle: 0.7,
+              castsShadow: true,
+              shadowMapResolution: 512,
+            ),
+          ),
+        ),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(3.3, 3.1, 3.8),
+        target: vm.Vector3(0, 0.2, 0),
+      ),
+    );
+  }),
+  // Mixed shadow sizes in one atlas: 2048 cascades, a soft 512 spot, a sharp
+  // 1024 spot, and a 256 point light. Four 2048 cascades plus a spot tile in
+  // one row would pass 8192, so this guards the 2D packing and each light's
+  // own tile, bias, and softness on every backend.
+  SmokeScene('shadow_atlas_packing', () {
+    final scene = Scene();
+    scene.environmentIntensity = 0.15;
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.75, 0.74, 0.70, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 6.0, depth: 4.0), material)),
+    );
+    for (final x in [-1.3, 1.3]) {
+      scene.add(
+        Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.5, 0.5, 0.5)), material))
+          ..localTransform = vm.Matrix4.translation(vm.Vector3(x, 0.25, 0.0)),
+      );
+    }
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.14, 0.7, 0.14)), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0.0, 0.35, 0.6)),
+    );
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.5, -1.0, 0.35),
+        DirectionalLight(
+          intensity: 0.5,
+          castsShadow: true,
+          shadowMapResolution: 2048,
+        ),
+      ),
+    );
+    Node spot(vm.Vector3 position, vm.Vector3 direction, SpotLight light) =>
+        Node()
+          ..localTransform = vm.Matrix4.translation(position)
+          ..addComponent(SpotLightComponent(light..direction = direction));
+    scene.add(
+      spot(
+        vm.Vector3(-3.0, 2.2, 0.3),
+        vm.Vector3(0.75, -1.0, -0.1),
+        SpotLight(
+          intensity: 10.0,
+          range: 12.0,
+          outerConeAngle: 0.6,
+          castsShadow: true,
+          shadowMapResolution: 512,
+          shadowSoftness: 3.0,
+        ),
+      ),
+    );
+    scene.add(
+      spot(
+        vm.Vector3(3.0, 2.2, -0.3),
+        vm.Vector3(-0.75, -1.0, 0.1),
+        SpotLight(
+          intensity: 10.0,
+          range: 12.0,
+          outerConeAngle: 0.6,
+          castsShadow: true,
+          shadowMapResolution: 1024,
+          shadowSoftness: 0.5,
+        ),
+      ),
+    );
+    scene.add(
+      Node()
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0.0, 0.9, 1.3))
+        ..addComponent(
+          PointLightComponent(
+            PointLight(
+              intensity: 3.0,
+              range: 6.0,
+              castsShadow: true,
+              shadowMapResolution: 256,
+            ),
+          ),
+        ),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0.0, 4.0, 5.0),
+        target: vm.Vector3(0, 0.2, 0),
+      ),
+    );
+  }),
+  // SMAA 1x over thin rotated bars, the classic aliasing torture test. The
+  // edges must resolve smooth (not stair-stepped like none, not smeared
+  // like fxaa). Guards the three-pass chain and the area/search texture
+  // load across backends.
+  SmokeScene('smaa', () {
+    final scene = Scene();
+    scene.antiAliasingMode = AntiAliasingMode.smaa;
+    final dark = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.05, 0.05, 0.07, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.8
+      ..vertexColorWeight = 0.0;
+    final bright = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.92, 0.92, 0.9, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(Node(mesh: Mesh(PlaneGeometry(width: 3.4, depth: 2.8), bright)));
+    for (var i = 0; i < 5; i++) {
+      scene.add(
+        Node(mesh: Mesh(CuboidGeometry(vm.Vector3(1.6, 0.03, 0.05)), dark))
+          ..localTransform =
+              vm.Matrix4.translation(vm.Vector3(0, 0.25 + i * 0.24, 0)) *
+              vm.Matrix4.rotationY(0.35) *
+              vm.Matrix4.rotationZ(0.04 + i * 0.05),
+      );
+    }
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0.5, 1.3, 4.0),
+        target: vm.Vector3(0, 0.7, 0),
+      ),
+    );
+  }),
+  // A reflection probe inside a three-walled colored room: the glossy
+  // centerpiece must mirror the correct wall color on each face (the
+  // parallax-corrected box projection), not the studio environment.
+  // Guards the scene capture, the prefilter of the captured cube, and the
+  // probe cross-fade across backends.
+  SmokeScene('reflection_probe', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.3, -1.0, -0.4),
+        DirectionalLight(intensity: 2.0),
+      ),
+    );
+    PhysicallyBasedMaterial wall(double r, double g, double b) =>
+        PhysicallyBasedMaterial()
+          ..baseColorFactor = vm.Vector4(r, g, b, 1.0)
+          ..metallicFactor = 0.0
+          ..roughnessFactor = 0.9
+          ..vertexColorWeight = 0.0;
+    // Floor and three walls (left red, right blue, back green).
+    scene.add(
+      Node(
+        mesh: Mesh(PlaneGeometry(width: 4.0, depth: 4.0), wall(0.7, 0.7, 0.7)),
+      ),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          CuboidGeometry(vm.Vector3(0.1, 2.4, 4.0)),
+          wall(0.8, 0.05, 0.05),
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(-2.0, 1.2, 0)),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          CuboidGeometry(vm.Vector3(0.1, 2.4, 4.0)),
+          wall(0.05, 0.05, 0.8),
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(2.0, 1.2, 0)),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          CuboidGeometry(vm.Vector3(4.0, 2.4, 0.1)),
+          wall(0.05, 0.7, 0.05),
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(0, 1.2, -2.0)),
+    );
+    // The glossy centerpiece reflecting the room through the probe.
+    final mirror = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.95, 0.95, 0.95, 1.0)
+      ..metallicFactor = 1.0
+      ..roughnessFactor = 0.08
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(SphereGeometry(radius: 0.55), mirror))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0, 0.8, 0.3)),
+    );
+    // The influence box stretches to include the exterior camera so the
+    // probe fully applies; the parallax projection stays close enough to
+    // the room that each wall color lands on the correct sphere face.
+    scene.add(
+      Node()
+        ..addComponent(
+          ReflectionProbeComponent(
+            extents: vm.Vector3(2.5, 2.0, 4.6),
+            blendDistance: 2.0,
+          ),
+        )
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0, 1.2, 1.5)),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0.5, 2.0, 6.0),
+        target: vm.Vector3(0, 1.0, 0),
+      ),
+    );
+  }),
+  // A mirror floor driven by a PlanarReflectorComponent, reflecting an
+  // L-shaped run of differently colored boxes capped by a cone. The
+  // arrangement is asymmetric in both floor axes, so a handedness or
+  // orientation error in the capture puts the wrong color on the wrong side
+  // or stands the reflection upright. One reflection group at a pinned
+  // capture scale.
+  SmokeScene('planar_mirror', () {
+    final scene = Scene();
+    // The mirror surface goes fully rough under a live capture, so ambient
+    // and sun both flatten it toward grey. Keep them low and make the
+    // subjects emissive instead, since emission never reaches the floor
+    // directly and the reflection is left to light it.
+    scene.environmentIntensity = 0.18;
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.35, -1.0, -0.4),
+        DirectionalLight(intensity: 1.0),
+      ),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 4.6, depth: 4.6),
+          _fmatMaterial('PlanarMirror')
+            ..parameters.setFloat('reflectivity', 1.0),
+        ),
+      )..addComponent(
+        PlanarReflectorComponent(resolutionScale: 0.5, reflectionGroupId: 0),
+      ),
+    );
+    PhysicallyBasedMaterial subject(vm.Vector4 color) =>
+        PhysicallyBasedMaterial()
+          ..baseColorFactor = color
+          ..emissiveFactor = color
+          ..emissiveStrength = 1.6
+          ..metallicFactor = 0.0
+          ..roughnessFactor = 0.4
+          ..vertexColorWeight = 0.0;
+    Node box(vm.Vector3 position, vm.Vector4 color) => Node(
+      mesh: Mesh(CuboidGeometry(vm.Vector3(0.62, 0.62, 0.62)), subject(color)),
+    )..localTransform = vm.Matrix4.translation(position);
+    // The L's long arm runs across the floor in x, its short arm forward in z
+    // off the left end, so left/right and near/far are both distinguishable.
+    scene.add(
+      box(vm.Vector3(-1.1, 0.32, -0.85), vm.Vector4(0.90, 0.20, 0.16, 1)),
+    );
+    scene.add(
+      box(vm.Vector3(-0.2, 0.32, -0.85), vm.Vector4(0.20, 0.75, 0.30, 1)),
+    );
+    scene.add(
+      box(vm.Vector3(0.7, 0.32, -0.85), vm.Vector4(0.20, 0.42, 0.95, 1)),
+    );
+    scene.add(
+      box(vm.Vector3(-1.1, 0.32, 0.05), vm.Vector4(0.95, 0.78, 0.18, 1)),
+    );
+    // The cone caps the short arm, a silhouette a flipped capture cannot
+    // disguise as a box.
+    scene.add(
+      Node(
+        mesh: Mesh(
+          CylinderGeometry(bottomRadius: 0.3, topRadius: 0.0, height: 0.8),
+          subject(vm.Vector4(0.95, 0.95, 0.97, 1)),
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(-1.1, 0.4, 0.95)),
+    );
+    return (
+      scene: scene,
+      // A diagonal view down the L's bisector, so its two arms run to
+      // opposite sides of the frame instead of stacking into one row.
+      camera: PerspectiveCamera(
+        position: vm.Vector3(-4.2, 2.8, 4.2),
+        target: vm.Vector3(-0.2, 0.4, 0.05),
+      ),
+    );
+  }, preload: loadSmokeMaterials),
+  // Lens flares off the bloom chain: a single intense emissive card in a
+  // dim scene must bloom and cast a ghost chain through the screen center
+  // plus a halo ring. Guards the whole bloom pyramid (its only golden) and
+  // the flare ghost/halo/dispersion math across backends. The glow carries
+  // over the transparent background to the corners.
+  SmokeScene('lens_flare', () {
+    final scene = Scene();
+    scene.environmentIntensity = 0.05;
+    scene.postProcess.bloom
+      ..enabled = true
+      ..threshold = 1.0
+      ..intensity = 0.5
+      ..scatter = 0.6;
+    scene.postProcess.bloom.lensFlare
+      ..enabled = true
+      ..intensity = 1.0
+      ..ghostCount = 5
+      ..ghostSpacing = 0.35
+      ..haloRadius = 0.3
+      ..haloIntensity = 0.5
+      ..chromaticAberration = 0.02;
+    final emissive = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.0, 0.0, 0.0, 1.0)
+      ..emissiveFactor = vm.Vector4(1.0, 0.9, 0.7, 1.0)
+      ..emissiveStrength = 16.0
+      ..vertexColorWeight = 0.0;
+    scene.add(
+      Node(mesh: Mesh(CuboidGeometry(vm.Vector3(0.3, 0.3, 0.05)), emissive))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(-0.8, 0.9, 0)),
+    );
+    final ground = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.2, 0.2, 0.22, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    scene.add(Node(mesh: Mesh(PlaneGeometry(width: 2.6, depth: 2.2), ground)));
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0.4, 1.0, 3.6),
+        target: vm.Vector3(-0.1, 0.55, 0),
+      ),
+    );
+  }, fullCoverage: true),
   // Low-roughness metallic: sensitive to IBL/reflections breaking (would go
   // dark or flat).
   SmokeScene('pbr_metallic', () {
@@ -199,6 +1826,66 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
     scene.add(_cuboid(vm.Vector4(0.95, 0.95, 0.95, 1.0), 1.0, 0.15));
     return (scene: scene, camera: _camera());
   }),
+  // Scalar ior / specular factor / specular color on the standard shader
+  // (folded into its dielectric F0, no physical variant): an ior 1.0 sphere
+  // with no dielectric reflection, a high-ior sphere, and a tinted,
+  // half-weight specular sphere. Sensitive to the fold drifting from the
+  // physical shader's formula.
+  SmokeScene('dielectric_specular', () {
+    final scene = Scene();
+    Node sphere(double x, PhysicallyBasedMaterial material) =>
+        Node(mesh: Mesh(SphereGeometry(radius: 0.42), material))
+          ..localTransform = vm.Matrix4.translation(vm.Vector3(x, 0, 0));
+    PhysicallyBasedMaterial dielectric() => PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.75, 0.12, 0.1, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.2
+      ..vertexColorWeight = 0.0;
+    scene.add(sphere(-0.95, dielectric()..ior = 1.0));
+    scene.add(sphere(0.0, dielectric()..ior = 2.4));
+    scene.add(
+      sphere(
+        0.95,
+        dielectric()
+          ..specular = 0.5
+          ..specularColor = vm.Vector4(0.2, 0.6, 1.0, 1.0),
+      ),
+    );
+    return (scene: scene, camera: _camera());
+  }),
+  // Layered physical shader with several factor-only lobes enabled.
+  SmokeScene('physical_layered', () {
+    final scene = Scene();
+    scene.add(
+      Node(mesh: Mesh(SphereGeometry(radius: 0.85), _layeredPhysicalMaterial!)),
+    );
+    return (scene: scene, camera: _camera());
+  }, preload: loadSmokeMaterials),
+  // Screen-space transmission over an opaque object, including depth-driven
+  // volume attenuation and RGB dispersion.
+  SmokeScene('physical_transmission', () {
+    final scene = Scene();
+    scene.add(
+      _cuboid(vm.Vector4(0.95, 0.35, 0.08, 1.0), 0.0, 0.55)
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(0, 0, -0.65)) *
+            vm.Matrix4.rotationY(0.5),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          SphereGeometry(radius: 0.72),
+          _transmissionPhysicalMaterial!,
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(0, 0, 0.45)),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(SphereGeometry(radius: 0.5), _transmissionPhysicalMaterial!),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(0.2, 0, -0.15)),
+    );
+    return (scene: scene, camera: _camera());
+  }, preload: loadSmokeMaterials),
   // Issue #134 regression: a negative-scale (mirrored) node must render
   // right-side-out, not inside-out.
   SmokeScene('mirrored_node', () {
@@ -211,20 +1898,70 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
     scene.add(node);
     return (scene: scene, camera: _camera());
   }),
+  // Two instanced meshes plus a plain mesh, all sharing a lit pipeline. The
+  // instanced geometries occupy separate slices of one geometry buffer arena.
+  // Covers hardware instancing, arena offsets, and engine-lighting bind
+  // bookkeeping between instanced and non-instanced draws.
+  SmokeScene('instanced_lighting', () {
+    final scene = Scene();
+    final arena = GeometryBufferArena(blockSizeInBytes: 1024 * 1024);
+    final cubeData = CuboidGeometry(
+      vm.Vector3(0.5, 0.5, 0.5),
+    ).extractMeshData();
+    scene.add(
+      _directionalLightNode(vm.Vector3(-0.4, -1.0, -0.35), DirectionalLight()),
+    );
+    // Non-instanced receiver, drawn from the same pipeline as the instances.
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 4.0, depth: 4.0),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.78, 0.78, 0.80, 1.0)
+            ..metallicFactor = 0.0
+            ..roughnessFactor = 0.9
+            ..vertexColorWeight = 0.0,
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(0, -0.6, 0)),
+    );
+    // Two separate instanced meshes, so the second one draws after a
+    // same-pipeline run has already started.
+    for (var mesh = 0; mesh < 2; mesh++) {
+      final instanced = InstancedMesh(
+        geometry: MeshGeometry.fromMeshData(
+          cubeData,
+          bufferArena: arena,
+          retainCpuData: false,
+        ),
+        material: PhysicallyBasedMaterial()
+          ..baseColorFactor = mesh == 0
+              ? vm.Vector4(0.85, 0.35, 0.20, 1.0)
+              : vm.Vector4(0.20, 0.55, 0.90, 1.0)
+          ..metallicFactor = 0.1
+          ..roughnessFactor = 0.45
+          ..vertexColorWeight = 0.0,
+      );
+      for (var i = 0; i < 3; i++) {
+        instanced.addInstance(
+          vm.Matrix4.translation(
+                vm.Vector3((i - 1) * 0.85, mesh * 0.75, mesh * 0.6 - 0.3),
+              ) *
+              vm.Matrix4.rotationY(0.5 + i * 0.3),
+        );
+      }
+      scene.add(Node()..addComponent(InstancedMeshComponent(instanced)));
+    }
+    return (scene: scene, camera: _camera());
+  }),
   // A directional light casting a shadow from a floating cuboid onto a
   // ground plane. Exercises the ShadowPass (a depth-only shadow-map pass)
   // and the lit material's shadow sampling, which the other scenes don't.
   SmokeScene('directional_shadow', () {
     final scene = Scene();
     scene.add(
-      Node()..addComponent(
-        DirectionalLightComponent(
-          DirectionalLight(
-            direction: vm.Vector3(-0.4, -1.0, -0.35),
-            castsShadow: true,
-            shadowMaxDistance: 20.0,
-          ),
-        ),
+      _directionalLightNode(
+        vm.Vector3(-0.4, -1.0, -0.35),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
       ),
     );
     // Ground plane (receiver), centered at the origin in the XZ plane.
@@ -248,6 +1985,166 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
           vm.Matrix4.rotationY(0.6);
     scene.add(caster);
     return (scene: scene, camera: _shadowCamera());
+  }),
+  // An isometric orthographic camera whose view volume starts behind the eye
+  // (the eye sits inside the scene), with a shadowed sun, ambient occlusion,
+  // and a custom pass outlining depth and normal edges. A backend or effect
+  // that still assumes perspective reconstruction draws misplaced shadows,
+  // occlusion, or outlines, and geometry behind the eye clips away.
+  SmokeScene('orthographic_camera', () {
+    final scene = Scene();
+    _configureAmbientOcclusion(scene);
+    scene.addRenderPass(_ViewEdgesPass());
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.4, -1.0, -0.25),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 12.0),
+      ),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 3.0, depth: 3.0),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.78, 0.78, 0.80, 1.0)
+            ..metallicFactor = 0.0
+            ..roughnessFactor = 0.9
+            ..vertexColorWeight = 0.0,
+        ),
+      ),
+    );
+    final colors = [
+      vm.Vector4(0.85, 0.45, 0.25, 1.0),
+      vm.Vector4(0.30, 0.65, 0.45, 1.0),
+      vm.Vector4(0.30, 0.45, 0.85, 1.0),
+    ];
+    for (var i = 0; i < 3; i++) {
+      scene.add(
+        _cuboid(colors[i], 0.0, 0.6)
+          ..localTransform =
+              vm.Matrix4.translation(
+                vm.Vector3(-0.8 + i * 0.8, 0.5 + i * 0.35, 0.6 - i * 0.6),
+              ) *
+              vm.Matrix4.rotationY(0.3 * i),
+      );
+    }
+    return (
+      scene: scene,
+      camera: OrthographicCamera(
+        position: vm.Vector3(0.4, 0.4, 0.4),
+        target: vm.Vector3.zero(),
+        projection: OrthographicProjection(
+          size: const OrthographicSize.contain(5.2, 5.2),
+          near: -10.0,
+          far: 10.0,
+        ),
+      ),
+    );
+  }, preload: loadSmokeMaterials),
+  // The surface debug views. The left half is the lit shadow scene, the
+  // right half its world normals (split at the middle), and the wireframe
+  // overlay traces every edge on both. Covers the material hook, the split
+  // select, the resolve bypass, and the edge overlay in one frame; a
+  // backend whose hook does not compile draws the whole scene wrong.
+  SmokeScene('debug_view', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.4, -1.0, -0.35),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
+      ),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 3.0, depth: 3.0),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.78, 0.78, 0.80, 1.0)
+            ..metallicFactor = 0.0
+            ..roughnessFactor = 0.9
+            ..vertexColorWeight = 0.0,
+        ),
+      ),
+    );
+    final caster = _cuboid(vm.Vector4(0.85, 0.45, 0.25, 1.0), 0.0, 0.6)
+      ..localTransform =
+          vm.Matrix4.translation(vm.Vector3(0, 1.0, 0)) *
+          vm.Matrix4.rotationY(0.6);
+    scene.add(caster);
+    scene.debug.view = const DebugView(
+      channel: SurfaceDebugChannel.worldNormal,
+    );
+    scene.debug.split = 0.5;
+    scene.debug.overlays.add(DebugOverlay.wireframe);
+    return (scene: scene, camera: _shadowCamera());
+  }),
+  // Both shadow-catcher modes in one frame, two catcher planes side by side
+  // under one shadow-casting sun, each with the same chiral caster above it.
+  // One plane bakes its footprint cache, the other samples the atlas live,
+  // so a flipped or offset cache diffs against its neighbor. The
+  // catcher writes only the darkening, so the magenta clear reads through the
+  // planes everywhere the shadow does not fall.
+  SmokeScene('shadow_catcher', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.45, -1.0, -0.3),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
+      ),
+    );
+    final casterMaterial = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.85, 0.45, 0.25, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.6
+      ..vertexColorWeight = 0.0;
+    // One catcher plane plus the L-shaped caster floating above it. The
+    // caster's two arms make the shadow chiral, so a mirrored cache shows.
+    void station(double x, ShadowCatcherMode mode) {
+      scene.add(
+        Node(
+          mesh: Mesh(
+            PlaneGeometry(width: 2.0, depth: 2.0),
+            ShadowCatcherMaterial(
+              shadowIntensity: 0.85,
+              aoStrength: 0.0,
+              softness: 0.05,
+              fadeStart: 0.6,
+              fadeEnd: 1.0,
+              mode: mode,
+            ),
+          ),
+        )..localTransform = vm.Matrix4.translation(vm.Vector3(x, 0, 0)),
+      );
+      scene.add(
+        Node(
+          mesh: Mesh(
+            CuboidGeometry(vm.Vector3(0.9, 0.22, 0.28)),
+            casterMaterial,
+          ),
+        )..localTransform = vm.Matrix4.translation(vm.Vector3(x, 0.85, -0.1)),
+      );
+      scene.add(
+        Node(
+            mesh: Mesh(
+              CuboidGeometry(vm.Vector3(0.28, 0.22, 0.7)),
+              casterMaterial,
+            ),
+          )
+          ..localTransform = vm.Matrix4.translation(
+            vm.Vector3(x + 0.31, 0.85, 0.4),
+          ),
+      );
+    }
+
+    station(-1.15, ShadowCatcherMode.baked);
+    station(1.15, ShadowCatcherMode.live);
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 3.0, 4.4),
+        target: vm.Vector3(0, 0.3, 0),
+      ),
+    );
   }),
   // A cuboid textured from an in-memory compressed KTX2 payload (mipped and
   // supercompressed), the shape an imported compressed texture takes. Covers
@@ -294,6 +2191,75 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
     );
     return (scene: scene, camera: _camera());
   }),
+  // One PNG uploaded through the encoded-image path on two unlit quads. The
+  // near quad is texel-sized, so its checker resolves; the far quad is minified
+  // to a level the box filter has collapsed to a flat gray. Averaged in linear
+  // light that gray is 188, averaged in sRGB space it is 128, so the far quad
+  // reads whether this backend's chain (CPU or GPU) matches the others. The
+  // scene renders at the view's pixel ratio while the capture is logical, so
+  // the far quad is small enough to stay past level 1 at a ratio of 3.
+  SmokeScene('texture_mips', () {
+    final material = UnlitMaterial()..baseColorTexture = _mipChecker!;
+    final scene = Scene();
+    // The rotation turns each plane to face +z, square on to the camera.
+    Node quad(double size, vm.Vector3 position) =>
+        Node(
+            mesh: Mesh(PlaneGeometry(width: size, depth: size), material),
+          )
+          ..localTransform =
+              vm.Matrix4.translation(position) *
+              vm.Matrix4.rotationX(math.pi / 2);
+    scene.add(quad(0.8, vm.Vector3(0.45, 0, 0)));
+    scene.add(quad(0.03, vm.Vector3(-0.45, 0, 0)));
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0, 2.2),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }, preload: loadMipChecker),
+  // Two quads sampling KHR_texture_basisu KTX2 textures through the standard
+  // glTF path, one a mipped zstd-supercompressed UASTC sRGB file with no
+  // alpha, the other an ETC1S sRGB file whose alpha blob is drawn with alpha
+  // blending, so the magenta clear reads through everywhere it thins.
+  // The quads themselves arrive Draco-compressed, so one scene covers
+  // compressed geometry import and Basis Universal transcode all the way to
+  // pixels. A third, smaller quad draws a texture the build hook cooked to
+  // ETC1S, covering the encoder's path to the GPU. Every material is unlit,
+  // so the frame reads the decoded texels rather than a lighting response.
+  SmokeScene('basisu_textures', () {
+    final scene = Scene();
+    scene.add(_basisuQuads!);
+    // Below them, a texture the build hook cooked to ETC1S, drawn through
+    // loadTexture. The rotation turns the plane to face the camera at -z, and
+    // the transform flips v so the frame reads like the source image.
+    scene.add(
+      Node(
+          mesh: Mesh(
+            PlaneGeometry(width: 0.5, depth: 0.5),
+            UnlitMaterial()
+              ..baseColorTexture = _etc1sCooked!
+              ..baseColorTextureTransform = TextureTransform(
+                offset: vm.Vector2(0, 1),
+                scale: vm.Vector2(1, -1),
+              ),
+          ),
+        )
+        ..localTransform =
+            vm.Matrix4.translationValues(0, -0.95, 0) *
+            vm.Matrix4.rotationX(-math.pi / 2),
+    );
+    return (
+      scene: scene,
+      // Square on to the quads' front, which the root handedness flip puts on
+      // the -z side, so the texels land unmirrored.
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0, -3.1),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }, preload: loadBasisuTextures),
   // The single custom-material scene: one .fmat that customizes BOTH the
   // vertex stage (a world-space ripple, which also displaces the shadow) and
   // the fragment color (blended from a per-vertex attribute forwarded through a
@@ -305,14 +2271,9 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
       ..parameters.setFloat('amplitude', 0.3);
     final scene = Scene();
     scene.add(
-      Node()..addComponent(
-        DirectionalLightComponent(
-          DirectionalLight(
-            direction: vm.Vector3(-0.4, -1.0, -0.35),
-            castsShadow: true,
-            shadowMaxDistance: 20.0,
-          ),
-        ),
+      _directionalLightNode(
+        vm.Vector3(-0.4, -1.0, -0.35),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
       ),
     );
     // Ground receiver, to catch the rippled shadow.
@@ -352,8 +2313,113 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
         ),
       )..localTransform = vm.Matrix4.translation(vm.Vector3(0, 0.5, 0)),
     );
+    // Mesh and material need not agree on custom attributes. A patch with no
+    // `phase` stream drawn with the material reads it as zero, and the hero
+    // grid, which carries one, still draws with a built-in material.
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 0.7, depth: 0.7), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(1.3, 0.3, 0.8)),
+    );
+    scene.add(
+      Node(
+          mesh: Mesh(
+            grid,
+            PhysicallyBasedMaterial()
+              ..baseColorFactor = vm.Vector4(0.9, 0.45, 0.15, 1.0)
+              ..metallicFactor = 0.0
+              ..roughnessFactor = 0.6
+              ..vertexColorWeight = 0.0,
+          ),
+        )
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(0.1, 0.3, 1.5)) *
+            vm.Matrix4.diagonal3Values(0.35, 1.0, 0.35),
+    );
     return (scene: scene, camera: _shadowCamera());
-  }),
+  }, preload: loadSmokeMaterials),
+  // A projected box decal over a ground plane and one prop. The decal's
+  // fragments unproject the opaque depth into the box's local space, so the
+  // mark conforms to both the ground and the cuboid standing in it rather than
+  // to the box's own faces. Its own correctness is a per-backend depth-precision
+  // question, which is why it gets a scene of its own.
+  SmokeScene('decal', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(vm.Vector3(-0.4, -1.0, -0.35), DirectionalLight()),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 3.6, depth: 3.6),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.78, 0.76, 0.72, 1.0)
+            ..metallicFactor = 0.0
+            ..roughnessFactor = 0.9
+            ..vertexColorWeight = 0.0,
+        ),
+      ),
+    );
+    // A prop standing in the projection, so the mark climbs its side and top.
+    scene.add(
+      Node(
+        mesh: Mesh(
+          CuboidGeometry(vm.Vector3(0.7, 0.7, 0.7)),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.30, 0.55, 0.85, 1.0)
+            ..metallicFactor = 0.0
+            ..roughnessFactor = 0.6
+            ..vertexColorWeight = 0.0,
+        ),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(0.55, 0.35, -0.35)),
+    );
+    scene.add(
+      DecalNode(material: _fmatMaterial('Decal'))..project(
+        point: vm.Vector3(0, 0.25, 0),
+        normal: vm.Vector3(0, 1, 0),
+        size: 2.2,
+        depth: 1.6,
+      ),
+    );
+    return (scene: scene, camera: _shadowCamera());
+  }, preload: loadSmokeMaterials),
+  // A lit alpha_to_coverage card standing on a ground plane under a shadowing
+  // sun. The card's holes must read in its shadow and against the ground,
+  // which exercises the material's own depth and shadow fragments on every
+  // backend.
+  SmokeScene('lit_cutout', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(0.35, -1.0, 0.7),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
+      ),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 3.6, depth: 3.6),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.78, 0.76, 0.72, 1.0)
+            ..metallicFactor = 0.0
+            ..roughnessFactor = 0.9
+            ..vertexColorWeight = 0.0,
+        ),
+      ),
+    );
+    // Stood upright facing +Z, toward the camera.
+    scene.add(
+      Node(
+          mesh: Mesh(
+            PlaneGeometry(width: 1.6, depth: 1.2),
+            _litCutoutMaterial!,
+          ),
+        )
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(0, 0.65, -0.2)) *
+            vm.Matrix4.rotationX(math.pi / 2),
+    );
+    return (scene: scene, camera: _shadowCamera());
+  }, preload: _loadLitCutout),
   // Distance fog: a near and a far cuboid, the far one fading toward the fog
   // color, with height fog and sun in-scatter enabled so those branches of
   // ApplyFog run too. Geometry stays central so the corners keep the clear
@@ -374,11 +2440,7 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
       // env-sampling fog path is exercised too.
       ..skyColorInfluence = 0.7;
     scene.add(
-      Node()..addComponent(
-        DirectionalLightComponent(
-          DirectionalLight(direction: vm.Vector3(-0.5, -0.4, -0.75)),
-        ),
-      ),
+      _directionalLightNode(vm.Vector3(-0.5, -0.4, -0.75), DirectionalLight()),
     );
     // A near cuboid (lightly fogged) and a far one (heavily fogged toward the
     // fog color), so the fog gradient is a clear visual-diff signal while the
@@ -453,8 +2515,835 @@ final List<SmokeScene> kSmokeScenes = <SmokeScene>[
         target: vm.Vector3(0, 1.5, 0),
       ),
     );
+  }, preload: loadSmokeModels),
+  // A skinned mesh that is also morphed, held at fixed nonzero weights on
+  // three targets, so the GPU morph texture path and the morph-before-skin
+  // ordering both draw. The waist joint's bend carries the targets'
+  // displacement with it, which is what separates the two orderings, and the
+  // per-corner vertex colors make a twist or a flip read directly. The
+  // second copy is the same mesh and skin at rest weights, so a morph that
+  // stops blending collapses the pair into two identical shapes. The third
+  // copy has no skin, so it covers the unskinned morph path and stands
+  // straight while still bulging, hooking, and twisting.
+  // [loadMorphSkinnedModel] asserts every geometry took the GPU path.
+  SmokeScene('morph_skinned', () {
+    final scene = Scene();
+    Node placed(Node model, double x) => Node()
+      ..localTransform = vm.Matrix4.translation(vm.Vector3(x, 0, 0))
+      ..add(model);
+    scene.add(placed(_morphSkinnedRest!, -1.1));
+    scene.add(placed(_morphSkinnedModel!, 0.8));
+    scene.add(placed(_morphUnskinnedModel!, 2.4));
+    return (
+      scene: scene,
+      // Imported glTF sits behind the root handedness flip, so the model's
+      // front faces -z; the camera views it from there.
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0.6, 2.0, -7.4),
+        target: vm.Vector3(0.6, 1.0, 0),
+      ),
+    );
+  }, preload: loadMorphSkinnedModel),
+  // Three translucent squares behind an opaque wall, drawn back to front on
+  // one pipeline. The middle one is CPU-morphed (its 2100 targets overflow
+  // the delta texture) with a 0.75 depth bias, so it takes the full geometry
+  // bind. The green square sits 0.2 behind the wall with no bias and must
+  // stay hidden; inheriting the middle draw's bias pulls it in front.
+  SmokeScene('depth_bias_rebind', () {
+    final morphed = MorphedUnskinnedGeometry(
+      MorphTargetData(
+        vertexCount: 4,
+        targetCount: 2100,
+        positionDeltas: Float32List(2100 * 4 * 3),
+      ),
+    );
+    if (morphed.usesGpuMorphing) {
+      throw StateError('depth_bias_rebind expects CPU morphing');
+    }
+    final blue = vm.Vector4(0.1, 0.2, 1, 0.9);
+    final scene = Scene()
+      ..add(
+        _depthBiasQuad(
+          UnskinnedGeometry(),
+          1.5,
+          5.0,
+          _depthBiasMaterial(vm.Vector4(1, 1, 1, 1)),
+          corners: const [
+            [0.9, 0.05, 0.05, 1],
+            [0.6, 0.0, 0.3, 1],
+            [0.9, 0.3, 0.0, 1],
+            [0.5, 0.05, 0.1, 1],
+          ],
+        ),
+      )
+      ..add(
+        _depthBiasQuad(UnskinnedGeometry(), 1, 8.0, _depthBiasMaterial(blue)),
+      )
+      ..add(
+        _depthBiasQuad(
+          morphed,
+          1,
+          6.5,
+          _depthBiasMaterial(blue, depthBias: 0.75),
+        ),
+      )
+      ..add(
+        _depthBiasQuad(
+          UnskinnedGeometry(),
+          0.5,
+          5.2,
+          _depthBiasMaterial(vm.Vector4(0, 1, 0, 0.9)),
+        ),
+      );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3.zero(),
+        target: vm.Vector3(0, 0, 1),
+      ),
+    );
   }),
+  // Opaque surfaces that cut themselves out: a card masked by its texture's
+  // alpha (a grid of round holes), and an object held mid level-of-detail
+  // cross-fade between a lit sphere and an unlit cube. Both take the main
+  // pass's coverage pre-draw, so the gray backdrop must show through the holes
+  // and through each level's half of the dither.
+  SmokeScene('coverage_cutouts', () {
+    const size = 64;
+    final pixels = Uint8List(size * size * 4);
+    for (var y = 0; y < size; y++) {
+      for (var x = 0; x < size; x++) {
+        final i = (y * size + x) * 4;
+        final dx = (x % 16) - 7.5, dy = (y % 16) - 7.5;
+        pixels[i] = 235;
+        pixels[i + 1] = 190;
+        pixels[i + 2] = 40;
+        pixels[i + 3] = dx * dx + dy * dy < 20 ? 0 : 255;
+      }
+    }
+    final card = PhysicallyBasedMaterial()
+      ..alphaMode = AlphaMode.mask
+      ..baseColorTexture = Texture2D.fromPixels(pixels, size, size)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.8;
+    // FXAA, which `auto` picks on lower-tier backends, blends the one-pixel
+    // dither away, so the dither itself is what this frame compares.
+    final scene = Scene()..antiAliasingMode = AntiAliasingMode.none;
+    scene.add(
+      Node(
+          mesh: Mesh(
+            PlaneGeometry(width: 5, depth: 5),
+            UnlitMaterial()..baseColorFactor = vm.Vector4(0.3, 0.3, 0.3, 1),
+          ),
+        )
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(0, 0, -1)) *
+            vm.Matrix4.rotationX(math.pi / 2),
+    );
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 1.1, depth: 1.1), card))
+        ..localTransform =
+            vm.Matrix4.translation(vm.Vector3(-0.6, 0, 0)) *
+            vm.Matrix4.rotationX(math.pi / 2),
+    );
+    // A green quad, then a fully cut-away red twin with identical geometry,
+    // so every pixel of the twin ties the green's depth exactly. The cut-away
+    // twin must leave the green showing, not pass an equal depth test on it.
+    MeshGeometry twin() => MeshGeometry.fromArrays(
+      positions: Float32List.fromList([
+        -0.5, 0, -0.2, -0.5, 0, 0.2, 0.5, 0, 0.2, 0.5, 0, -0.2, //
+      ]),
+      colors: Float32List.fromList([
+        for (var i = 0; i < 4; i++) ...[1.0, 1.0, 1.0, 0.0],
+      ]),
+      indices: const [0, 1, 2, 0, 2, 3],
+    );
+    final twinTransform =
+        vm.Matrix4.translation(vm.Vector3(0, -0.85, 0)) *
+        vm.Matrix4.rotationX(math.pi / 2);
+    scene.add(
+      Node(
+          mesh: Mesh(
+            twin(),
+            UnlitMaterial()
+              ..baseColorFactor = vm.Vector4(0.1, 0.8, 0.2, 1)
+              ..vertexColorWeight = 0.0,
+          ),
+        )
+        ..renderOrder = -1
+        ..localTransform = twinTransform,
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          twin(),
+          PhysicallyBasedMaterial()
+            ..alphaMode = AlphaMode.mask
+            ..baseColorFactor = vm.Vector4(1, 0, 0, 1),
+        ),
+      )..localTransform = twinTransform,
+    );
+    // One masked mesh with a wide cyan layer behind a narrow magenta one,
+    // the farther layer first in index order. The color draw reaches the cyan
+    // layer first where they overlap and fails its equal depth test there;
+    // the magenta layer must still shade.
+    List<double> band(double halfWidth, double z) => [
+      -halfWidth, 0.65, z, halfWidth, 0.65, z, //
+      halfWidth, 1.05, z, -halfWidth, 1.05, z, //
+    ];
+    List<double> tint(double r, double g, double b) => [
+      for (var i = 0; i < 4; i++) ...[r, g, b, 1.0],
+    ];
+    scene.add(
+      Node(
+        mesh: Mesh(
+          MeshGeometry.fromArrays(
+            positions: Float32List.fromList([
+              ...band(0.7, -0.3),
+              ...band(0.3, 0),
+            ]),
+            colors: Float32List.fromList([...tint(0, 1, 1), ...tint(1, 0, 1)]),
+            indices: const [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+          ),
+          PhysicallyBasedMaterial()
+            ..alphaMode = AlphaMode.mask
+            ..doubleSided = true
+            ..roughnessFactor = 0.8,
+        ),
+      ),
+    );
+    // A blend band this wide puts the object's size inside it, so both
+    // levels draw with complementary dithers.
+    scene.add(
+      Node()
+        ..position = vm.Vector3(0.6, 0, 0)
+        ..addComponent(
+          LodComponent([
+            LodLevel(
+              geometry: SphereGeometry(radius: 0.45),
+              material: PhysicallyBasedMaterial()
+                ..baseColorFactor = vm.Vector4(0.9, 0.15, 0.1, 1)
+                ..roughnessFactor = 0.5,
+              screenSize: 0.4,
+            ),
+            LodLevel(
+              geometry: CuboidGeometry(vm.Vector3.all(0.6)),
+              material: UnlitMaterial()
+                ..baseColorFactor = vm.Vector4(0.1, 0.35, 0.95, 1),
+              screenSize: 0.0,
+            ),
+          ], blendRange: 0.9),
+        ),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0, 3.2),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }, fullCoverage: true),
+  // Overlays flush on their surfaces at depth layer 1 (a screen on its
+  // backing, road paint on a long ground plane seen at a grazing angle),
+  // window bands 4 cm proud of towers 150 m away, and an alpha-masked patch
+  // on the road that shows nothing, under the engine's depth defaults. The
+  // probe must find nothing fighting on any backend.
+  SmokeScene(
+    'depth_layering',
+    () {
+      UnlitMaterial flat(double r, double g, double b, {int layer = 0}) =>
+          UnlitMaterial()
+            ..baseColorFactor = vm.Vector4(r, g, b, 1)
+            ..depthLayer = layer;
+      Node box(vm.Vector3 size, UnlitMaterial material, vm.Vector3 at) =>
+          Node(mesh: Mesh(CuboidGeometry(size), material))..position = at;
+      final scene = Scene();
+      scene.add(
+        Node(
+          name: 'road',
+          mesh: Mesh(
+            PlaneGeometry(width: 12, depth: 400),
+            flat(0.22, 0.22, 0.24),
+          ),
+        )..position = vm.Vector3(0, 0, 195),
+      );
+      // An opaque-pass cutout fully cut away by its vertex alpha, so the
+      // probe must test its coverage, not its quad.
+      scene.add(
+        Node(
+          name: 'cutout',
+          mesh: Mesh(
+            MeshGeometry.fromArrays(
+              positions: Float32List.fromList([
+                -2, 0, -2, -2, 0, 2, 2, 0, 2, 2, 0, -2, //
+              ]),
+              colors: Float32List.fromList([
+                for (var i = 0; i < 4; i++) ...[1.0, 0.0, 0.0, 0.0],
+              ]),
+              indices: const [0, 1, 2, 0, 2, 3],
+            ),
+            PhysicallyBasedMaterial()..alphaMode = AlphaMode.mask,
+          ),
+        )..position = vm.Vector3(-3, 0, 14),
+      );
+      final paint = flat(0.95, 0.92, 0.8, layer: 1);
+      for (var z = 2.0; z < 200; z += 6) {
+        scene.add(
+          Node(
+            name: 'paint',
+            mesh: Mesh(PlaneGeometry(width: 0.25, depth: 3), paint),
+          )..position = vm.Vector3(0, 0, z),
+        );
+      }
+      scene.add(
+        box(vm.Vector3(6, 3, 0.3), flat(0.02, 0.02, 0.02), vm.Vector3(0, 4, 24))
+          ..name = 'backing',
+      );
+      scene.add(
+        Node(
+            name: 'screen',
+            mesh: Mesh(
+              PlaneGeometry(width: 5.4, depth: 2.4),
+              flat(0.95, 0.3, 0.6, layer: 1),
+            ),
+          )
+          ..position = vm.Vector3(0, 4, 24 - 0.15)
+          ..rotation = vm.Quaternion.axisAngle(
+            vm.Vector3(1, 0, 0),
+            -math.pi / 2,
+          ),
+      );
+      final tower = flat(0.12, 0.12, 0.18);
+      final band = flat(1.0, 0.7, 0.3);
+      for (var i = 0; i < 6; i++) {
+        final x = -45.0 + i * 18;
+        final height = 20.0 + (i % 3) * 8;
+        scene.add(
+          box(vm.Vector3(12, height, 12), tower, vm.Vector3(x, height / 2, 150))
+            ..name = 'tower',
+        );
+        scene.add(
+          box(
+            vm.Vector3(12.08, 0.8, 12.08),
+            band,
+            vm.Vector3(x, height * 0.6, 150),
+          )..name = 'band',
+        );
+      }
+      return (
+        scene: scene,
+        camera: PerspectiveCamera(
+          position: vm.Vector3(1.2, 2.0, 0),
+          target: vm.Vector3(0, 4.5, 40),
+          fovRadiansY: 50 * vm.degrees2Radians,
+          fovFar: 500,
+        ),
+      );
+    },
+    fullCoverage: true,
+    maxDepthConflictPixels: 32,
+  ),
+  // The skinned tube with its weights summing to 0.98, placed 3 km from the
+  // origin. A joint matrix carries the model's world position, so an
+  // unnormalized weight sum pulls every vertex toward the origin by 2% of
+  // that distance (60 m here) and the tube draws as rails; the normalized
+  // sum keeps it whole. No CI lane honors mediump, so the small-scale normal
+  // underflow the vertex-stage normalization also fixes has no capture.
+  SmokeScene('skinned_weight_sum', () {
+    final scene = Scene();
+    final model = _weightSumModel!;
+    model.localTransform = vm.Matrix4.translation(vm.Vector3(3000, 0, 0));
+    scene.add(model);
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(3000.5, 2.0, -5.6),
+        target: vm.Vector3(3000, 0.9, 0),
+      ),
+    );
+  }, preload: loadWeightSumModel),
+  SmokeScene('primitive_assignment', () {
+    // Each node draws its first frame as a red or tall blue box, then assigns
+    // one field of its primitive. The harness counts the pixels only the
+    // original material and geometry can produce.
+    Node box(double x, double height, vm.Vector4 color) {
+      final material = PhysicallyBasedMaterial()
+        ..baseColorFactor = color
+        ..metallicFactor = 0
+        ..roughnessFactor = 0.6
+        ..vertexColorWeight = 0;
+      return Node(
+        mesh: Mesh(CuboidGeometry(vm.Vector3(1, height, 1)), material),
+      )..localTransform = vm.Matrix4.translationValues(x, height / 2 - 0.5, 0);
+    }
+
+    final recolored = box(-0.8, 1, vm.Vector4(0.9, 0.04, 0.04, 1));
+    final reshaped = box(0.8, 3, vm.Vector4(0.04, 0.1, 0.9, 1));
+    final green = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.04, 0.8, 0.08, 1)
+      ..metallicFactor = 0
+      ..roughnessFactor = 0.6
+      ..vertexColorWeight = 0;
+    final short = CuboidGeometry(vm.Vector3(1, 1, 1));
+    final scene = Scene()
+      ..add(recolored)
+      ..add(reshaped);
+    scene.root.addComponent(
+      _AfterFirstFrame(() {
+        recolored.mesh!.primitives.single.material = green;
+        reshaped.mesh!.primitives.single.geometry = short;
+        reshaped.localTransform = vm.Matrix4.translationValues(0.8, 0, 0);
+      }),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 1.2, 6),
+        target: vm.Vector3(0, 0.6, 0),
+      ),
+    );
+  }, requiredFrames: 2),
+  // Nine unit cubes ahead of the camera and twenty-seven behind it. The
+  // frame shows the nine; the counters have to say the other twenty-seven
+  // were culled, which is what a rejected BVH subtree never reported.
+  SmokeScene('bvh_culled', () {
+    final scene = Scene();
+    var index = 0;
+    void cube(double x, double y, double z) {
+      final tint = vm.Vector4(
+        0.25 + 0.75 * (index % 3) / 2,
+        0.25 + 0.75 * ((index ~/ 3) % 3) / 2,
+        0.9,
+        1,
+      );
+      scene.add(
+        Node(
+          name: 'cube${index++}',
+          mesh: Mesh(
+            CuboidGeometry(vm.Vector3.all(1)),
+            UnlitMaterial()..baseColorFactor = tint,
+          ),
+        )..position = vm.Vector3(x, y, z),
+      );
+    }
+
+    for (var row = -1; row <= 1; row++) {
+      for (var column = -1; column <= 1; column++) {
+        cube(column * 1.6, row * 1.6, 6);
+      }
+    }
+    for (var row = -1; row <= 1; row++) {
+      for (var column = -4; column <= 4; column++) {
+        cube(column * 1.6, row * 1.6, -6);
+      }
+    }
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3.zero(),
+        target: vm.Vector3(0, 0, 1),
+      ),
+    );
+  }, colorPassCounters: const {'draws': 9, 'submitted': 36, 'culled': 27}),
+
+  // A hand-written vertex/fragment pair driven through ShaderMaterial, with no
+  // engine vertex shader involved. The vertex stage displaces the grid along
+  // its normal from a vertex-stage uniform block, so a backend that fails to
+  // compile the pair, mismatches the described layout, or drops the vertex
+  // uniform draws a flat or empty surface instead of a ripple.
+  SmokeScene('raw_shader_pair', () {
+    final material =
+        ShaderMaterial(
+          vertexShader: _rawPairLibrary!['RawPairVertex']!,
+          fragmentShader: _rawPairLibrary!['RawPairFragment']!,
+        )..setUniformBlockFromFloats('TintInfo', [
+          0.45, 0.85, 1.0, 1.0, // crest
+          0.04, 0.16, 0.42, 1.0, // trough
+        ]);
+    // Fixed time, so the frame is deterministic.
+    material.setUniformBlock(
+      'RippleInfo',
+      ByteData.sublistView(Float32List.fromList([1.2, 0.3, 0.22, 1.0])),
+      stage: ShaderStage.vertex,
+    );
+
+    const n = 48;
+    const size = 3.0;
+    final count = (n + 1) * (n + 1);
+    final positions = Float32List(count * 3);
+    final normals = Float32List(count * 3);
+    var v = 0;
+    for (var r = 0; r <= n; r++) {
+      for (var c = 0; c <= n; c++) {
+        positions[v * 3] = (c / n - 0.5) * size;
+        positions[v * 3 + 2] = (r / n - 0.5) * size;
+        normals[v * 3 + 1] = 1.0;
+        v++;
+      }
+    }
+    final indices = <int>[];
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        final i0 = r * (n + 1) + c;
+        final i2 = i0 + (n + 1);
+        indices.addAll([i0, i2, i0 + 1, i0 + 1, i2, i2 + 1]);
+      }
+    }
+    final scene = Scene()..environmentIntensity = 0.0;
+    scene.add(
+      Node(
+        mesh: Mesh(
+          MeshGeometry.fromArrays(
+            positions: positions,
+            normals: normals,
+            indices: indices,
+          ),
+          material,
+        ),
+      ),
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 2.6, 3.4),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }, preload: loadSmokeMaterials),
+
+  // A caller-defined vertex format: two boxes in a 16-byte packed vertex
+  // (a float position stream plus one packed code per vertex) drawn by the
+  // engine's lit material, casting onto a mesh with no texture coordinates
+  // or colors. The left box declares a position-only depth vertex; the right
+  // one leaves depth to its full vertex shader. A backend that misreads the
+  // second stream draws black or garbled boxes, and a broken depth path
+  // drops a shadow.
+  SmokeScene('packed_vertex_format', () {
+    // Dim ambient, so both shadows read against the ground.
+    final scene = Scene()..environmentIntensity = 0.3;
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(0.6, -1.0, 0.7),
+        DirectionalLight(castsShadow: true, shadowMaxDistance: 20.0),
+      ),
+    );
+    final lit = PhysicallyBasedMaterial()
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.8;
+    // Normals are generated; texture coordinates, colors, and tangents are
+    // absent, so they bind the shared default streams.
+    scene.add(
+      Node(
+        mesh: Mesh(
+          MeshGeometry.fromArrays(
+            positions: Float32List.fromList([
+              -1.6, 0, -1.3, //
+              1.6, 0, -1.3, //
+              -1.6, 0, 1.3, //
+              1.6, 0, 1.3, //
+            ]),
+            indices: const [0, 2, 1, 1, 2, 3],
+          ),
+          lit,
+        ),
+      ),
+    );
+    final library = _rawPairLibrary!;
+    final depthVertex = library['PackedVertexDepth']!;
+    for (final (x, z, palette, declaresDepth) in [
+      (0.75, -0.65, 0, true),
+      (-0.75, 0.65, 1, false),
+    ]) {
+      final geometry = _packedBox(0.3, palette)
+        ..setVertexShader(library['PackedVertex']!);
+      if (declaresDepth) {
+        geometry.setDepthOnlyVertex(
+          depthVertex,
+          positionStream: const VertexBufferDescriptor(
+            strideInBytes: 12,
+            attributes: [
+              VertexAttributeDescriptor(
+                name: 'position',
+                format: gpu.VertexFormat.float32x3,
+              ),
+            ],
+          ),
+        );
+      }
+      scene.add(
+        Node(mesh: Mesh(geometry, lit))
+          ..localTransform =
+              vm.Matrix4.translation(vm.Vector3(x, 0.3, z)) *
+              vm.Matrix4.rotationY(0.5),
+      );
+    }
+    return (scene: scene, camera: _shadowCamera());
+  }, preload: loadSmokeMaterials),
+
+  // A pre-baked KTX2 radiance cubemap loaded straight from file bytes, with no
+  // prefilter at load. Each cube face is a different saturated color and each
+  // mip level is a dimmer step of the same ladder, so face order, handedness,
+  // and the mip-to-roughness mapping are all readable off the reflections.
+  // Head-on spheres put the +Z face at the center, the four side faces in a
+  // ring, and -Z at the silhouette. Covers the cube-mip layout (Metal/Vulkan)
+  // and the equirect band-atlas fallback (GLES/WebGL2) from one fixture.
+  SmokeScene('prebaked_ibl', () {
+    final scene = Scene()..environment = _prebakedIblEnvironment!;
+    Node sphere(double x, double y, vm.Vector4 color, double roughness) => Node(
+      mesh: Mesh(
+        SphereGeometry(radius: 0.55),
+        PhysicallyBasedMaterial()
+          ..baseColorFactor = color
+          ..metallicFactor = 1.0
+          ..roughnessFactor = roughness
+          ..vertexColorWeight = 0.0,
+      ),
+    )..localTransform = vm.Matrix4.translation(vm.Vector3(x, y, 0));
+    // A tinted metal for the roughness sweep, so the neutral mirror stays
+    // distinguishable from the smoothest of the three. World x runs right to
+    // left on screen from a camera on +z, so the sweep is authored mirrored
+    // and reads 0.0, 0.4, 0.9, mirror in the frame.
+    final gold = vm.Vector4(0.95, 0.80, 0.45, 1.0);
+    scene.add(sphere(0.75, 0.75, gold, 0.0));
+    scene.add(sphere(-0.75, 0.75, gold, 0.4));
+    scene.add(sphere(0.75, -0.75, gold, 0.9));
+    scene.add(sphere(-0.75, -0.75, vm.Vector4(0.97, 0.97, 0.97, 1.0), 0.0));
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0, 4.2),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }, preload: loadPrebakedIbl),
+
+  // A baked lightmap beside its control. The left quad takes its diffuse
+  // ambient from the environment's spherical harmonics; the middle one, same
+  // material otherwise, replaces that ambient with a bake on UV1 scaled by a
+  // nonneutral intensity. The small right quad carries an RGBM-encoded bake,
+  // so the decode branch renders too; its falloff lives in the alpha, so
+  // reading it as plain linear radiance flattens the hot core into a
+  // near-uniform bright patch.
+  SmokeScene('baked_lightmap', () {
+    final scene = Scene();
+    final geometry = _lightmapQuad();
+    PhysicallyBasedMaterial base() => PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.82, 0.82, 0.84, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.85
+      ..vertexColorWeight = 0.0
+      ..doubleSided = true;
+    void quad(double x, double size, PhysicallyBasedMaterial material) {
+      scene.add(
+        Node(mesh: Mesh(geometry, material))
+          ..localTransform =
+              vm.Matrix4.translation(vm.Vector3(x, 0, 0)) *
+              vm.Matrix4.diagonal3Values(size, size, size),
+      );
+    }
+
+    // World x runs right to left on screen from a camera on +z, so the row is
+    // authored mirrored and reads control, bake, RGBM bake in the frame.
+    quad(1.35, 1.05, base());
+    quad(
+      0.05,
+      1.05,
+      base()
+        ..lightmapTexture = _gradientLightmap()
+        ..lightmapIntensity = 1.9,
+    );
+    quad(
+      -1.35,
+      0.75,
+      base()
+        ..lightmapTexture = _rgbmLightmap()
+        ..lightmapRgbm = true,
+    );
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 0, 5.4),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }),
+
+  // Cascaded shadows down a long corridor, with the first split pinned and a
+  // wide overlap. Splits land about five, ten, and seventeen units out, so
+  // three hand-offs cross the near half of the corridor where there is screen
+  // area to read them. A rail running the whole length casts one continuous
+  // shadow stripe over all three, and the pillars sample each depth range; the
+  // hand-offs must read as a smooth softening, not as stripes or a hard seam.
+  SmokeScene('cascade_shaping', () {
+    final scene = Scene();
+    // A dim ambient, so the cast shadows carry real contrast against the sun
+    // rather than washing out.
+    scene.environmentIntensity = 0.3;
+    scene.add(
+      _directionalLightNode(
+        // Grazing and pointed back toward the camera, so shadows are long and
+        // fall in front of their casters instead of hiding behind them.
+        vm.Vector3(-0.34, -0.62, 0.71),
+        DirectionalLight(
+          intensity: 3.5,
+          castsShadow: true,
+          shadowMaxDistance: 26.0,
+          shadowCascadeCount: 4,
+          firstCascadeFarBound: 5.0,
+          cascadeOverlap: 0.3,
+          // Below the default, so each cascade's own texel size is visible and
+          // a hand-off has something to blend between.
+          shadowMapResolution: 512,
+          shadowSoftness: 0.06,
+        ),
+      ),
+    );
+    final material = PhysicallyBasedMaterial()
+      ..baseColorFactor = vm.Vector4(0.62, 0.61, 0.58, 1.0)
+      ..metallicFactor = 0.0
+      ..roughnessFactor = 0.9
+      ..vertexColorWeight = 0.0;
+    // A narrow strip rather than a broad field, so the frame corners stay the
+    // magenta clear while the corridor runs to the horizon.
+    scene.add(
+      Node(mesh: Mesh(PlaneGeometry(width: 3.5, depth: 44.0), material))
+        ..localTransform = vm.Matrix4.translation(vm.Vector3(0, 0, -14.0)),
+    );
+    // The rail whose unbroken shadow crosses every hand-off.
+    scene.add(
+      Node(
+        mesh: Mesh(CuboidGeometry(vm.Vector3(0.14, 0.14, 32.0)), material),
+      )..localTransform = vm.Matrix4.translation(vm.Vector3(0.95, 1.35, -10.0)),
+    );
+    final pillar = CuboidGeometry(vm.Vector3(0.24, 1.7, 0.24));
+    for (var i = 0; i < 9; i++) {
+      scene.add(
+        Node(mesh: Mesh(pillar, material))
+          ..localTransform = vm.Matrix4.translation(
+            vm.Vector3(i.isEven ? 0.55 : -0.55, 0.85, 4.0 - i * 4.0),
+          ),
+      );
+    }
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 3.2, 9.0),
+        target: vm.Vector3(0, 0.5, -12.0),
+      ),
+    );
+  }),
+
+  // Per-instance custom attributes: one instanced grid whose `.fmat` declares a
+  // vec4 tint and a float, each instance carrying its own values. The tint
+  // sweeps red to blue across the grid and dark to bright along it, and the
+  // float lifts each cube (vertex stage) while ramping its gloss (fragment
+  // stage), so a mispacked instance record scrambles the gradient or flattens
+  // the staircase. The light casts, and the shadow pass runs the same vertex
+  // variant, so each cube's shadow follows it up the staircase.
+  SmokeScene('instance_attributes', () {
+    final scene = Scene();
+    scene.add(
+      _directionalLightNode(
+        vm.Vector3(-0.35, -1.0, -0.45),
+        DirectionalLight(
+          intensity: 2.5,
+          castsShadow: true,
+          shadowMaxDistance: 20.0,
+        ),
+      ),
+    );
+    scene.add(
+      Node(
+        mesh: Mesh(
+          PlaneGeometry(width: 3.8, depth: 3.8),
+          PhysicallyBasedMaterial()
+            ..baseColorFactor = vm.Vector4(0.62, 0.62, 0.62, 1.0)
+            ..roughnessFactor = 0.9,
+        ),
+      ),
+    );
+    const n = 5;
+    const spacing = 0.72;
+    final grid = InstancedMesh(
+      geometry: CuboidGeometry(vm.Vector3(0.44, 0.44, 0.44)),
+      material: _fmatMaterial('InstanceGrid'),
+    );
+    for (var row = 0; row < n; row++) {
+      for (var col = 0; col < n; col++) {
+        final u = col / (n - 1), v = row / (n - 1);
+        final index = grid.addInstance(
+          vm.Matrix4.translation(
+            vm.Vector3((col - 2) * spacing, 0.22, (row - 2) * spacing),
+          ),
+        );
+        grid.setInstanceAttribute(
+          index,
+          'tint',
+          vm.Vector4(0.9 * u, 0.15 + 0.6 * v, 0.9 * (1.0 - u), 1.0),
+        );
+        grid.setInstanceAttribute(index, 'lift', (u + v) * 0.5);
+      }
+    }
+    scene.add(Node()..addComponent(InstancedMeshComponent(grid)));
+    return (
+      scene: scene,
+      camera: PerspectiveCamera(
+        position: vm.Vector3(0, 4.0, 4.2),
+        target: vm.Vector3.zero(),
+      ),
+    );
+  }, preload: loadSmokeMaterials),
 ];
+
+/// A near red square in front of a far green wall, for the anti-aliasing
+/// switch probe. Not part of [kSmokeScenes]; its test samples the center
+/// pixel numerically after switching the scene from MSAA to none. Both
+/// surfaces live in one mesh with the wall's triangles indexed after the
+/// square's, so the draw order is fixed regardless of sorting; a frame that
+/// lost its depth test paints the wall over the square and the center reads
+/// green instead of red.
+({Scene scene, PerspectiveCamera camera}) buildDepthPairingScene() {
+  final scene = Scene()
+    ..toneMapping = ToneMappingMode.linear
+    ..environment = EnvironmentMap.empty();
+  final positions = <double>[];
+  final colors = <double>[];
+  final indices = <int>[];
+  // Emits a camera-facing square with both windings, so the probe does not
+  // depend on the cull mode.
+  void square(double half, double z, List<double> color) {
+    final base = positions.length ~/ 3;
+    for (final (x, y) in [
+      (-half, -half),
+      (half, -half),
+      (half, half),
+      (-half, half),
+    ]) {
+      positions.addAll([x, y, z]);
+      colors.addAll(color);
+    }
+    indices.addAll([base, base + 1, base + 2, base, base + 2, base + 3]);
+    indices.addAll([base, base + 2, base + 1, base, base + 3, base + 2]);
+  }
+
+  square(0.5, -2.0, [1.0, 0.0, 0.0, 1.0]);
+  square(3.0, -6.0, [0.0, 1.0, 0.0, 1.0]);
+  final geometry = MeshGeometry.fromArrays(
+    positions: Float32List.fromList(positions),
+    colors: Float32List.fromList(colors),
+    indices: indices,
+  );
+  scene.add(
+    Node(mesh: Mesh(geometry, UnlitMaterial()..vertexColorWeight = 1.0)),
+  );
+  return (
+    scene: scene,
+    camera: PerspectiveCamera(
+      position: vm.Vector3(0, 0, 3.0),
+      target: vm.Vector3(0, 0, -6.0),
+    ),
+  );
+}
 
 /// Renders one [SmokeScene] into a fixed-size [RepaintBoundary] over the
 /// magenta clear.
@@ -494,12 +3383,15 @@ class SmokeSceneView extends StatefulWidget {
   final SmokeScene scene;
 
   @override
-  State<SmokeSceneView> createState() => _SmokeSceneViewState();
+  State<SmokeSceneView> createState() => SmokeSceneViewState();
 }
 
-class _SmokeSceneViewState extends State<SmokeSceneView> {
+class SmokeSceneViewState extends State<SmokeSceneView> {
   late final Scene _scene;
-  late final PerspectiveCamera _camera;
+  late final Camera _camera;
+
+  /// The rendered scene, for the test's frame diagnostics.
+  Scene get scene => _scene;
 
   @override
   void initState() {
@@ -508,10 +3400,10 @@ class _SmokeSceneViewState extends State<SmokeSceneView> {
     _scene = setup.scene;
     _camera = setup.camera;
 
-    // The first paint happens before flutter_scene's static resources finish
-    // loading and is skipped; this view is otherwise static, so trigger one
-    // repaint when initialization completes so the scene actually renders.
-    Scene.initializeStaticResources().then((_) {
+    // The first paint happens before flutter_scene's resources finish loading
+    // and is skipped; this view is otherwise static, so trigger one repaint
+    // once they have, including the ones that otherwise load on first use.
+    Scene.preload(smaa: true).then((_) {
       if (mounted) setState(() {});
     });
   }
@@ -521,13 +3413,13 @@ class _SmokeSceneViewState extends State<SmokeSceneView> {
     return RepaintBoundary(
       key: smokeSceneKey,
       child: SizedBox(
-        width: kSmokeSize,
-        height: kSmokeSize,
+        width: kSmokeSize.toDouble(),
+        height: kSmokeSize.toDouble(),
         child: Container(
           color: kSmokeClear,
           child: CustomPaint(
             size: Size.infinite,
-            painter: _SmokePainter(_scene, _camera),
+            painter: _SmokePainter(widget.scene, _scene, _camera),
           ),
         ),
       ),
@@ -536,13 +3428,19 @@ class _SmokeSceneViewState extends State<SmokeSceneView> {
 }
 
 class _SmokePainter extends CustomPainter {
-  _SmokePainter(this.scene, this.camera);
+  _SmokePainter(this.smoke, this.scene, this.camera);
 
+  final SmokeScene smoke;
   final Scene scene;
-  final PerspectiveCamera camera;
+  final Camera camera;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final custom = smoke.paint;
+    if (custom != null) {
+      custom(scene, camera, canvas, size);
+      return;
+    }
     scene.render(camera, canvas, viewport: Offset.zero & size);
   }
 
