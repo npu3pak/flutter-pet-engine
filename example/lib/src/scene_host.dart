@@ -337,8 +337,18 @@ class DemoSceneHost extends SceneHost {
   bool _disposed = false;
   bool _refreshScheduled = false;
 
-  /// Отложенное обновление интерфейса после изменения сцены движком.
+  int _lastControllerVisualRevision = -1;
+
+  /// Отложенное обновление интерфейса после структурного изменения сцены
+  /// движком (загрузка, слои, skybox, состав документа). Покадровые
+  /// уведомления (камера, динамика, спрайты) оболочку не перестраивают.
   void _onControllerChanged() {
+    final controller = _controller;
+    if (controller != null) {
+      final revision = controller.visualRevision;
+      if (revision == _lastControllerVisualRevision) return;
+      _lastControllerVisualRevision = revision;
+    }
     if (_refreshScheduled || _disposed) return;
     _refreshScheduled = true;
     scheduleMicrotask(() {
@@ -553,6 +563,7 @@ class DemoSceneHost extends SceneHost {
     // модели) без ручного обновления. Уведомление откладывается: контроллер
     // может меняться во время сборки кадра, и синхронный notifyListeners
     // привёл бы к setState во время build.
+    _lastControllerVisualRevision = controller.visualRevision;
     controller.addListener(_onControllerChanged);
     _resources = controller.resources;
     _controller = controller;

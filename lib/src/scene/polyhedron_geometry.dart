@@ -98,7 +98,7 @@ SceneGeometry? buildPolyFaceGeometryRaw({
       builder.addTriangle(indices[0], indices[1], indices[2]);
     }
   }
-  return builder.build();
+  return builder.build(deferUpload: true);
 }
 
 /// The document path of [buildPolyFaceGeometryRaw]: the object's default

@@ -221,6 +221,7 @@ class ModelNode extends SceneNode {
   set wireframe(WireframeStyle? value) {
     if (wireframe == value) return;
     super.wireframe = value;
+    controller.markWireframeChanged();
     controller.rebuild();
   }
 
@@ -238,6 +239,7 @@ class ModelNode extends SceneNode {
     } else {
       if (!_wireframeFaces.remove(faceKey)) return;
     }
+    controller.markWireframeChanged();
     controller.rebuild();
   }
 

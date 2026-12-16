@@ -252,19 +252,46 @@ class BillboardGeometry extends Geometry {
   }
 
   void _recomputeBounds(int count) {
-    final aabb = billboardLocalBounds(
-      _instanceData,
-      count,
-      _nodeAxisScales,
-      _scaleSizesWithNode ? _nodeSizeScale : 1.0,
-    );
-    if (aabb == null) {
-      setLocalBounds(null, null);
+    if (count == 0) {
+      if (localBounds != null) setLocalBounds(null, null);
       return;
     }
-    final center = (aabb.min + aabb.max) * 0.5;
-    final radius = (aabb.max - aabb.min).length * 0.5;
-    setLocalBounds(aabb, vm.Sphere.centerRadius(center, radius));
+    final sizeScale = _scaleSizesWithNode ? _nodeSizeScale : 1.0;
+    final padX = sizeScale / math.max(_nodeAxisScales.x, 1e-6);
+    final padY = sizeScale / math.max(_nodeAxisScales.y, 1e-6);
+    final padZ = sizeScale / math.max(_nodeAxisScales.z, 1e-6);
+    final data = _instanceData;
+    var minX = double.infinity, minY = double.infinity, minZ = double.infinity;
+    var maxX = double.negativeInfinity,
+        maxY = double.negativeInfinity,
+        maxZ = double.negativeInfinity;
+    for (var i = 0; i < count; i++) {
+      final o = i * floatsPerInstance;
+      final r = 0.5 * (data[o + 3].abs() + data[o + 4].abs());
+      final rx = r * padX, ry = r * padY, rz = r * padZ;
+      final x = data[o], y = data[o + 1], z = data[o + 2];
+      if (x - rx < minX) minX = x - rx;
+      if (y - ry < minY) minY = y - ry;
+      if (z - rz < minZ) minZ = z - rz;
+      if (x + rx > maxX) maxX = x + rx;
+      if (y + ry > maxY) maxY = y + ry;
+      if (z + rz > maxZ) maxZ = z + rz;
+    }
+    final existing = localBounds;
+    if (existing != null &&
+        existing.min.x == minX &&
+        existing.min.y == minY &&
+        existing.min.z == minZ &&
+        existing.max.x == maxX &&
+        existing.max.y == maxY &&
+        existing.max.z == maxZ) {
+      return;
+    }
+    final min = vm.Vector3(minX, minY, minZ);
+    final max = vm.Vector3(maxX, maxY, maxZ);
+    final center = (min + max) * 0.5;
+    final radius = (max - min).length * 0.5;
+    setLocalBounds(vm.Aabb3.minMax(min, max), vm.Sphere.centerRadius(center, radius));
   }
 
   @override

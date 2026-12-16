@@ -108,6 +108,27 @@ void main() {
       expect(command.name, 'a');
     });
 
+    test('regress разбирает список фич, задержку и save', () {
+      final command =
+          parseDeeplink(
+                Uri.parse(
+                  'pet-engine-example://regress?features=a,b&delay=0&save=0&panels=show',
+                ),
+              )!
+              as RegressCommand;
+      expect(command.featureIds, ['a', 'b']);
+      expect(command.delayMs, 0);
+      expect(command.saveFailures, isFalse);
+      expect(command.panelsHidden, isFalse);
+
+      final all =
+          parseDeeplink(Uri.parse('pet-engine-example://regress'))!
+              as RegressCommand;
+      expect(all.featureIds, isEmpty);
+      expect(all.delayMs, kRegressDefaultDelayMs);
+      expect(all.saveFailures, isTrue);
+    });
+
     test('screen открывает служебный экран', () {
       final command =
           parseDeeplink(Uri.parse('pet-engine-example://screen?name=about'))!

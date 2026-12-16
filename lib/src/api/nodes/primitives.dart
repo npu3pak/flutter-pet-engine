@@ -322,18 +322,26 @@ class SpriteNode extends SceneNode {
     super.name,
     super.layer,
     SceneTexture? texture,
-    this.width = 1,
-    this.height = 1,
+    double width = 1,
+    double height = 1,
     double yaw = 0,
-    this.billboard = false,
+    bool billboard = false,
     SpriteOrientation orientation = SpriteOrientation.vertical,
-  }) : _yaw = yaw,
+    SceneMaterial? material,
+  }) : _width = width,
+       _height = height,
+       _yaw = yaw,
+       _billboard = billboard,
        _orientation = orientation {
-    material = SceneMaterial.unlit(
-      texture: texture,
-      doubleSided: true,
-      alphaMode: SceneAlphaMode.blend,
-    );
+    // A caller-passed material is used as-is (sharing one material/geometry
+    // between sprites lets the fork instance-batch them); otherwise a sprite
+    // material is created from [texture].
+    this.material = material ??
+        SceneMaterial.unlit(
+          texture: texture,
+          doubleSided: true,
+          alphaMode: SceneAlphaMode.blend,
+        );
     engine.transform = _spriteMatrix(vm.Vector3.zero(), _yaw, _orientation);
   }
 
@@ -348,8 +356,24 @@ class SpriteNode extends SceneNode {
     markChanged();
   }
 
-  double width;
-  double height;
+  double _width;
+  double _height;
+
+  double get width => _width;
+  set width(double value) {
+    if (_width == value) return;
+    _width = value;
+    _geometry = null;
+    markChanged();
+  }
+
+  double get height => _height;
+  set height(double value) {
+    if (_height == value) return;
+    _height = value;
+    _geometry = null;
+    markChanged();
+  }
 
   double _yaw;
 
@@ -362,8 +386,15 @@ class SpriteNode extends SceneNode {
     _reorient();
   }
 
+  bool _billboard = false;
+
   /// Whether the card turns to the camera every frame.
-  bool billboard;
+  bool get billboard => _billboard;
+  set billboard(bool value) {
+    if (_billboard == value) return;
+    _billboard = value;
+    markChanged();
+  }
 
   SpriteOrientation _orientation;
 
@@ -393,7 +424,7 @@ class SpriteNode extends SceneNode {
 
   /// The card quad.
   SceneGeometry get geometry =>
-      _geometry ??= SceneGeometry.plane(width: width, depth: height);
+      _geometry ??= SceneGeometry.plane(width: _width, depth: _height);
 
   @override
   Iterable<SceneGeometry> get pickGeometries => [geometry];

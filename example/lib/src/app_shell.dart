@@ -324,7 +324,153 @@ class _AppShellState extends State<AppShell> {
       case SettingsCommand(:final values):
         _applySceneSettings(values);
         return const {'ok': true};
+      case final RegressCommand regress:
+        return _runRegress(regress);
     }
+  }
+
+  /// Быстрый регресс: открывает переданные фичи по очереди в одном процессе
+  /// и возвращает компактные метрики кадров. PNG сохраняется только для
+  /// подозрительных фич (пустой/не готовый кадр); `save=0` отключает запись.
+  Future<Map<String, Object?>> _runRegress(RegressCommand command) async {
+    await _engineReady;
+    if (!mounted || _engineError != null) {
+      return {'ok': false, 'error': 'движок не готов: $_engineError'};
+    }
+    final specs = <FeatureSpec>[];
+    final missing = <String>[];
+    if (command.featureIds.isEmpty) {
+      specs.addAll(_features);
+    } else {
+      for (final id in command.featureIds) {
+        final spec = _featureById(id);
+        if (spec == null) {
+          missing.add(id);
+        } else {
+          specs.add(spec);
+        }
+      }
+    }
+    final wasHidden = _panelsHidden;
+    await _setPanelsHidden(command.panelsHidden);
+    final totalSw = Stopwatch()..start();
+    final results = <Map<String, Object?>>[];
+    try {
+      for (final spec in specs) {
+        final sw = Stopwatch()..start();
+        final item = <String, Object?>{'id': spec.id};
+        try {
+          final opened = await _openFeatureFromDeeplink(spec.id, const {});
+          if (!opened) {
+            item
+              ..['ok'] = false
+              ..['error'] = 'фича не открылась';
+            results.add(item);
+            continue;
+          }
+          final name = 'reg_${sanitizeScreenshotName(spec.id)}';
+          var result = await _captureScreenshot(
+            name: name,
+            region: kScreenshotRegionViewport,
+            delayMs: command.delayMs,
+            scale: null,
+          );
+          if (result == null) {
+            item
+              ..['ok'] = false
+              ..['error'] = 'снимок не сделан';
+            results.add(item);
+            continue;
+          }
+          var content = await analyzeFrameContent(result.pngBytes);
+          // Асинхронные сцены (например, загрузка уровня/glTF) могут ещё не
+          // успеть смонтироваться к первому кадру: делаем короткие повторные
+          // снимки, пока кадр не станет непустым (с ограничением по времени).
+          for (var attempt = 0;
+              attempt < 4 &&
+                  (content == null || content.content < 0.005);
+              attempt++) {
+            await Future<void>.delayed(const Duration(milliseconds: 400));
+            if (!mounted) break;
+            final retry = await _captureScreenshot(
+              name: name,
+              region: kScreenshotRegionViewport,
+              delayMs: 0,
+              scale: null,
+            );
+            if (retry == null) break;
+            result = retry;
+            content = await analyzeFrameContent(result.pngBytes);
+          }
+          final captured = result;
+          if (captured == null) {
+            item
+              ..['ok'] = false
+              ..['error'] = 'снимок не сделан';
+            results.add(item);
+            continue;
+          }
+          final placeholders = await analyzePlaceholders(captured.pngBytes);
+          final meta = captured.meta;
+          final ready = meta['ready'] == true;
+          final error = meta['error'];
+          final contentValue = content?.content;
+          final flags = <String>[];
+          if (!ready) flags.add('not_ready');
+          if (error != null) flags.add('error');
+          if (contentValue == null || contentValue < 0.005) {
+            flags.add('low_content');
+          }
+          if ((placeholders?.fuchsia ?? 0) > 0) flags.add('fuchsia');
+          if ((placeholders?.gray ?? 0) > 0) flags.add('gray');
+          final suspect =
+              !ready ||
+              error != null ||
+              contentValue == null ||
+              contentValue < 0.005;
+          if (suspect) flags.add('suspect');
+          final bg = content?.background;
+          item.addAll({
+            'ok': true,
+            'ready': ready,
+            'status': meta['status'],
+            'error': error,
+            'fps': meta['fps'],
+            'content': contentValue,
+            'contentBackground': bg == null ? null : [bg.$1, bg.$2, bg.$3],
+            'fuchsia': placeholders?.fuchsia,
+            'gray': placeholders?.gray,
+            'samples': placeholders?.sampled ?? content?.sampled,
+            'flags': flags,
+            'suspect': suspect,
+            'saved': false,
+          });
+          if (suspect && command.saveFailures) {
+            item['path'] = await _saveScreenshot(captured);
+            item['saved'] = true;
+          }
+        } catch (e) {
+          item
+            ..['ok'] = false
+            ..['error'] = '$e';
+        }
+        item['ms'] = sw.elapsedMilliseconds;
+        results.add(item);
+      }
+    } finally {
+      await _setPanelsHidden(wasHidden);
+    }
+    totalSw.stop();
+    final suspectCount = results
+        .where((r) => r['suspect'] == true || r['ok'] != true)
+        .length;
+    return {
+      'ok': true,
+      'features': results,
+      'missing': missing,
+      'suspectCount': suspectCount,
+      'elapsedMs': totalSw.elapsedMilliseconds,
+    };
   }
 
   /// Применяет настройки сцены из команды `settings`: туман, SSAO, тени,
@@ -522,7 +668,7 @@ class _AppShellState extends State<AppShell> {
   }
 
   /// Сохраняет снимок и печатает путь в журнал.
-  Future<void> _saveScreenshot(ScreenshotResult result) async {
+  Future<String> _saveScreenshot(ScreenshotResult result) async {
     final saver = widget.screenshotSaver;
     final path = saver != null
         ? await saver(result.name, result.pngBytes, result.meta)
@@ -533,6 +679,7 @@ class _AppShellState extends State<AppShell> {
             result.meta,
           );
     _logDeeplink('снимок: $path');
+    return path;
   }
 
   /// Карточка снимка: сцена, параметры, настройки, версии.

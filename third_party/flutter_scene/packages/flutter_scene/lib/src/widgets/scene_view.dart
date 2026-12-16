@@ -126,6 +126,7 @@ class SceneView extends StatefulWidget {
     this.warmUp = false,
     this.warmUpAllShadingTiers = false,
     this.warmUpExtraNodes = const [],
+    this.warmUpSliceBudget = const Duration(milliseconds: 50),
     this.debugWidgetInput = false,
     this.children = const [],
   }) : environment = null,
@@ -175,6 +176,7 @@ class SceneView extends StatefulWidget {
     this.warmUp = false,
     this.warmUpAllShadingTiers = false,
     this.warmUpExtraNodes = const [],
+    this.warmUpSliceBudget = const Duration(milliseconds: 50),
     this.debugWidgetInput = false,
     this.children = const [],
   }) : scene = null,
@@ -324,6 +326,10 @@ class SceneView extends StatefulWidget {
   /// compile too (see [Scene.warmUp]'s `extraNodes`), such as content the app
   /// adds after the reveal.
   final List<Node> warmUpExtraNodes;
+
+  /// Per-offscreen-frame time budget of [Scene.warmUp] when [warmUp] is on
+  /// (defaults to 50 ms).
+  final Duration warmUpSliceBudget;
 
   /// Resolves the camera for a single-view frame.
   ///
@@ -609,7 +615,7 @@ class _SceneViewState extends State<SceneView>
       // In slices, so a slow device keeps answering input while it compiles.
       await _scene.warmUp(
         _warmUpViews(),
-        sliceBudget: const Duration(milliseconds: 50),
+        sliceBudget: widget.warmUpSliceBudget,
         allShadingTiers: widget.warmUpAllShadingTiers,
         extraNodes: widget.warmUpExtraNodes,
       );

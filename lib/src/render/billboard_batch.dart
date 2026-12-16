@@ -104,6 +104,45 @@ class BillboardBatch {
     );
   }
 
+  /// Scalar variant of [setInstance]: writes the per-instance fields straight
+  /// into the flat instance buffer without temporary [vm.Vector3] /
+  /// [vm.Vector4] objects. Per-frame packers use this on their hot path.
+  void setInstanceValues(
+    int index, {
+    required double x,
+    required double y,
+    required double z,
+    required double width,
+    required double height,
+    double rotation = 0.0,
+    double r = 1.0,
+    double g = 1.0,
+    double b = 1.0,
+    double a = 1.0,
+    double frame = 0.0,
+    double vx = 0.0,
+    double vy = 0.0,
+    double vz = 0.0,
+  }) {
+    assert(index >= 0 && index < capacity);
+    final o = index * BillboardGeometry.floatsPerInstance;
+    final d = geometry.instanceData;
+    d[o] = x;
+    d[o + 1] = y;
+    d[o + 2] = z;
+    d[o + 3] = width;
+    d[o + 4] = height;
+    d[o + 5] = rotation;
+    d[o + 6] = r;
+    d[o + 7] = g;
+    d[o + 8] = b;
+    d[o + 9] = a;
+    d[o + 10] = frame;
+    d[o + 11] = vx;
+    d[o + 12] = vy;
+    d[o + 13] = vz;
+  }
+
   /// Sets the number of live instances drawn this frame.
   void commit(int count) => geometry.commit(count);
 

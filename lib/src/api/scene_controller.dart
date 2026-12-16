@@ -39,6 +39,7 @@ import 'nodes/primitives.dart';
 import 'nodes/scene_node.dart';
 import 'nodes/skybox_node.dart';
 import 'picking.dart';
+import 'viewport/scene_view_spec.dart';
 import 'quality/quality_controller.dart';
 import 'quality/quality_settings.dart';
 import 'resources/scene_resources.dart';
@@ -59,7 +60,8 @@ typedef SceneFrameListener = void Function(
 /// Applications create one controller, `open` a project into it, add nodes
 /// and place a `SceneViewport` in the widget tree. The controller is a
 /// [ChangeNotifier] for interface updates.
-class SceneController extends ChangeNotifier implements SceneNodeHost {
+class SceneController extends ChangeNotifier
+    implements SceneNodeHost, SceneNodeStructureHost {
   SceneController({this.mergeStatic = true}) {
     cameraNode.attachToHost(this);
   }
@@ -71,7 +73,8 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   /// The node the camera is attached to; effect nodes may be parented to it.
   final GroupNode cameraNode = GroupNode(id: 'camera', name: 'camera');
 
-  final ShaderLibrary _shaders = ShaderLibrary();
+  late final ShaderLibrary _shaders =
+      ShaderLibrary(onLoaded: _onShaderLibraryChanged);
 
   /// The `.fmat` shader library of this controller.
   ShaderLibrary get shaders => _shaders;
@@ -231,10 +234,13 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
       }
     }
     _rebuildCount++;
+    _billboardDirty = true;
+    _linesDirty = true;
     _syncDocumentNodes();
     _refreshWireframes();
     _revision++;
     notifyListeners();
+    scheduleWarmUp();
   }
 
   int _rebuildCount = 0;
@@ -276,6 +282,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     // Wireframes are built in world space: they must follow the moved and
     // rotated objects too. Only the changed elements are refreshed.
     final changed = <String>{...?translated?.keys, ...?rotated?.keys};
+    _billboardDirty = true;
     _refreshWireframes(only: changed.isEmpty ? null : changed);
     _revision++;
     notifyListeners();
@@ -316,24 +323,32 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
       if (_documentNodes.isEmpty) return;
       final stale = _documentNodes.values.toList();
       _documentNodes.clear();
+      _invalidateRegistry();
+      _bumpVisual();
       for (final node in stale) {
         node.dispose();
       }
       return;
     }
     final alive = <String>{};
+    var changed = false;
     for (final object in model.objects) {
       alive.add(object.id);
       final existing = _documentNodes[object.id];
       if (existing != null && identical(existing.object, object)) continue;
       existing?.dispose();
       _documentNodes[object.id] = ModelNode(this, model, object);
+      changed = true;
     }
     _documentNodes.removeWhere((id, node) {
       if (alive.contains(id)) return false;
       node.dispose();
+      changed = true;
       return true;
     });
+    if (!changed) return;
+    _invalidateRegistry();
+    _bumpVisual();
   }
 
   void _setStatus(SceneLoadPhase phase, double fraction, String label) {
@@ -343,6 +358,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
       label: label,
       errors: _status.errors,
     );
+    _bumpVisual();
     notifyListeners();
   }
 
@@ -357,6 +373,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
       label: 'Готово',
       errors: errors,
     );
+    _bumpVisual();
     notifyListeners();
   }
 
@@ -369,6 +386,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
         SceneLoadError(resource: resource, reason: '$error'),
       ],
     );
+    _bumpVisual();
     notifyListeners();
   }
 
@@ -376,6 +394,63 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
 
   final List<SceneNode> _roots = [];
   final Map<String, SceneNode> _byId = {};
+
+  /// Cached results of [nodesOfType], keyed by the requested type. Cleared
+  /// whenever the registry changes (attach/detach/dispose/document sync).
+  final Map<Type, Object> _typeCache = {};
+
+  /// Nodes that override [SceneNode.frameTick] (particles, glTF animation).
+  final List<SceneNode> _tickables = [];
+
+  /// Active skybox node, or null (kept in sync with the registry so the
+  /// viewport does not scan every node on build).
+  SkyboxNode? _skyboxNode;
+
+  /// Bumped only when something the viewport widget tree depends on changed
+  /// (load status, layer content, skybox, effective visibility, document
+  /// nodes). Per-frame node/camera updates notify listeners but do not bump
+  /// this, so the viewport does not rebuild every frame.
+  /// Whether the controller automatically warms up render pipelines after
+  /// content/material/settings changes (coalesced and sliced in the
+  /// background). Applications can turn it off and call [warmUp] themselves.
+  bool autoWarmUp = true;
+
+  /// Slice budget used by automatic warm-ups (and the default of [warmUp]).
+  Duration warmUpSliceBudget = const Duration(milliseconds: 50);
+
+  int _visualRevision = 0;
+
+  /// Monotonic counter bumped on changes that can alter the widget structure
+  /// built by a viewport (load status, layer content, skybox, effective
+  /// visibility, document nodes). Per-frame camera/node notifications do not
+  /// bump it; apps and the viewport use it to skip redundant UI rebuilds.
+  int get visualRevision => _visualRevision;
+
+  void _bumpVisual() => _visualRevision++;
+
+  void _invalidateRegistry() {
+    _typeCache.clear();
+  }
+
+  int _layerContentRevision = -1;
+  bool _hasOverlayCached = false;
+  bool _hasTopCached = false;
+
+  void _refreshLayerContent() {
+    if (_layerContentRevision == _visualRevision) return;
+    _layerContentRevision = _visualRevision;
+    var overlay = false;
+    var top = false;
+    for (final node in _byId.values) {
+      final layer = node.layer;
+      if (!node.effectivelyVisible) continue;
+      if (layer & SceneLayer.overlay != 0) overlay = true;
+      if (layer & SceneLayer.top != 0) top = true;
+      if (overlay && top) break;
+    }
+    _hasOverlayCached = overlay;
+    _hasTopCached = top;
+  }
 
   /// The root nodes of the controller.
   List<SceneNode> get nodes => List.unmodifiable(_roots);
@@ -389,8 +464,11 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   bool get hasTopContent => _hasLayerContent(SceneLayer.top);
 
   bool _hasLayerContent(int layer) {
+    _refreshLayerContent();
+    if (layer == SceneLayer.overlay) return _hasOverlayCached;
+    if (layer == SceneLayer.top) return _hasTopCached;
     for (final node in _byId.values) {
-      if (node.layer & layer != 0) return true;
+      if (node.layer & layer != 0 && node.effectivelyVisible) return true;
     }
     return false;
   }
@@ -425,6 +503,14 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   /// refreshed (the moved ones during a drag) — the full pass over every node
   /// stays for rebuilds. Pruning of stale ids always runs (cheap: an empty map
   /// in the common case).
+  bool _wireframeDirty = false;
+
+  /// Marks the wireframe overlay as needing a full rescan on the next
+  /// rebuild (used by virtual document nodes whose wireframe state changed
+  /// without a host notification).
+  @internal
+  void markWireframeChanged() => _wireframeDirty = true;
+
   void _refreshWireframes({Iterable<String>? only}) {
     if (only != null) {
       for (final id in only) {
@@ -435,6 +521,14 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
       _pruneWireframeRoot();
       return;
     }
+    // Fast path: no scene-wide wireframe, no live per-node overlays and no
+    // document face/object wireframe changed since the last scan.
+    if (_wireframeStyle == null &&
+        _wireframeNodes.isEmpty &&
+        !_wireframeDirty) {
+      return;
+    }
+    _wireframeDirty = false;
     // Document `ModelNode`s are virtual (no host), so their disposal never
     // reaches `_dropNodeWireframe`; prune every tracked id that is not part
     // of the current scene here — otherwise wireframes of objects from
@@ -609,13 +703,21 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   SceneNode? byId(String id) => _byId[id] ?? _documentNodes[id];
 
   /// Every attached node of type [T] (document `ModelNode`s included).
+  /// Results are cached until the registry changes, so per-frame callers do
+  /// not allocate a set/list on every query.
   Iterable<T> nodesOfType<T extends SceneNode>() {
+    final cached = _typeCache[T];
+    if (cached != null) return cached as Iterable<T>;
     final seen = <String>{};
-    final all = <SceneNode>[
-      ..._byId.values,
-      ..._documentNodes.values,
-    ].where((node) => seen.add(node.id));
-    return all.whereType<T>();
+    final result = <T>[];
+    for (final node in _byId.values) {
+      if (seen.add(node.id) && node is T) result.add(node);
+    }
+    for (final node in _documentNodes.values) {
+      if (seen.add(node.id) && node is T) result.add(node as T);
+    }
+    _typeCache[T] = result;
+    return result;
   }
 
   @override
@@ -624,9 +726,15 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     // disposed (scene switch); the frame must not abort on it.
     if (_disposed) return;
     _byId[node.id] = node;
+    _invalidateRegistry();
+    _bumpVisual();
     if (node.parent == null && !_roots.contains(node)) {
       _roots.add(node);
     }
+    if (node is SkyboxNode) _skyboxNode = node;
+    if (node.tickable) _tickables.add(node);
+    if (node is LineNode) _linesDirty = true;
+    _markBillboardsDirty(node);
     if (node is LightNode) {
       node.applyShadowSettings(
         shadows: _settings.shadows,
@@ -641,6 +749,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
         scene.add(node.engine.raw);
       }
       if (node is LightNode) _applyLightBudget();
+      scheduleWarmUp();
     }
     if (!_isWireframeNode(node) &&
         (node.hasWireframe || _wireframeStyle != null)) {
@@ -654,6 +763,12 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     if (_disposed) return;
     _byId.remove(node.id);
     _roots.remove(node);
+    _invalidateRegistry();
+    _bumpVisual();
+    if (identical(_skyboxNode, node)) _skyboxNode = null;
+    if (node.tickable) _tickables.remove(node);
+    if (node is LineNode) _linesDirty = true;
+    _markBillboardsDirty(node);
     _dropNodeWireframe(node);
     // Only the subtree root is mounted directly under the render scene;
     // descendants stay attached to their parent's engine node. Detaching
@@ -668,9 +783,12 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     notifyListeners();
   }
 
-  @override
-  void onNodeChanged(SceneNode node) {
-    if (_disposed) return;
+  bool _batchingNodeNotifications = false;
+  bool _nodeNotificationPending = false;
+
+  void _syncNodeChange(SceneNode node) {
+    _markBillboardsDirty(node);
+    if (!_isWireframeNode(node) && node is LineNode) _linesDirty = true;
     if (_scene != null) {
       node.syncToEngine();
       if (node is LightNode) _applyLightBudget();
@@ -678,6 +796,29 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     if (!_isWireframeNode(node) &&
         (node.hasWireframe || _wireframeStyle != null)) {
       _refreshNodeWireframe(node);
+    }
+  }
+
+  @override
+  void onNodeChanged(SceneNode node) {
+    if (_disposed) return;
+    _syncNodeChange(node);
+    if (_batchingNodeNotifications) {
+      _nodeNotificationPending = true;
+      return;
+    }
+    notifyListeners();
+  }
+
+  @override
+  void onNodeStructureChanged(SceneNode node) {
+    if (_disposed) return;
+    _invalidateRegistry();
+    _bumpVisual();
+    _syncNodeChange(node);
+    if (_batchingNodeNotifications) {
+      _nodeNotificationPending = true;
+      return;
     }
     notifyListeners();
   }
@@ -687,6 +828,12 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     if (_disposed) return;
     _byId.remove(node.id);
     _roots.remove(node);
+    _invalidateRegistry();
+    _bumpVisual();
+    if (identical(_skyboxNode, node)) _skyboxNode = null;
+    if (node.tickable) _tickables.remove(node);
+    if (node is LineNode) _linesDirty = true;
+    _markBillboardsDirty(node);
     _dropNodeWireframe(node);
     notifyListeners();
   }
@@ -794,7 +941,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   void applyLighting() {
     final model = _model;
     if (model == null) return;
-    final signature = model.lighting.toJson().toString();
+    final signature = _lightingSignature(model.lighting);
     if (signature == _appliedLightingSignature && _documentLights.isNotEmpty) {
       return;
     }
@@ -903,9 +1050,19 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
 
   bool _disposed = false;
 
+  bool _contentReadyScheduled = false;
+
   void _onContentReady() {
     if (_disposed) return;
-    rebuild();
+    // Texture-ready callbacks fire once per unique key; coalesce all keys
+    // that settle together into a single rebuild instead of rebuilding the
+    // whole scene per texture.
+    if (_contentReadyScheduled) return;
+    _contentReadyScheduled = true;
+    scheduleMicrotask(() {
+      _contentReadyScheduled = false;
+      if (!_disposed) rebuild();
+    });
   }
 
   void _onGltfAssetsChanged() {
@@ -1006,6 +1163,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     if (_model != null) renderer.rebuild(_model!);
     _applyLightSettings();
     _updateScreenSpaceLines();
+    scheduleWarmUp();
     return scene;
   }
 
@@ -1018,11 +1176,35 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     }
   }
 
-  /// Rebuilds the fork camera from the active camera controller.
+  /// Rebuilds or updates the fork camera from the active camera controller.
+  /// The fork camera/projection pair is reused when possible: only the
+  /// projection fields change when the lens changes, and a new `NodeCamera`
+  /// is created only when there is none yet (scene creation / project swap).
   void _rebuildRenderCamera() {
     final scene = _scene;
     if (scene == null) return;
     final projection = _camera.projection;
+    _appliedFov = projection.fovY;
+    _appliedNear = projection.near;
+    _appliedFar = projection.far;
+    final existing = _renderCamera;
+    if (existing != null) {
+      final p = existing.projection;
+      if (p is fs.PerspectiveProjection &&
+          identical(existing.node, cameraNode.engine.raw)) {
+        if (p.fovRadiansY != projection.fovY ||
+            p.near != projection.near ||
+            p.far != projection.far) {
+          p
+            ..fovRadiansY = projection.fovY
+            ..near = projection.near
+            ..far = projection.far;
+          _cameraRevision++;
+          _linesDirty = true;
+        }
+        return;
+      }
+    }
     final camera = fs.NodeCamera(
       cameraNode.engine.raw,
       fs.PerspectiveProjection(
@@ -1033,6 +1215,8 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     );
     _renderCamera = camera;
     scene.camera = camera;
+    _cameraRevision++;
+    _linesDirty = true;
   }
 
   // ── camera and viewport ──────────────────────────────────────────────
@@ -1047,16 +1231,32 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     old.removeListener(_onCameraChanged);
     _camera = value;
     _camera.addListener(_onCameraChanged);
+    _appliedCameraMatrix = null;
+    _appliedFov = null;
+    _appliedNear = null;
+    _appliedFar = null;
+    _billboardDirty = true;
     _applyCamera();
     _rebuildRenderCamera();
     old.dispose();
     notifyListeners();
   }
 
+  double? _appliedFov;
+  double? _appliedNear;
+  double? _appliedFar;
+
   void _onCameraChanged() {
+    // Pose updates are read live by the renderer: do not rebuild the viewport
+    // widget or the UI shell on every camera event. Explicit camera swaps and
+    // projection (lens) changes still notify listeners.
+    final projection = _camera.projection;
+    final lensChanged = _appliedFov != projection.fovY ||
+        _appliedNear != projection.near ||
+        _appliedFar != projection.far;
     _applyCamera();
     _rebuildRenderCamera();
-    notifyListeners();
+    if (lensChanged) notifyListeners();
   }
 
   /// The pose matrix of a built-in camera controller, or null for a custom
@@ -1071,9 +1271,34 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     return null;
   }
 
+  vm.Matrix4? _appliedCameraMatrix;
+  int _cameraRevision = 0;
+
+  /// Bumped whenever the camera pose actually changed. Plumbing for per-frame
+  /// passes that can be skipped while the camera is still.
+  @internal
+  int get cameraRevision => _cameraRevision;
+
   void _applyCamera() {
     final matrix = cameraControllerMatrix(_camera);
-    if (matrix != null) cameraNode.transform = matrix;
+    if (matrix == null) return;
+    final applied = _appliedCameraMatrix;
+    if (applied != null && _sameMatrix(applied, matrix)) return;
+    _appliedCameraMatrix = matrix.clone();
+    _cameraRevision++;
+    // Silent write: the camera node is an internal mirror; notifying the
+    // controller/node listeners on every pose change is what used to rebuild
+    // the viewport and the UI shell every frame.
+    cameraNode.engine.transform = matrix.clone();
+  }
+
+  static bool _sameMatrix(vm.Matrix4 a, vm.Matrix4 b) {
+    final as = a.storage;
+    final bs = b.storage;
+    for (var i = 0; i < 16; i++) {
+      if (as[i] != bs[i]) return false;
+    }
+    return true;
   }
 
   Size _viewportSize = Size.zero;
@@ -1115,6 +1340,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     _settings = settings;
     _applySettingsToScene();
     notifyListeners();
+    scheduleWarmUp();
   }
 
   /// Toggles shadows through [QualitySettings] (the document is not touched).
@@ -1130,22 +1356,33 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   }
 
   /// Sets the number of shadow cascades.
-  void setShadowCascades(int count) =>
-      applySettings(_settings.copyWith(shadowCascades: count));
+  void setShadowCascades(int count) {
+    if (_settings.shadowCascades == count) return;
+    applySettings(_settings.copyWith(shadowCascades: count));
+  }
 
   /// Sets the shadow distance.
-  void setShadowDistance(double distance) =>
-      applySettings(_settings.copyWith(shadowDistance: distance));
+  void setShadowDistance(double distance) {
+    if (_settings.shadowDistance == distance) return;
+    applySettings(_settings.copyWith(shadowDistance: distance));
+  }
 
   /// Sets the render scale.
-  void setRenderScale(double scale, {FilterQuality? filterQuality}) =>
-      applySettings(
-        _settings.copyWith(renderScale: scale, filterQuality: filterQuality),
-      );
+  void setRenderScale(double scale, {FilterQuality? filterQuality}) {
+    if (_settings.renderScale == scale &&
+        (filterQuality == null || _settings.filterQuality == filterQuality)) {
+      return;
+    }
+    applySettings(
+      _settings.copyWith(renderScale: scale, filterQuality: filterQuality),
+    );
+  }
 
   /// Sets the anti-aliasing mode.
-  void setAntiAliasing(SceneAntiAliasing mode) =>
-      applySettings(_settings.copyWith(antiAliasing: mode));
+  void setAntiAliasing(SceneAntiAliasing mode) {
+    if (_settings.antiAliasing == mode) return;
+    applySettings(_settings.copyWith(antiAliasing: mode));
+  }
 
   /// Sets the environment (IBL) intensity.
   void setEnvironmentIntensity(double value) {
@@ -1153,14 +1390,26 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     _environmentIntensity = value;
     _applySettingsToScene();
     notifyListeners();
+    scheduleWarmUp();
   }
 
   /// Sets the distance fog (null disables it).
   void setFog(SceneFog? fog) {
+    final current = _fog;
+    if (fog == null ? current == null : _sameFog(current, fog)) return;
     _fog = fog;
     _applySettingsToScene();
     notifyListeners();
+    scheduleWarmUp();
   }
+
+  static bool _sameFog(SceneFog? a, SceneFog b) =>
+      a != null &&
+      a.color == b.color &&
+      a.start == b.start &&
+      a.end == b.end &&
+      a.minOpacity == b.minOpacity &&
+      a.maxOpacity == b.maxOpacity;
 
   /// The render scale of the current settings.
   double get renderScale => _settings.renderScale;
@@ -1363,13 +1612,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
 
   /// Every node that takes part in picking: attached API nodes plus the
   /// document-object wrappers (deduplicated by identity).
-  Iterable<SceneNode> _pickableNodes() {
-    final seen = <SceneNode>{};
-    return <SceneNode>[
-      ..._byId.values,
-      ..._documentNodes.values,
-    ].where(seen.add);
-  }
+  Iterable<SceneNode> _pickableNodes() => nodesOfType<SceneNode>();
 
   /// The nearest node whose projected bounds center is within [maxDistance]
   /// viewport pixels of [screenPoint].
@@ -1400,12 +1643,7 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
   DynamicNodes get dynamics => _dynamics ??= DynamicNodes(this);
 
   /// The active sky node, or null when the scene has none.
-  SkyboxNode? get skybox {
-    for (final node in _byId.values) {
-      if (node is SkyboxNode) return node;
-    }
-    return null;
-  }
+  SkyboxNode? get skybox => _skyboxNode;
 
   // ── levels ───────────────────────────────────────────────────────────
 
@@ -1502,7 +1740,115 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
           label: result.baked != null ? 'Готово' : 'Ошибка уровня',
           errors: result.errors,
         );
+        _bumpVisual();
         notifyListeners();
+    }
+  }
+
+  // ── pipeline warm-up ─────────────────────────────────────────────────
+
+  bool _warmingUp = false;
+  bool _warmUpScheduled = false;
+  bool _warmUpAgain = false;
+  final Map<CameraController, fs.Camera> _warmUpCameras = {};
+
+  void _onShaderLibraryChanged() => scheduleWarmUp();
+
+  /// Schedules a coalesced background warm-up of the current render scene.
+  /// No-op before the render scene exists or when [autoWarmUp] is off.
+  void scheduleWarmUp({bool allShadingTiers = true}) {
+    if (_disposed || !autoWarmUp || _scene == null || _renderCamera == null) {
+      return;
+    }
+    if (_warmUpScheduled || _warmingUp) {
+      _warmUpAgain = true;
+      return;
+    }
+    _warmUpScheduled = true;
+    scheduleMicrotask(() {
+      _warmUpScheduled = false;
+      if (_disposed || !autoWarmUp || _scene == null) return;
+      unawaited(warmUp(allShadingTiers: allShadingTiers));
+    });
+  }
+
+  /// Compiles pipelines and uploads GPU resources for the current scene and
+  /// views by rendering tiny offscreen frames (see `Scene.warmUp`), sliced
+  /// with [sliceBudget] so the UI keeps responding.
+  ///
+  /// [views] defaults to the viewport's automatic views (main plus overlay/top
+  /// service views when the scene has content on those layers). [extraNodes]
+  /// are engine nodes to compile for without adding them to the scene.
+  Future<void> warmUp({
+    List<SceneViewSpec>? views,
+    bool includeOffscreen = false,
+    Duration? sliceBudget,
+    bool allShadingTiers = false,
+    List<SceneNode> extraNodes = const <SceneNode>[],
+  }) async {
+    final scene = _scene;
+    final mainCamera = _renderCamera;
+    if (_disposed || scene == null || mainCamera == null) return;
+    if (_warmingUp) {
+      _warmUpAgain = true;
+      return;
+    }
+    _warmingUp = true;
+    final budget = sliceBudget ?? warmUpSliceBudget;
+    try {
+      do {
+        _warmUpAgain = false;
+        final activeScene = _scene;
+        final activeCamera = _renderCamera;
+        if (_disposed || activeScene == null || activeCamera == null) return;
+        final specs = views ??
+            <SceneViewSpec>[
+              SceneViewSpec.main(),
+              if (hasOverlayContent) SceneViewSpec.overlay(),
+              if (hasTopContent) SceneViewSpec.top(),
+            ];
+        final activeCustom = <CameraController>{
+          for (final spec in specs)
+            if (spec.camera != null) spec.camera!,
+        };
+        _warmUpCameras.removeWhere(
+          (controller, _) => !activeCustom.contains(controller),
+        );
+        final renderViews = <fs.RenderView>[
+          for (final spec in specs)
+            fs.RenderView(
+              camera: spec.camera == null
+                  ? activeCamera
+                  : _warmUpCameras.putIfAbsent(
+                      spec.camera!,
+                      () => _WarmUpViewCamera(spec.camera!),
+                    ),
+              layerMask: spec.layerMask,
+              order: spec.order,
+            ),
+        ];
+        final extra = <fs.Node>[
+          for (final node in extraNodes)
+            if (!identical(node, cameraNode)) node.engine.raw,
+        ];
+        await activeScene.warmUp(
+          renderViews,
+          includeOffscreen: includeOffscreen,
+          sliceBudget: budget,
+          allShadingTiers: allShadingTiers,
+          extraNodes: extra,
+        );
+      } while (_warmUpAgain && !_disposed && _scene != null);
+    } catch (error, stack) {
+      // Warm-up is best-effort: never abort the frame/application on a
+      // pipeline/raster error (headless or unusual backends).
+      debugPrint('Warm-up skipped: $error');
+      assert(() {
+        debugPrint('$stack');
+        return true;
+      }());
+    } finally {
+      _warmingUp = false;
     }
   }
 
@@ -1526,13 +1872,32 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     _applyCamera();
     _updateScreenSpaceLines();
     _updateGizmos();
-    _dynamics?.update(dt);
-    for (final node in List.of(_byId.values)) {
-      node.frameTick(_elapsed, dt);
+    if (_dynamics != null) {
+      // Batch controller notifications produced by moving dynamic objects:
+      // one listener pass per frame instead of one per object.
+      _batchingNodeNotifications = true;
+      try {
+        _dynamics!.update(dt);
+      } finally {
+        _batchingNodeNotifications = false;
+      }
+      if (_nodeNotificationPending) {
+        _nodeNotificationPending = false;
+        notifyListeners();
+      }
+    }
+    if (_tickables.isNotEmpty) {
+      final tickables = List.of(_tickables);
+      for (final node in tickables) {
+        node.frameTick(_elapsed, dt);
+      }
     }
     reorientBillboards();
-    for (final listener in List.of(_frameListeners)) {
-      listener(_elapsed, dt);
+    if (_frameListeners.isNotEmpty) {
+      final listeners = List.of(_frameListeners);
+      for (final listener in listeners) {
+        listener(_elapsed, dt);
+      }
     }
   }
 
@@ -1570,14 +1935,34 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     viewportHeight: _viewportSize.height,
   );
 
+  int _lastLineCameraRevision = -1;
+  Size _lastLineSize = Size.zero;
+  LineWidthBackend? _lastLineBackend;
+  bool _linesDirty = true;
+
   /// Per-frame upkeep of screen-pixel line widths: the shader backend only
   /// needs the current pixel scale, the CPU backend re-expands its ribbons.
+  /// Skipped entirely while the camera, viewport, backend and line set are
+  /// unchanged (the per-line geometry cache covers direct callers too).
   void _updateScreenSpaceLines() {
     final size = _viewportSize;
     if (size.isEmpty) return;
-    if (lineWidthBackend == LineWidthBackend.shader) {
+    final lines = nodesOfType<LineNode>();
+    if (lines.isEmpty) return;
+    final backend = lineWidthBackend;
+    if (!_linesDirty &&
+        backend == _lastLineBackend &&
+        size == _lastLineSize &&
+        _cameraRevision == _lastLineCameraRevision) {
+      return;
+    }
+    if (backend == LineWidthBackend.shader) {
+      _linesDirty = false;
+      _lastLineBackend = backend;
+      _lastLineSize = size;
+      _lastLineCameraRevision = _cameraRevision;
       final scale = _screenPixelScale();
-      for (final node in nodesOfType<LineNode>()) {
+      for (final node in lines) {
         if (node.geometry.widthPx != null) {
           node.geometry.setPixelScale(scale);
         }
@@ -1586,17 +1971,26 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     }
     final camera = _renderCamera;
     if (camera == null) return;
+    _linesDirty = false;
+    _lastLineBackend = backend;
+    _lastLineSize = size;
+    _lastLineCameraRevision = _cameraRevision;
     final viewProjection = camera.getViewTransform(size);
     final position = camera.position;
-    for (final node in nodesOfType<LineNode>()) {
+    for (final node in lines) {
       node.geometry.updateForCamera(viewProjection, position, size);
     }
   }
 
-  /// Reorients every billboard sprite towards the active camera.
+  /// Reorients every billboard sprite towards the active camera. Skipped
+  /// entirely while the camera yaw is unchanged and no sprite/node changed
+  /// (per-frame camera stillness must not rewrite every billboard matrix).
   void reorientBillboards() {
     final forward = _camera.forwardH;
     final yaw = screenParallelYaw(forward.x, forward.z);
+    final yawChanged = yaw != _lastBillboardYaw;
+    if (!yawChanged && !_billboardDirty) return;
+    _billboardDirty = false;
     for (final node in nodesOfType<SpriteNode>()) {
       if (node.billboard) node.reorientBillboard(yaw);
     }
@@ -1610,13 +2004,24 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     // owns their nodes).
     _renderer?.reorientBillboards(forward.x, forward.z);
     _level?.result.reorientBillboards(forward.x, forward.z);
-    if (yaw != _lastBillboardYaw) {
+    if (yawChanged) {
       _lastBillboardYaw = yaw;
       _refreshBillboardWireframes();
     }
   }
 
   double? _lastBillboardYaw;
+  bool _billboardDirty = true;
+
+  void _markBillboardsDirty(SceneNode node) {
+    if (node is SpriteNode ||
+        node is SpriteFieldNode ||
+        node is BillboardBatchNode ||
+        node is ModelNode ||
+        node is LevelNode) {
+      _billboardDirty = true;
+    }
+  }
 
   /// Refreshes the wireframes of billboard sprites when the camera turns
   /// (their world-space frames follow the live yaw).
@@ -1642,11 +2047,115 @@ class SceneController extends ChangeNotifier implements SceneNodeHost {
     _documentLights.clear();
     _dynamics?.dispose();
     _dynamics = null;
+    _warmUpCameras.clear();
     _frameListeners.clear();
     _camera.removeListener(_onCameraChanged);
     _camera.dispose();
     _shaders.dispose();
     super.dispose();
+  }
+}
+
+/// Stable value signature of the document lighting config — the same
+/// information as `ModelLighting.toJson().toString()` without building JSON
+/// maps on every editor revision.
+String _lightingSignature(ModelLighting cfg) {
+  final sb = StringBuffer()
+    ..write(cfg.ambient)
+    ..write('|')
+    ..write(cfg.gizmos)
+    ..write('|')
+    ..write(cfg.shadows)
+    ..write('|')
+    ..write(cfg.ssao);
+  for (final l in cfg.lights) {
+    sb
+      ..write(';')
+      ..write(l.id)
+      ..write(',')
+      ..write(l.kind)
+      ..write(',')
+      ..write(l.name)
+      ..write(',')
+      ..write(l.x)
+      ..write(',')
+      ..write(l.y)
+      ..write(',')
+      ..write(l.z)
+      ..write(',')
+      ..write(l.r)
+      ..write(',')
+      ..write(l.g)
+      ..write(',')
+      ..write(l.b)
+      ..write(',')
+      ..write(l.intensity)
+      ..write(',')
+      ..write(l.range)
+      ..write(',')
+      ..write(l.dirX)
+      ..write(',')
+      ..write(l.dirY)
+      ..write(',')
+      ..write(l.dirZ);
+  }
+  return sb.toString();
+}
+
+/// A fork camera backed by an engine [CameraController] for warm-up views
+/// with a custom camera (mirrors the viewport's per-view camera wrapper).
+class _WarmUpViewCamera extends fs.Camera {
+  _WarmUpViewCamera(this._controller)
+      : _projection = _WarmUpViewProjection(_controller);
+
+  final CameraController _controller;
+  final _WarmUpViewProjection _projection;
+
+  vm.Matrix4 get _matrix =>
+      SceneController.cameraControllerMatrix(_controller) ??
+      vm.Matrix4.identity();
+
+  @override
+  vm.Vector3 get position => _matrix.getTranslation();
+
+  @override
+  vm.Vector3 get forward => vm.Vector3(
+        _matrix.storage[8],
+        _matrix.storage[9],
+        _matrix.storage[10],
+      ).normalized();
+
+  @override
+  vm.Vector3 get up => vm.Vector3(
+        _matrix.storage[4],
+        _matrix.storage[5],
+        _matrix.storage[6],
+      ).normalized();
+
+  @override
+  fs.CameraProjection get projection => _projection;
+
+  @override
+  vm.Matrix4 getViewMatrix() {
+    final view = vm.Matrix4.identity();
+    view.copyInverse(_matrix);
+    return view;
+  }
+}
+
+class _WarmUpViewProjection extends fs.CameraProjection {
+  _WarmUpViewProjection(this._controller);
+
+  final CameraController _controller;
+
+  @override
+  vm.Matrix4 getProjectionMatrix(double aspectRatio, {vm.Vector2? jitter}) {
+    final projection = _controller.projection;
+    return fs.PerspectiveProjection(
+      fovRadiansY: projection.fovY,
+      near: projection.near,
+      far: projection.far,
+    ).getProjectionMatrix(aspectRatio, jitter: jitter);
   }
 }
 

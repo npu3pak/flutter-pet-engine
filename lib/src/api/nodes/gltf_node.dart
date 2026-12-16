@@ -185,6 +185,9 @@ class GltfNode extends SceneNode {
   }
 
   @override
+  bool get tickable => true;
+
+  @override
   void frameTick(Duration elapsed, double dt) => player._tick(dt);
 
   @override

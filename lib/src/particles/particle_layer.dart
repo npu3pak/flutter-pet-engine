@@ -58,9 +58,26 @@ class ParticleLayer {
   bool _building = false;
   bool _disposed = false;
   final List<ParticleInstance> _scratch = [];
+  final ParticlePlacementCache _placementCache = ParticlePlacementCache();
 
-  /// The config with [intensity] applied.
-  ParticleConfig get effectiveConfig => config.withIntensity(intensity);
+  ParticleConfig? _effectiveBase;
+  double? _effectiveIntensity;
+  ParticleConfig? _effectiveCache;
+
+  /// The config with [intensity] applied (cached until the config/intensity
+  /// change instead of allocating a copy every frame).
+  ParticleConfig get effectiveConfig {
+    final cached = _effectiveCache;
+    if (cached != null &&
+        identical(_effectiveBase, config) &&
+        _effectiveIntensity == intensity) {
+      return cached;
+    }
+    _effectiveBase = config;
+    _effectiveIntensity = intensity;
+    _effectiveCache = config.withIntensity(intensity);
+    return _effectiveCache!;
+  }
 
   /// Whether the atlas and batch are ready to draw.
   bool get ready => _batch != null;
@@ -92,6 +109,7 @@ class ParticleLayer {
     final signature = _signatureOf();
     if (signature == _signature && (_batch != null || _building)) return;
     _signature = signature;
+    _effectiveCache = null;
     _generation++;
     final generation = _generation;
     _disposeBatch();
@@ -106,11 +124,17 @@ class ParticleLayer {
       final sampling = config.crisp
           ? AtlasSampling.nearest
           : AtlasSampling.linear;
-      final atlas = await buildSpriteAtlas(
-        paths,
-        bundle: bundle,
-        sampling: sampling,
-      );
+      final samplingKey = config.crisp ? 'nearest' : 'linear';
+      final cacheKey = 'particles|${paths.join('|')}|$samplingKey';
+      var atlas = SpriteAtlasCache.take(cacheKey);
+      if (atlas == null) {
+        atlas = await buildSpriteAtlas(
+          paths,
+          bundle: bundle,
+          sampling: sampling,
+        );
+        if (atlas != null) SpriteAtlasCache.put(cacheKey, atlas);
+      }
       if (atlas == null || generation != _generation || _disposed) return;
       _createBatch(atlas);
     } finally {
@@ -140,6 +164,7 @@ class ParticleLayer {
       time: time,
       windDirection: windDirection,
       out: _scratch,
+      cache: _placementCache,
     );
     if (_scratch.length > batch.capacity) {
       // Capacity covers the whole domain at the build-time intensity; a
@@ -154,15 +179,22 @@ class ParticleLayer {
     for (final p in _scratch) {
       final frame = _frames[p.spriteKey];
       if (frame == null) continue;
-      batch.setInstance(
+      batch.setInstanceValues(
         written,
-        center: vm.Vector3(p.x, p.y, p.z),
+        x: p.x,
+        y: p.y,
+        z: p.z,
         width: p.width,
         height: p.height,
         rotation: p.rotation,
-        color: vm.Vector4(tint.x, tint.y, tint.z, p.opacity),
+        r: tint.x,
+        g: tint.y,
+        b: tint.z,
+        a: p.opacity,
         frame: frame.toDouble(),
-        velocity: vm.Vector3(p.vx, p.vy, p.vz),
+        vx: p.vx,
+        vy: p.vy,
+        vz: p.vz,
       );
       written++;
     }

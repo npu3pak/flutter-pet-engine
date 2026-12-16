@@ -99,7 +99,7 @@ typedef LevelMaterialHook = void Function(
 /// element (a model instance, a csg result) gets ONE wrapper node named
 /// `obj:<id>` so the game can move/update the whole element.
 class LevelBakeResult {
-  const LevelBakeResult({
+  LevelBakeResult({
     required this.root,
     required this.nodes,
     required this.stats,
@@ -124,9 +124,13 @@ class LevelBakeResult {
   /// camera-local forward — call per frame. [SceneController] does it for
   /// engine-managed levels; a game owning its own scene calls it from its
   /// render loop.
+  double? _lastBillboardYaw;
+
   void reorientBillboards(double fx, double fz) {
     if (billboards.isEmpty) return;
     final yaw = screenParallelYaw(fx, fz);
+    if (yaw == _lastBillboardYaw) return;
+    _lastBillboardYaw = yaw;
     final mirrorYaw =
         vm.Matrix4.diagonal3Values(-1, 1, 1) * vm.Matrix4.rotationY(yaw);
     for (final (node, chain) in billboards) {
@@ -204,6 +208,25 @@ class LevelBaker {
     );
   }
 
+  /// The mode per element only — [bake] does its own grouping (per resolved
+  /// material and, for batch groups, per shape), so it never needs the plan's
+  /// group keys/material JSON.
+  Map<String, BakeMode> _modes(ConstructionModel model) => {
+        for (final o in model.data.visibleObjects()) o.id: bakeModeOf(o),
+      };
+
+  /// First-occurrence object index for the duration of one bake/plan call.
+  /// `ModelData.objects` is mutable and may contain duplicate ids; this
+  /// matches [ModelData.objectById]'s first-match semantics without a linear
+  /// scan per node.
+  static Map<String, ModelObject> _objectIndex(ConstructionModel model) {
+    final index = <String, ModelObject>{};
+    for (final o in model.data.objects) {
+      index.putIfAbsent(o.id, () => o);
+    }
+    return index;
+  }
+
   /// Bakes [model] into render content by the plan. Vertex/triangle
   /// statistics are measurement-only and collected only when [collectStats]
   /// is true (the counting pass reads every output mesh).
@@ -219,7 +242,8 @@ class LevelBaker {
     LevelMaterialHook? onMaterial,
   }) {
     final sw = Stopwatch()..start();
-    final plan = this.plan(model);
+    final modes = _modes(model);
+    final objectIndex = _objectIndex(model);
     _renderer.rebuild(model.data);
     onGeometryBuilt?.call();
 
@@ -227,7 +251,9 @@ class LevelBaker {
     // the registry references the same node instances and stays valid.
     final billboards = _renderer.billboards;
 
-    if (onMaterial != null) _emitMaterials(model, onMaterial);
+    if (onMaterial != null) {
+      _emitMaterials(model, objectIndex, onMaterial);
+    }
 
     final mergeNodes = <Node>[];
     final batchNodes = <Node>[];
@@ -235,7 +261,7 @@ class LevelBaker {
     for (final node in List<Node>.of(_renderer.root.children)) {
       final id = _renderer.elementOfNode[node];
       final mode =
-          id == null ? BakeMode.node : (plan.modes[id] ?? BakeMode.node);
+          id == null ? BakeMode.node : (modes[id] ?? BakeMode.node);
       switch (mode) {
         case BakeMode.merge:
           mergeNodes.add(node);
@@ -249,8 +275,8 @@ class LevelBaker {
     Object groupKeyOf(Node node, Material material) {
       final id = _renderer.elementOfNode[node];
       if (id == null) return material;
-      if (plan.modes[id] != BakeMode.batch) return material;
-      final obj = model.byId(id);
+      if (modes[id] != BakeMode.batch) return material;
+      final obj = objectIndex[id];
       return (material, obj == null ? id : _shapeKey(obj));
     }
 
@@ -334,14 +360,18 @@ class LevelBaker {
 
   /// Calls [hook] once per unique material of the current rebuild, with the
   /// tags of the elements using it and whether it belongs to sprites only.
-  void _emitMaterials(ConstructionModel model, LevelMaterialHook hook) {
+  void _emitMaterials(
+    ConstructionModel model,
+    Map<String, ModelObject> objectIndex,
+    LevelMaterialHook hook,
+  ) {
     final tags = <Material, Set<String>>{};
     final sprites = <Material, bool>{};
     for (final node in _renderer.root.children) {
       final mesh = node.mesh;
       if (mesh == null) continue;
       final id = _renderer.elementOfNode[node];
-      final obj = id == null ? null : model.byId(id);
+      final obj = id == null ? null : objectIndex[id];
       final tag = obj?.tag;
       final sprite = obj?.kind == 'sprite';
       for (final primitive in mesh.primitives) {

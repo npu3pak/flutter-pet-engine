@@ -167,51 +167,83 @@ class LevelLoader {
 
       _emit(const LevelLoadEvent.progress(
           SceneLoadPhase.resources, 0, 'Ресурсы'));
+      final jobs = <Future<void> Function()>[];
+      final jobErrors = <SceneLoadError?>[];
+      SceneLoadError? slot(int index, SceneLoadError error) =>
+          jobErrors[index] = error;
       for (final key in textureKeys) {
-        final tex = await resources.textures.texture(key);
-        if (tex == null) {
-          errors.add(SceneLoadError(
-              resource: 'textures/$key',
-              reason: 'не найдено или не удалось декодировать'));
-        }
-        step('textures/$key');
+        final index = jobErrors.length;
+        jobErrors.add(null);
+        jobs.add(() async {
+          final tex = await resources.textures.texture(key);
+          if (tex == null) {
+            slot(
+                index,
+                SceneLoadError(
+                    resource: 'textures/$key',
+                    reason: 'не найдено или не удалось декодировать'));
+          }
+          step('textures/$key');
+        });
       }
       for (final key in spriteKeys) {
-        final tex = await resources.textures.sprite(key);
-        if (tex == null) {
-          errors.add(SceneLoadError(
-              resource: 'sprites/$key',
-              reason: 'не найдено или не удалось декодировать'));
-        }
-        step('sprites/$key');
+        final index = jobErrors.length;
+        jobErrors.add(null);
+        jobs.add(() async {
+          final tex = await resources.textures.sprite(key);
+          if (tex == null) {
+            slot(
+                index,
+                SceneLoadError(
+                    resource: 'sprites/$key',
+                    reason: 'не найдено или не удалось декодировать'));
+          }
+          step('sprites/$key');
+        });
       }
       for (final name in gltfNames) {
-        final entry = resources.gltfEntry(name);
-        if (entry == null) {
-          errors.add(SceneLoadError(
-              resource: '3d_models/$name',
-              reason: 'модель не найдена в каталоге'));
-        } else {
-          try {
-            await resources.gltfAssets.load(entry);
-            if (resources.gltfAssets.failed(name)) {
-              errors.add(SceneLoadError(
-                  resource: '3d_models/$name', reason: 'ошибка импорта'));
+        final index = jobErrors.length;
+        jobErrors.add(null);
+        jobs.add(() async {
+          final entry = resources.gltfEntry(name);
+          if (entry == null) {
+            slot(
+                index,
+                SceneLoadError(
+                    resource: '3d_models/$name',
+                    reason: 'модель не найдена в каталоге'));
+          } else {
+            try {
+              await resources.gltfAssets.load(entry);
+              if (resources.gltfAssets.failed(name)) {
+                slot(
+                    index,
+                    SceneLoadError(
+                        resource: '3d_models/$name', reason: 'ошибка импорта'));
+              }
+            } catch (e) {
+              slot(index,
+                  SceneLoadError(resource: '3d_models/$name', reason: '$e'));
             }
-          } catch (e) {
-            errors.add(
-                SceneLoadError(resource: '3d_models/$name', reason: '$e'));
           }
-        }
-        step('3d_models/$name');
+          step('3d_models/$name');
+        });
       }
       for (final resource in extraResources) {
-        try {
-          await resource.load();
-        } catch (e) {
-          errors.add(SceneLoadError(resource: resource.label, reason: '$e'));
-        }
-        step(resource.label);
+        final index = jobErrors.length;
+        jobErrors.add(null);
+        jobs.add(() async {
+          try {
+            await resource.load();
+          } catch (e) {
+            slot(index, SceneLoadError(resource: resource.label, reason: '$e'));
+          }
+          step(resource.label);
+        });
+      }
+      await _runResourcePool(jobs);
+      for (final error in jobErrors) {
+        if (error != null) errors.add(error);
       }
       _emit(const LevelLoadEvent.progress(
           SceneLoadPhase.resources, 1, 'Ресурсы'));
@@ -268,5 +300,26 @@ class LevelLoader {
       _emit(LevelLoadEvent.finished(result));
       return result;
     }
+  }
+}
+
+/// Runs independent async jobs with bounded concurrency while preserving the
+/// caller's completion side effects (progress callbacks and indexed results).
+Future<void> _runResourcePool(
+  List<Future<void> Function()> jobs, {
+  int concurrency = 8,
+}) async {
+  var next = 0;
+  Future<void> worker() async {
+    while (true) {
+      final index = next++;
+      if (index >= jobs.length) return;
+      await jobs[index]();
+    }
+  }
+
+  final workers = jobs.length < concurrency ? jobs.length : concurrency;
+  if (workers > 0) {
+    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
   }
 }

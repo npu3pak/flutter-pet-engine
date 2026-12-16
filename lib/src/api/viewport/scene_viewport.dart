@@ -11,6 +11,7 @@ import '../controllers/camera_controller.dart';
 import '../geometry/line_geometry.dart';
 import '../input/camera_input.dart';
 import '../input/scene_input.dart';
+import '../nodes/scene_node.dart';
 import '../scene_controller.dart';
 import '../scene_load_status.dart';
 import '../skybox/skybox_background.dart';
@@ -61,12 +62,26 @@ class SceneViewportContext {
     required this.views,
     required this.pixelRatio,
     required this.warmUp,
+    this.warmUpAllShadingTiers = false,
+    this.warmUpExtraNodes = const [],
+    this.warmUpSliceBudget = const Duration(milliseconds: 50),
   });
 
   final SceneController controller;
   final List<SceneViewSpec> views;
   final double pixelRatio;
   final bool warmUp;
+
+  /// With [warmUp], also compile the other lit shading tier so toggling
+  /// lighting-heavy features later does not stall on a pipeline build.
+  final bool warmUpAllShadingTiers;
+
+  /// Extra engine nodes to compile during warm-up without adding them to the
+  /// scene (for example a prefab or a `.fmat` effect that appears later).
+  final List<SceneNode> warmUpExtraNodes;
+
+  /// Per-slice time budget used by the warm-up.
+  final Duration warmUpSliceBudget;
 }
 
 /// The rendering seam of [SceneViewport].
@@ -127,6 +142,11 @@ class ForkSceneViewportBackend extends SceneViewportBackend {
               ],
         pixelRatio: viewport.pixelRatio,
         warmUp: viewport.warmUp,
+        warmUpAllShadingTiers: viewport.warmUpAllShadingTiers,
+        warmUpExtraNodes: [
+          for (final node in viewport.warmUpExtraNodes) node.engine.raw,
+        ],
+        warmUpSliceBudget: viewport.warmUpSliceBudget,
       ),
     );
   }
@@ -224,6 +244,9 @@ class SceneViewport extends StatefulWidget {
     this.autoTick = true,
     this.pixelRatio,
     this.warmUp = false,
+    this.warmUpAllShadingTiers = false,
+    this.warmUpExtraNodes = const [],
+    this.warmUpSliceBudget = const Duration(milliseconds: 50),
     this.focusNode,
     this.autofocus = true,
     this.backend,
@@ -267,6 +290,15 @@ class SceneViewport extends StatefulWidget {
 
   /// Whether to warm up the render pipelines on the first frame.
   final bool warmUp;
+
+  /// With [warmUp], compile both lit shading tiers up front.
+  final bool warmUpAllShadingTiers;
+
+  /// Extra nodes to compile during warm-up without adding them to the scene.
+  final List<SceneNode> warmUpExtraNodes;
+
+  /// Per-slice time budget of the initial warm-up (defaults to 50 ms).
+  final Duration warmUpSliceBudget;
 
   /// The focus node for keyboard input.
   final FocusNode? focusNode;
@@ -322,6 +354,7 @@ class SceneViewportState extends State<SceneViewport>
     if (widget.autoTick) {
       _ticker.start();
     }
+    _seenVisualRevision = widget.controller.visualRevision;
     widget.controller.addListener(_onControllerChanged);
     if (_backend is ForkSceneViewportBackend &&
         !fs.Scene.isReadyToRender) {
@@ -359,6 +392,7 @@ class SceneViewportState extends State<SceneViewport>
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.controller, widget.controller)) {
       oldWidget.controller.removeListener(_onControllerChanged);
+      _seenVisualRevision = widget.controller.visualRevision;
       widget.controller.addListener(_onControllerChanged);
     }
     if (oldWidget.autoTick != widget.autoTick) {
@@ -399,7 +433,17 @@ class SceneViewportState extends State<SceneViewport>
     super.dispose();
   }
 
+  int _seenVisualRevision = 0;
+
   void _onControllerChanged() {
+    // Only a structural change (status, layer content, skybox, document
+    // nodes, effective visibility) changes what this widget builds. Camera
+    // and per-node updates notify listeners so apps can react, but the render
+    // surface repaints on its own ticker and must not rebuild the Flutter
+    // tree every frame.
+    final controller = widget.controller;
+    if (controller.visualRevision == _seenVisualRevision) return;
+    _seenVisualRevision = controller.visualRevision;
     // The controller may notify while a widget build is in progress (a
     // screen mounting a panel that adds nodes, texture-ready callbacks).
     // Rebuilding the viewport synchronously would call setState during that
@@ -433,6 +477,9 @@ class SceneViewportState extends State<SceneViewport>
     views: _effectiveViews,
     pixelRatio: _pixelRatio,
     warmUp: widget.warmUp,
+    warmUpAllShadingTiers: widget.warmUpAllShadingTiers,
+    warmUpExtraNodes: widget.warmUpExtraNodes,
+    warmUpSliceBudget: widget.warmUpSliceBudget,
   );
 
   /// The views to render: the explicit widget list, or the main view plus

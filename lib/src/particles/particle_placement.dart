@@ -42,7 +42,7 @@ class ParticleField {
 /// in-plane rotation, opacity and the per-instance velocity (rain streaks
 /// stretch along it).
 class ParticleInstance {
-  const ParticleInstance({
+  ParticleInstance({
     required this.spriteKey,
     required this.x,
     required this.y,
@@ -56,12 +56,12 @@ class ParticleInstance {
     this.vz = 0,
   });
 
-  final String spriteKey;
-  final double x, y, z;
-  final double width, height;
-  final double rotation;
-  final double opacity;
-  final double vx, vy, vz;
+  String spriteKey;
+  double x, y, z;
+  double width, height;
+  double rotation;
+  double opacity;
+  double vx, vy, vz;
 }
 
 /// The deterministic per-cell seed of the particle layout: a 31-bit hash of
@@ -132,11 +132,63 @@ List<ParticleInstance> placeParticles(
   required double time,
   vm.Vector3? windDirection,
   List<ParticleInstance>? out,
+  ParticlePlacementCache? cache,
 }) {
   final result = out ?? <ParticleInstance>[];
-  result.clear();
-  if (config.maxPerCell <= 0 || config.sprites.isEmpty) return result;
+  if (config.maxPerCell <= 0 || config.sprites.isEmpty) {
+    result.clear();
+    return result;
+  }
+  // Reuse existing ParticleInstance objects when [out] is a persistent scratch
+  // list (ParticleLayer): only the first frame allocates them.
+  final reusable = result.length;
+  var writeIndex = 0;
+  void emit(
+    String spriteKey,
+    double x,
+    double y,
+    double z,
+    double width,
+    double height,
+    double rotation,
+    double opacity,
+    double vx,
+    double vy,
+    double vz,
+  ) {
+    if (writeIndex < reusable) {
+      final p = result[writeIndex];
+      p
+        ..spriteKey = spriteKey
+        ..x = x
+        ..y = y
+        ..z = z
+        ..width = width
+        ..height = height
+        ..rotation = rotation
+        ..opacity = opacity
+        ..vx = vx
+        ..vy = vy
+        ..vz = vz;
+    } else {
+      result.add(ParticleInstance(
+        spriteKey: spriteKey,
+        x: x,
+        y: y,
+        z: z,
+        width: width,
+        height: height,
+        rotation: rotation,
+        opacity: opacity,
+        vx: vx,
+        vy: vy,
+        vz: vz,
+      ));
+    }
+    writeIndex++;
+  }
 
+  if (cache != null) cache._prepare(field, config);
   final totalWeight = config.sprites.fold<double>(0, (s, d) => s + d.weight);
   final span = config.topY - config.bottomY;
   final isWind = config.kind == ParticleKind.wind;
@@ -162,43 +214,33 @@ List<ParticleInstance> placeParticles(
   final swayFreq = config.swayFreq;
   final rotationSpin = config.rotationSpin;
 
-  for (var r = 0; r < field.rows; r++) {
-    for (var c = 0; c < field.columns; c++) {
-      if (!field.allows(r, c)) continue;
+  // Only the [focus ± viewRadius] window can contribute particles: clip the
+  // scan to it instead of visiting the whole field grid.
+  final minRow = math.max(0, focusRow - config.viewRadius);
+  final maxRow = math.min(field.rows - 1, focusRow + config.viewRadius);
+  final minCol = math.max(0, focusColumn - config.viewRadius);
+  final maxCol = math.min(field.columns - 1, focusColumn + config.viewRadius);
 
+  for (var r = minRow; r <= maxRow; r++) {
+    for (var c = minCol; c <= maxCol; c++) {
+      if (!field.allows(r, c)) continue;
       final ring = math.max((r - focusRow).abs(), (c - focusColumn).abs());
-      if (ring > config.viewRadius) continue;
       final count = config.maxPerCell - math.max(0, ring - config.fullDensityRings);
       if (count <= 0) continue;
-
-      final rng = math.Random(particleCellSeed(field.seed, r, c));
-      if (config.spawnChance < 1.0) {
-        // Cell contribution roll — consumed before the particle loop so the
-        // loop draws are index-stable regardless of the chance.
-        if (rng.nextDouble() > config.spawnChance) continue;
-      }
-      final anchor = field.cellCenter(r, c);
-      final wx = anchor.x;
-      final wz = anchor.z;
-
-      for (var i = 0; i < count; i++) {
-        // Frozen draw order: jitter x, jitter z, sprite, speed, phase,
-        // wind-y roll. Always the same draws per index.
-        final jx = (rng.nextDouble() - 0.5) * 0.9;
-        final jz = (rng.nextDouble() - 0.5) * 0.9;
-        final roll = rng.nextDouble() * totalWeight;
-        var acc = 0.0;
-        var chosen = config.sprites.first;
-        for (final d in config.sprites) {
-          acc += d.weight;
-          if (roll <= acc) {
-            chosen = d;
-            break;
-          }
-        }
-        final speed = config.fallSpeedMin +
-            (config.fallSpeedMax - config.fallSpeedMin) * rng.nextDouble();
-        final phase = rng.nextDouble();
+      final statics = cache != null
+          ? cache._cell(r, c)
+          : _computeCellStatics(field, config, r, c, totalWeight, span, isWind);
+      if (statics.isEmpty) continue;
+      final wx = field.origin.x - c;
+      final wz = field.origin.z + r;
+      final n = count < statics.length ? count : statics.length;
+      for (var i = 0; i < n; i++) {
+        final st = statics[i];
+        final jx = st.jx;
+        final jz = st.jz;
+        final chosen = st.sprite;
+        final speed = st.speed;
+        final phase = st.phase;
 
         // Sway around the world anchor: two detuned sine axes.
         final swayX = swayAmp * math.sin(time * swayFreq + phase * 2 * math.pi);
@@ -217,9 +259,7 @@ List<ParticleInstance> placeParticles(
         if (isWind) {
           // Wind layer: hover within the band and ride the wind stream as a
           // repeating dash with faded ends (invisible restart).
-          final yMid =
-              config.bottomY + rng.nextDouble() * (config.topY - config.bottomY);
-          py = yMid +
+          py = st.yMid +
               math.sin(time * 0.7 + phase * 2 * math.pi) *
                   (config.swayAmp > 0 ? config.swayAmp * 0.5 : 0.05);
           if (drifting && (dirX != 0 || dirZ != 0)) {
@@ -281,21 +321,171 @@ List<ParticleInstance> placeParticles(
           }
         }
 
-        result.add(ParticleInstance(
-          spriteKey: chosen.spriteKey,
-          x: px,
-          y: py,
-          z: pz,
-          width: chosen.width,
-          height: chosen.height,
-          rotation: rot,
-          opacity: opacity.clamp(0.0, 1.0),
-          vx: vx,
-          vy: vy,
-          vz: vz,
-        ));
+        emit(
+          chosen.spriteKey,
+          px,
+          py,
+          pz,
+          chosen.width,
+          chosen.height,
+          rot,
+          opacity.clamp(0.0, 1.0),
+          vx,
+          vy,
+          vz,
+        );
       }
     }
   }
+  if (writeIndex < result.length) result.removeRange(writeIndex, result.length);
   return result;
+}
+
+/// Static per-particle fields that never depend on the frame time. The values
+/// are deterministic functions of (cell, particle index, config): precomputing
+/// them once per cell preserves the exact RNG draw order while removing the
+/// per-frame [math.Random] and per-particle drawing work.
+class _StaticParticle {
+  const _StaticParticle({
+    required this.jx,
+    required this.jz,
+    required this.sprite,
+    required this.speed,
+    required this.phase,
+    required this.yMid,
+  });
+
+  final double jx, jz;
+  final ParticleDef sprite;
+  final double speed;
+  final double phase;
+  final double yMid;
+}
+
+List<_StaticParticle> _computeCellStatics(
+  ParticleField field,
+  ParticleConfig config,
+  int row,
+  int col,
+  double totalWeight,
+  double span,
+  bool isWind,
+) {
+  final rng = math.Random(particleCellSeed(field.seed, row, col));
+  if (config.spawnChance < 1.0) {
+    // Cell contribution roll — consumed before the particle loop so the loop
+    // draws are index-stable regardless of the chance.
+    if (rng.nextDouble() > config.spawnChance) return const [];
+  }
+  final list = <_StaticParticle>[];
+  for (var i = 0; i < config.maxPerCell; i++) {
+    // Frozen draw order: jitter x, jitter z, sprite, speed, phase, wind-y roll.
+    final jx = (rng.nextDouble() - 0.5) * 0.9;
+    final jz = (rng.nextDouble() - 0.5) * 0.9;
+    final roll = rng.nextDouble() * totalWeight;
+    var acc = 0.0;
+    var chosen = config.sprites.first;
+    for (final d in config.sprites) {
+      acc += d.weight;
+      if (roll <= acc) {
+        chosen = d;
+        break;
+      }
+    }
+    final speed = config.fallSpeedMin +
+        (config.fallSpeedMax - config.fallSpeedMin) * rng.nextDouble();
+    final phase = rng.nextDouble();
+    final yMid = isWind
+        ? config.bottomY + rng.nextDouble() * span
+        : 0.0;
+    list.add(_StaticParticle(
+      jx: jx,
+      jz: jz,
+      sprite: chosen,
+      speed: speed,
+      phase: phase,
+      yMid: yMid,
+    ));
+  }
+  return list;
+}
+
+/// Per-layer cache of the time-independent particle fields, invalidated when
+/// the field identity or the config's static parameters change.
+class ParticlePlacementCache {
+  ParticleField? _field;
+  ParticleConfig? _config;
+  String? _signature;
+  final Map<int, List<_StaticParticle>> _cells = {};
+
+  void _prepare(ParticleField field, ParticleConfig config) {
+    final signature = _staticSignature(config);
+    if (identical(_field, field) &&
+        identical(_config, config) &&
+        _signature == signature) {
+      return;
+    }
+    _field = field;
+    _config = config;
+    _signature = signature;
+    _cells.clear();
+  }
+
+  List<_StaticParticle> _cell(int row, int col) {
+    final columns = _field!.columns;
+    final key = row * columns + col;
+    final existing = _cells[key];
+    if (existing != null) return existing;
+    final field = _field!;
+    // `_prepare` stores the config only via signature; callers must prepare
+    // with the same config object. The computed cell is cached per key.
+    final statics = _computeFor(field, row, col);
+    _cells[key] = statics;
+    return statics;
+  }
+
+  List<_StaticParticle> _computeFor(ParticleField field, int row, int col) {
+    final config = _config!;
+    final totalWeight = config.sprites.fold<double>(0, (s, d) => s + d.weight);
+    return _computeCellStatics(
+      field,
+      config,
+      row,
+      col,
+      totalWeight,
+      config.topY - config.bottomY,
+      config.kind == ParticleKind.wind,
+    );
+  }
+
+  static String _staticSignature(ParticleConfig config) {
+    final sb = StringBuffer()
+      ..write(config.kind.name)
+      ..write('|')
+      ..write(config.maxPerCell)
+      ..write('|')
+      ..write(config.fullDensityRings)
+      ..write('|')
+      ..write(config.spawnChance)
+      ..write('|')
+      ..write(config.bottomY)
+      ..write('|')
+      ..write(config.topY)
+      ..write('|')
+      ..write(config.fallSpeedMin)
+      ..write('|')
+      ..write(config.fallSpeedMax);
+    for (final d in config.sprites) {
+      sb
+        ..write('|')
+        ..write(d.spriteKey)
+        ..write(':')
+        ..write(d.weight)
+        ..write(':')
+        ..write(d.width)
+        ..write(':')
+        ..write(d.height);
+    }
+    return sb.toString();
+  }
 }

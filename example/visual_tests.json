@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated": "2026-12-14T20:32:00.566661Z",
+  "updated": "2026-12-14T21:04:50.172798Z",
   "appVersion": "0.1.0+1",
   "engineVersion": "0.1.0-dev.4",
   "platform": "Windows · OpenGL ES",
@@ -1358,7 +1358,7 @@
       "featureId": "primitives_textured",
       "status": "fixed",
       "createdAt": "2026-09-12T03:03:10.636Z",
-      "updatedAt": "2026-09-12T03:03:10.636Z",
+      "updatedAt": "2026-12-14T21:04:50.172798Z",
       "events": [
         {
           "at": "2026-09-12T03:03:10.636Z",
@@ -1375,6 +1375,13 @@
           "text": "Добавлена подписка на onTextureReady и gltfAssets с вызовом rebuild. Проверено снимком primitives_textured.",
           "status": "fixed",
           "version": "app 0.1.0+1 · engine 0.1.0-dev.1 · commit неизвестно"
+        },
+        {
+          "at": "2026-12-14T21:04:50.172798Z",
+          "author": "user",
+          "kind": "message",
+          "text": "Нет куба со скруглениями",
+          "version": "app 0.1.0+1 · engine 0.1.0-dev.4 · commit неизвестно"
         }
       ]
     },

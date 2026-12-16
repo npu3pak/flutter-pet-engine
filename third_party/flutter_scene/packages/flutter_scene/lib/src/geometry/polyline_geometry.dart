@@ -402,6 +402,8 @@ List<int> diskPointIndices(int count, PolylineCap cap) {
   required Matrix4 viewProjection,
   required Vector3 cameraPosition,
   required ui.Size viewportSize,
+  Float32List? outPositions,
+  Float32List? outNormals,
 }) {
   final width = viewportSize.width;
   final height = viewportSize.height;
@@ -409,8 +411,13 @@ List<int> diskPointIndices(int count, PolylineCap cap) {
     return (positions: Float32List(0), normals: Float32List(0));
   }
   final segmentCount = segments.length ~/ 2;
-  final positions = Float32List(segmentCount * 6 * 3);
-  final normals = Float32List(segmentCount * 6 * 3);
+  final requiredLength = segmentCount * 6 * 3;
+  final positions = outPositions != null && outPositions.length == requiredLength
+      ? outPositions
+      : Float32List(requiredLength);
+  final normals = outNormals != null && outNormals.length == requiredLength
+      ? outNormals
+      : Float32List(requiredLength);
   final inverse = Matrix4.inverted(viewProjection);
   final half = widthPx / 2.0;
   var v = 0;

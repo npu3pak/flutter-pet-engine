@@ -43,6 +43,11 @@ VM-service extension `ext.example.deeplink`):
 ```bash
 fvm dart run tool/windows_parity.dart [--profile] <фича>[:<имя>]...
 # снимки: ../temp/screenshots/windows/<имя>.png + .json
+
+# быстрый регресс: все фичи (или список) в одном процессе, без паузы на фичу,
+# компактные метрики content/fuchsia/gray; PNG — только для подозрительных
+fvm dart run tool/windows_regress.dart [--profile] [--all] [--baseline report.json] [<фича>...]
+# отчёт: ../temp/regress_report_<время>.json
 ```
 
 Правила:

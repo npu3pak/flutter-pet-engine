@@ -69,20 +69,38 @@ class GeometryBuilder {
 
   int _append(vm.Vector3 position) {
     final index = vertexCount;
-    _positions.addAll([position.x, position.y, position.z]);
-    _normals.addAll([_normal.x, _normal.y, _normal.z]);
-    _texCoords.addAll([_texCoord.x, _texCoord.y]);
-    _colors.addAll([_color.x, _color.y, _color.z, _color.w]);
+    _positions
+      ..add(position.x)
+      ..add(position.y)
+      ..add(position.z);
+    _normals
+      ..add(_normal.x)
+      ..add(_normal.y)
+      ..add(_normal.z);
+    _texCoords
+      ..add(_texCoord.x)
+      ..add(_texCoord.y);
+    _colors
+      ..add(_color.x)
+      ..add(_color.y)
+      ..add(_color.z)
+      ..add(_color.w);
     return index;
   }
 
   /// Adds a triangle authored under the legacy (pre-CCW) winding convention;
   /// the emitted indices are reversed so the outward side becomes the front
   /// face under the fork's CCW rule.
-  void addTriangle(int a, int b, int c) => _indices.addAll([a, c, b]);
+  void addTriangle(int a, int b, int c) => _indices
+    ..add(a)
+    ..add(c)
+    ..add(b);
 
   /// Emits an already-CCW triangle without the legacy-authored reversal.
-  void _addCcWTriangle(int a, int b, int c) => _indices.addAll([a, b, c]);
+  void _addCcWTriangle(int a, int b, int c) => _indices
+    ..add(a)
+    ..add(b)
+    ..add(c);
 
   // ── geometry operations ──────────────────────────────────────────────
 
@@ -360,7 +378,7 @@ class GeometryBuilder {
   }
 
   /// Builds the accumulated geometry. Pure: no GPU work happens here.
-  SceneGeometry build() => SceneGeometry.fromData(
+  SceneGeometry build({bool deferUpload = false}) => SceneGeometry.fromData(
     MeshData(
       positions: Float32List.fromList(_positions),
       vertexCount: vertexCount,
@@ -369,6 +387,7 @@ class GeometryBuilder {
       colors: Float32List.fromList(_colors),
       indices: List<int>.from(_indices),
     ),
+    deferUpload: deferUpload,
   );
 
   void _addQuadRaw(

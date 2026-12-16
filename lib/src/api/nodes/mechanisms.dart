@@ -109,6 +109,9 @@ class ParticleNode extends SceneNode {
   }
 
   @override
+  bool get tickable => true;
+
+  @override
   void frameTick(Duration elapsed, double dt) {
     if (!enabled) return;
     final focus = this.focus;
@@ -236,17 +239,23 @@ class GroundFogNode extends SceneNode {
     syncEnginePresentation();
   }
 
+  Color? _lastTint;
+  vm.Vector3? _lastTintLinear;
+
   /// Packs the current frame's [instances], tinted by [tint].
   void update(List<FogInstance> instances, {Color? tint}) {
     final color = tint ?? const Color(0xFFFFFFFF);
-    _layer.update(
-      instances,
-      tint: vm.Vector3(
+    var linear = _lastTintLinear;
+    if (linear == null || _lastTint != color) {
+      _lastTint = color;
+      linear = vm.Vector3(
         math.pow(color.r, 2.2).toDouble(),
         math.pow(color.g, 2.2).toDouble(),
         math.pow(color.b, 2.2).toDouble(),
-      ),
-    );
+      );
+      _lastTintLinear = linear;
+    }
+    _layer.update(instances, tint: linear);
     syncEnginePresentation();
   }
 

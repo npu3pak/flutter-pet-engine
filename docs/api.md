@@ -44,7 +44,10 @@ class SceneViewport extends StatefulWidget {
     this.onDoubleTap,               // двойной тап
     this.autoTick = true,           // выключение для ручного кадра
     this.pixelRatio,                // масштаб целевой текстуры
-    this.warmUp = false,            // прогрев пайплайнов
+    this.warmUp = false,            // прогрев пайплайнов при первом reveal
+    this.warmUpAllShadingTiers = false, // греть оба tier'а освещения
+    this.warmUpExtraNodes = const [],   // SceneNode для прогрева без добавления
+    this.warmUpSliceBudget = const Duration(milliseconds: 50),
     this.focusNode,                 // узел фокуса для клавиатуры
     this.autofocus = true,          // забирать фокус при появлении
   });
@@ -172,7 +175,10 @@ class SceneController extends ChangeNotifier {
   String? get modelId;
   int get revision;                              // растёт при каждой пересборке
   int get rebuildCount;                          // число полных пересборок (диагностика)
+  int get visualRevision;                        // структурные изменения для UI
   bool get mergeStatic;
+  bool autoWarmUp;                               // авто-прогрев пайплайнов
+  Duration warmUpSliceBudget;                    // бюджет слайса прогрева
 
   // ── документ ────────────────────────────────────────────────────────
   ModelNode addObject(ModelObject object);       // добавить в документ и сцену
@@ -203,6 +209,13 @@ class SceneController extends ChangeNotifier {
   void update(double dt);
   void addFrameListener(SceneFrameListener listener);
   void removeFrameListener(SceneFrameListener listener);
+  Future<void> warmUp({List<SceneViewSpec>? views,
+                       bool includeOffscreen = false,
+                       Duration? sliceBudget,
+                       bool allShadingTiers = false,
+                       List<SceneNode> extraNodes = const []});
+                                                 // прогрев пайплайнов/ресурсов
+                                                 // (слайсами, оффскрин)
 
   // ── настройки картинки ──────────────────────────────────────────────
   QualitySettings get settings;
@@ -384,6 +397,7 @@ class SpriteNode extends SceneNode {
     double yaw = 0,
     bool billboard = false,         // разворачивать к камере каждый кадр
     SpriteOrientation orientation = SpriteOrientation.vertical,
+    SceneMaterial? material,        // общий материал по значению (batching)
   });
   SceneTexture? texture;
   double width;
@@ -910,7 +924,7 @@ class GeometryBuilder {
   void setNormal(Vector3 normal);
   void setTexCoord(double u, double v);
 
-  SceneGeometry build();
+  SceneGeometry build({bool deferUpload = false}); // GPU-буферы лениво, по первому кадру
 }
 
 class LineGeometry {
@@ -1172,6 +1186,7 @@ class DynamicEntry {
     required this.id,
     this.node,                     // готовая нода (разовое добавление)
     this.builder,                  // фабрика ноды (пул: нода переиспользуется)
+    this.poolType,                 // тип ноды пула, если известен заранее
     this.position,
     this.rotationY = 0,
     this.lifetime,

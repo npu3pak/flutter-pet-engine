@@ -623,6 +623,25 @@ class ModelRenderer {
   /// because texture readiness changes the resolved material.
   final Map<String, Material> _materialCache = {};
 
+  /// Immutable geometry cache keyed by shape + UV/material parametrization.
+  /// Shared across nodes and across rebuilds: identical boxes/faces/cylinders
+  /// reuse one geometry instance, enabling the fork's cross-node instancing
+  /// (which requires identical geometry and material) and avoiding repeated
+  /// CPU/GPU geometry creation.
+  final Map<String, Geometry> _geometryCache = {};
+
+  Geometry _cachedGeometry(String key, Geometry Function() build) {
+    final existing = _geometryCache[key];
+    if (existing != null) return existing;
+    final built = build();
+    _geometryCache[key] = built;
+    return built;
+  }
+
+  static String _uvKey(_UvSpec uv) =>
+      '${uv.tile}|${uv.tileScale}|${uv.tileScaleU}|${uv.tileScaleV}|'
+      '${uv.rotation}|${uv.flipX}|${uv.flipY}';
+
   /// Catalog of the project's models (by id) for resolving model instances
   /// (kind 'model'). Set by the editor; without it instances render as their
   /// fuchsia placeholder cube.
@@ -659,6 +678,28 @@ class ModelRenderer {
   /// Billboard sprites inside model instances: (node, chain without yaw).
   /// Reoriented per frame together with the top-level sprite billboards.
   final List<(Node, vm.Matrix4)> instanceBillboards = [];
+
+  /// Top-level document sprite nodes: (node, source object). Maintained at
+  /// build time so per-frame billboard orientation is a direct list walk
+  /// instead of scanning every face node × every object.
+  final List<(Node, ModelObject)> _spriteNodes = [];
+
+  /// Whether the billboard transforms must be recomputed even if the camera
+  /// yaw did not change (after a rebuild, a drag step, a sprite chain move).
+  bool _billboardsDirty = true;
+
+  double? _lastBillboardYaw;
+
+  ModelData? _indexedModel;
+  Map<String, ModelObject>? _indexedObjects;
+
+  ModelObject? _lookup(ModelData model, String id) {
+    if (!identical(_indexedModel, model) || _indexedObjects == null) {
+      _indexedModel = model;
+      _indexedObjects = model.objectMap();
+    }
+    return _indexedObjects![id];
+  }
 
   /// Element id → the nodes it produced in the current rebuild, across every
   /// kind (top-level faces, csg/rounded parts, nested model content, gltf
@@ -741,19 +782,23 @@ class ModelRenderer {
 
   void rebuild(ModelData model) {
     _model = model;
+    _indexedModel = model;
+    _indexedObjects = model.objectMap();
     syncTextureRoot(textures);
     root.removeAll();
     nodeObjectId.clear();
     nodeFaceKey.clear();
     allNodes.clear();
     instanceBillboards.clear();
+    _spriteNodes.clear();
+    _billboardsDirty = true;
+    _lastBillboardYaw = null;
     elementNodes.clear();
     elementOfNode.clear();
     _nodePartOffset.clear();
     gltfWrappers.clear();
     _pendingCounts.clear();
     _mergeCandidates.clear();
-    _materialCache.clear();
     _builtParts = 0;
     _missingParts = 0;
     _gltfUsedKeys.clear();
@@ -785,11 +830,16 @@ class ModelRenderer {
   /// stay in the render scene.
   void clear() {
     _model = null;
+    _indexedModel = null;
+    _indexedObjects = null;
     root.removeAll();
     nodeObjectId.clear();
     nodeFaceKey.clear();
     allNodes.clear();
     instanceBillboards.clear();
+    _spriteNodes.clear();
+    _billboardsDirty = true;
+    _lastBillboardYaw = null;
     elementNodes.clear();
     elementOfNode.clear();
     _nodePartOffset.clear();
@@ -797,6 +847,7 @@ class ModelRenderer {
     _pendingCounts.clear();
     _mergeCandidates.clear();
     _materialCache.clear();
+    _geometryCache.clear();
     _builtParts = 0;
     _missingParts = 0;
     _gltfUsedKeys.clear();
@@ -837,48 +888,89 @@ class ModelRenderer {
     Map<String, vm.Matrix4>? rotated,
   }) {
     _model = model;
+    final byId = model.objectMap();
     var updated = false;
-    for (final entry in elementNodes.entries) {
-      final obj = model.objectById(entry.key);
-      if (obj == null) continue;
-      final delta = translated?[entry.key];
-      if (delta != null && delta.length2 > 1e-18) {
-        final step = vm.Matrix4.translation(delta);
-        for (final node in entry.value) {
-          node.localTransform = step * node.localTransform;
-          updated = true;
-        }
-        // Billboard sprites nested in an instance re-orient every frame from
-        // a chain snapshotted at build: shift the chain too, otherwise the
-        // per-frame reorient would snap them back to the old placement.
-        _shiftInstanceBillboardChains(entry.key, step);
-        continue;
+    void applyStep(List<Node> nodes, vm.Matrix4 step) {
+      for (final node in nodes) {
+        final next = step * node.localTransform;
+        if (_sameNodeMatrix(node.localTransform, next)) continue;
+        node.localTransform = next;
+        updated = true;
       }
-      final rotation = rotated?[entry.key];
-      if (rotation != null) {
-        final step = _rotationStepAbout(obj, rotation);
-        for (final node in entry.value) {
-          node.localTransform = step * node.localTransform;
-          updated = true;
-        }
-        _shiftInstanceBillboardChains(entry.key, step);
-        continue;
-      }
+    }
+
+    bool refreshSolid(String id, List<Node> nodes) {
+      final obj = byId[id];
+      if (obj == null) return false;
       if (obj.isCsg ||
           obj.isModelRef ||
           obj.isGltfRef ||
           obj.kind == 'sprite' ||
           (obj.kind == 'cuboid' && isRoundedCuboid(obj))) {
-        continue;
+        return false;
       }
       final base = _objTransform(obj);
-      for (final node in entry.value) {
+      for (final node in nodes) {
         final offset = _nodePartOffset[node];
-        node.localTransform = offset == null ? base : base * offset;
+        final next = offset == null ? base : base * offset;
+        if (_sameNodeMatrix(node.localTransform, next)) continue;
+        node.localTransform = next;
         updated = true;
       }
+      return true;
     }
+
+    final hasDeltas = (translated != null && translated.isNotEmpty) ||
+        (rotated != null && rotated.isNotEmpty);
+    if (hasDeltas) {
+      // Drag fast path: only the elements explicitly named by the delta maps
+      // need work, not the whole element registry.
+      final keys = <String>{
+        ...?translated?.keys,
+        ...?rotated?.keys,
+      };
+      for (final key in keys) {
+        final nodes = elementNodes[key];
+        if (nodes == null) continue;
+        final obj = byId[key];
+        if (obj == null) continue;
+        final delta = translated?[key];
+        if (delta != null && delta.length2 > 1e-18) {
+          final step = vm.Matrix4.translation(delta);
+          applyStep(nodes, step);
+          // Billboard sprites nested in an instance re-orient every frame from
+          // a chain snapshotted at build: shift the chain too, otherwise the
+          // per-frame reorient would snap them back to the old placement.
+          _shiftInstanceBillboardChains(key, step);
+          continue;
+        }
+        final rotation = rotated?[key];
+        if (rotation != null) {
+          final step = _rotationStepAbout(obj, rotation);
+          applyStep(nodes, step);
+          _shiftInstanceBillboardChains(key, step);
+          continue;
+        }
+        refreshSolid(key, nodes);
+      }
+    } else {
+      // No delta maps: refresh every solid object's base transform from the
+      // document (the original "reload all solids" contract).
+      for (final entry in elementNodes.entries) {
+        refreshSolid(entry.key, entry.value);
+      }
+    }
+    if (updated) _billboardsDirty = true;
     return updated;
+  }
+
+  static bool _sameNodeMatrix(vm.Matrix4 a, vm.Matrix4 b) {
+    final as = a.storage;
+    final bs = b.storage;
+    for (var i = 0; i < 16; i++) {
+      if (as[i] != bs[i]) return false;
+    }
+    return true;
   }
 
   /// Rebuilds the nodes of ONE top-level object (geometry, materials,
@@ -890,6 +982,8 @@ class ModelRenderer {
   bool rebuildObject(ModelData model, ModelObject obj) {
     if (mergeStatic || obj.isModelRef || obj.isGltfRef) return false;
     _model = model;
+    _indexedModel = model;
+    _indexedObjects = model.objectMap();
     _removeElement(obj.id);
     if (obj.isCsg) {
       _buildCsgObject(model, obj);
@@ -916,7 +1010,9 @@ class ModelRenderer {
       root.remove(node);
     }
     instanceBillboards.removeWhere((entry) => removed.contains(entry.$1));
+    _spriteNodes.removeWhere((entry) => removed.contains(entry.$1));
     if (removed.contains(gltfWrappers[id])) gltfWrappers.remove(id);
+    _billboardsDirty = true;
   }
 
   /// The world-space prefix rotating [obj] by the MODEL-space step [delta]
@@ -1003,21 +1099,10 @@ class ModelRenderer {
   /// instances (chain without yaw). The level baker snapshots this list so a
   /// baked level keeps its sprites camera-facing.
   List<(Node, vm.Matrix4?)> get billboards {
-    final out = <(Node, vm.Matrix4?)>[];
-    final model = _model;
-    if (model != null) {
-      for (final entry in nodeObjectId.entries) {
-        final obj =
-            model.objects.where((o) => o.id == entry.value).firstOrNull;
-        if (obj == null || obj.kind != 'sprite') continue;
-        final node = allNodes[entry.key];
-        if (node == null) continue;
-        out.add((node, null));
-      }
-    }
-    for (final (node, chain) in instanceBillboards) {
-      out.add((node, chain));
-    }
+    final out = <(Node, vm.Matrix4?)>[
+      for (final (node, _) in _spriteNodes) (node, null),
+      for (final (node, chain) in instanceBillboards) (node, chain),
+    ];
     return out;
   }
 
@@ -1308,6 +1393,7 @@ class ModelRenderer {
       );
       root.add(node);
       instanceBillboards.add((node, chain));
+      _billboardsDirty = true;
       _registerElementNode(ownerId, node);
       return;
     }
@@ -1373,7 +1459,7 @@ class ModelRenderer {
       ModelMaterial? spec = nodeSpec;
       if (spec == null) {
         final first = group.first;
-        final leaf = src.objectById(first.surface.objId);
+        final leaf = _lookup(src, first.surface.objId);
         if (leaf != null) {
           spec = leaf.faces[first.surface.faceKey] ?? leaf.material;
         }
@@ -1435,7 +1521,7 @@ class ModelRenderer {
       _builtParts++;
     }
     if (base < 3) return null;
-    return b.build();
+    return b.build(deferUpload: true);
   }
 
   /// Averaged normals of the vertices shared by the group's polygons (same
@@ -1483,7 +1569,7 @@ class ModelRenderer {
     for (final e in groups.entries) {
       final group = e.value;
       final first = group.first;
-      final leaf = model.objectById(first.surface.objId);
+      final leaf = _lookup(model, first.surface.objId);
       final spec = leaf?.faces[first.surface.faceKey] ?? leaf?.material;
       final material = _resolveSpecMaterial(spec,
           doubleSided: spec?.side == 'both');
@@ -1541,6 +1627,10 @@ class ModelRenderer {
       nodeObjectId[name] = obj.id;
       nodeFaceKey[name] = part.faceKey;
       allNodes[name] = node;
+      if (obj.kind == 'sprite') {
+        _spriteNodes.add((node, obj));
+        _billboardsDirty = true;
+      }
       _registerElementNode(obj.id, node);
       if (mergeStatic && obj.kind != 'sprite') _mergeCandidates.add(node);
     }
@@ -1588,7 +1678,7 @@ class ModelRenderer {
       ModelMaterial? spec = nodeSpec;
       if (spec == null) {
         final first = group.first;
-        final leaf = model.objectById(first.surface.objId);
+        final leaf = _lookup(model, first.surface.objId);
         if (leaf != null) {
           spec = leaf.faces[first.surface.faceKey] ?? leaf.material;
         }
@@ -1693,22 +1783,21 @@ class ModelRenderer {
   /// kScreenParallel convention is `right = (−cos yaw, 0, −sin yaw)`, while a
   /// bare `rotationY(yaw)` would mirror the texture).
   void reorientBillboards(double fx, double fz) {
-    if (allNodes.isEmpty && instanceBillboards.isEmpty) return;
-    final yaw = screenParallelYaw(fx, fz);
+    if (_spriteNodes.isEmpty && instanceBillboards.isEmpty) return;
     final model = _model;
     if (model == null) return;
-    for (final entry in nodeObjectId.entries) {
-      final obj = model.objects.where((o) => o.id == entry.value).firstOrNull;
-      if (obj == null || obj.kind != 'sprite') continue;
-      final node = allNodes[entry.key];
-      if (node == null) continue;
+    final yaw = screenParallelYaw(fx, fz);
+    if (!_billboardsDirty && yaw == _lastBillboardYaw) return;
+    _billboardsDirty = false;
+    _lastBillboardYaw = yaw;
+    final mirrorYaw = spriteBillboardRotation(yaw);
+    for (final (node, obj) in _spriteNodes) {
       final anchor = _anchorWorld(obj);
-      node.localTransform = spriteBillboardMatrix(anchor, yaw);
+      node.localTransform = vm.Matrix4.translation(anchor) * mirrorYaw;
     }
     // Sprites inside model instances: the same billboard orientation applied
     // after their instance chain (the chain never carries the mirror — the
     // instance content keeps its own local frame).
-    final mirrorYaw = spriteBillboardRotation(yaw);
     for (final (node, chain) in instanceBillboards) {
       node.localTransform = chain * mirrorYaw;
     }
@@ -1967,15 +2056,20 @@ class ModelRenderer {
     int segments,
     _UvSpec uv, {
     required bool flip,
-  }) =>
-      _cylinderSideBuilder(
+  }) {
+    final key = 'cyl|$bottomR|$topR|$h|$segments|$flip|${_uvKey(uv)}';
+    return _cachedGeometry(
+      key,
+      () => _cylinderSideBuilder(
         bottomR,
         topR,
         h,
         segments,
         uv,
         flip: flip,
-      ).build();
+      ).build(deferUpload: true),
+    );
+  }
 
   GeometryBuilder _cylinderSideBuilder(
     double bottomR,
@@ -2045,8 +2139,15 @@ class ModelRenderer {
     int segments, {
     required bool flip,
     required vm.Vector3 normal,
-  }) =>
-      _discBuilder(radius, segments, flip: flip, normal: normal).build();
+  }) {
+    final key =
+        'disc|$radius|$segments|$flip|${normal.x},${normal.y},${normal.z}';
+    return _cachedGeometry(
+      key,
+      () => _discBuilder(radius, segments, flip: flip, normal: normal)
+          .build(deferUpload: true),
+    );
+  }
 
   GeometryBuilder _discBuilder(
     double radius,
@@ -2054,7 +2155,7 @@ class ModelRenderer {
     required bool flip,
     required vm.Vector3 normal,
   }) {
-    final b = GeometryBuilder();
+    final b = GeometryBuilder(deduplicate: false);
     b.normal(normal);
     b.texCoord(vm.Vector2(0.5, 0.5)).addVertex(vm.Vector3(0, 0, 0));
     for (var s = 0; s <= segments; s++) {
@@ -2095,26 +2196,34 @@ class ModelRenderer {
     double topInsetU = 0,
     bool alwaysTile = false,
   }) {
-    final b = GeometryBuilder();
-    final scale = alwaysTile || uv.tile
-        ? (uExtent / uv.tileScaleU, vExtent / uv.tileScaleV)
-        : (1.0, 1.0);
-    final uScale = scale.$1, vScale = scale.$2;
-    final baseUv = quadBaseUv(topInsetU: topInsetU, uScale: uScale, vScale: vScale);
-    b.normal(normal);
-    for (var i = 0; i < 4; i++) {
-      // quadBaseUv already applies the scale — no extra multiplication.
-      final (u, v) = uv.transform(baseUv[i].$1, baseUv[i].$2);
-      b.texCoord(vm.Vector2(u, v)).addVertex(corners[i]);
+    final key = StringBuffer('quad|$flip|$topInsetU|$alwaysTile|'
+        '$uExtent|$vExtent|${normal.x},${normal.y},${normal.z}|${_uvKey(uv)}');
+    for (final c in corners) {
+      key.write('|${c.x},${c.y},${c.z}');
     }
-    if (flip) {
-      b.addTriangle(0, 1, 2);
-      b.addTriangle(0, 2, 3);
-    } else {
-      b.addTriangle(0, 2, 1);
-      b.addTriangle(0, 3, 2);
-    }
-    return b.build();
+    return _cachedGeometry(key.toString(), () {
+      final b = GeometryBuilder(deduplicate: false);
+      final scale = alwaysTile || uv.tile
+          ? (uExtent / uv.tileScaleU, vExtent / uv.tileScaleV)
+          : (1.0, 1.0);
+      final uScale = scale.$1, vScale = scale.$2;
+      final baseUv =
+          quadBaseUv(topInsetU: topInsetU, uScale: uScale, vScale: vScale);
+      b.normal(normal);
+      for (var i = 0; i < 4; i++) {
+        // quadBaseUv already applies the scale — no extra multiplication.
+        final (u, v) = uv.transform(baseUv[i].$1, baseUv[i].$2);
+        b.texCoord(vm.Vector2(u, v)).addVertex(corners[i]);
+      }
+      if (flip) {
+        b.addTriangle(0, 1, 2);
+        b.addTriangle(0, 2, 3);
+      } else {
+        b.addTriangle(0, 2, 1);
+        b.addTriangle(0, 3, 2);
+      }
+      return b.build(deferUpload: true);
+    });
   }
 
   _UvSpec _uvSpec(ModelObject obj, {required bool forObject}) {
@@ -2328,6 +2437,7 @@ class ModelRenderer {
       _textureReady.clear();
       _registered.clear();
       _missing.clear();
+      _materialCache.clear();
     }
   }
 

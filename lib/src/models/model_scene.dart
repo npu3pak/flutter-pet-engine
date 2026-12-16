@@ -1267,6 +1267,17 @@ class ModelData {
     return null;
   }
 
+  /// A first-occurrence id → object index of the current [objects] list.
+  /// Useful inside one build/bake operation so per-face/per-node lookups are
+  /// O(1) without maintaining a stale cache over the mutable public list.
+  Map<String, ModelObject> objectMap() {
+    final map = <String, ModelObject>{};
+    for (final o in objects) {
+      map.putIfAbsent(o.id, () => o);
+    }
+    return map;
+  }
+
   ModelMeta? metaById(String id) {
     for (final m in metas) {
       if (m.id == id) return m;
@@ -1288,13 +1299,25 @@ class ModelData {
   /// Whether [objId] is currently hidden as a csg operand.
   bool isCsgOperand(String objId) => csgParentOf(objId) != null;
 
+  /// Ids consumed as operands by any csg node.
+  Set<String> _csgOperandIds() {
+    final operands = <String>{};
+    for (final o in objects) {
+      if (!o.isCsg) continue;
+      final ops = o.operands;
+      if (ops != null) operands.addAll(ops);
+    }
+    return operands;
+  }
+
   /// The primitive (non-csg) leaves of the csg subtree rooted at [nodeId],
   /// in operand order (A's subtree first, then B's). Cycle-safe.
   List<ModelObject> csgLeavesOf(String nodeId) {
     final leaves = <ModelObject>[];
     final path = <String>{};
+    final byId = objectMap();
     void visit(String id) {
-      final o = objectById(id);
+      final o = byId[id];
       if (o == null || !path.add(id)) return;
       if (!o.isCsg) {
         leaves.add(o);
@@ -1311,16 +1334,22 @@ class ModelData {
 
   /// The csg nodes that are not themselves consumed by another csg node
   /// (forest roots of the operation tree).
-  List<ModelObject> csgRoots() => [
-        for (final o in objects)
-          if (o.isCsg && csgParentOf(o.id) == null) o,
-      ];
+  List<ModelObject> csgRoots() {
+    final operands = _csgOperandIds();
+    return [
+      for (final o in objects)
+        if (o.isCsg && !operands.contains(o.id)) o,
+    ];
+  }
 
   /// Objects rendered/listed directly: everything except hidden operands.
-  List<ModelObject> visibleObjects() => [
-        for (final o in objects)
-          if (csgParentOf(o.id) == null) o,
-      ];
+  List<ModelObject> visibleObjects() {
+    final operands = _csgOperandIds();
+    return [
+      for (final o in objects)
+        if (!operands.contains(o.id)) o,
+    ];
+  }
 
   /// The objects that geometry-level operations (gizmo moves, AABBs,
   /// outlines) actually act on for a selection containing csg nodes: every
@@ -1329,17 +1358,40 @@ class ModelData {
   /// own csg node is not duplicated. Result keeps the model object order.
   List<ModelObject> moveExpansion(Iterable<String> ids) {
     final sel = ids.toSet();
+    final byId = objectMap();
+    final parentOf = <String, String>{};
+    for (final o in objects) {
+      if (!o.isCsg) continue;
+      for (final mid in o.operands ?? const <String>[]) {
+        parentOf.putIfAbsent(mid, () => o.id);
+      }
+    }
     final expanded = <ModelObject>[];
     final added = <String>{};
+    void addLeaves(ModelObject csg) {
+      final visited = <String>{};
+      void visit(ModelObject o) {
+        if (!visited.add(o.id)) return;
+        if (!o.isCsg) {
+          if (added.add(o.id)) expanded.add(o);
+          return;
+        }
+        for (final mid in o.operands ?? const <String>[]) {
+          final child = byId[mid];
+          if (child != null) visit(child);
+        }
+      }
+
+      visit(csg);
+    }
+
     for (final o in objects) {
       if (!sel.contains(o.id)) continue;
       if (o.isCsg) {
-        for (final l in csgLeavesOf(o.id)) {
-          if (added.add(l.id)) expanded.add(l);
-        }
+        addLeaves(o);
       } else {
-        final parent = csgParentOf(o.id);
-        if (parent != null && sel.contains(parent.id)) continue;
+        final parentId = parentOf[o.id];
+        if (parentId != null && sel.contains(parentId)) continue;
         if (added.add(o.id)) expanded.add(o);
       }
     }

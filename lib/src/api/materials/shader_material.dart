@@ -233,8 +233,12 @@ class ShaderMaterialInstance {
 /// Failures are isolated per path: [load] returns null and the library keeps
 /// working for the other materials.
 class ShaderLibrary {
-  ShaderLibrary({ShaderMaterialLoader? loader})
+  ShaderLibrary({ShaderMaterialLoader? loader, this.onLoaded})
     : _loader = loader ?? loadFmatMaterial;
+
+  /// Called after a `.fmat` material finishes loading (after its first load or
+  /// a reload). The scene controller uses it to warm up the new pipelines.
+  final void Function()? onLoaded;
 
   final ShaderMaterialLoader _loader;
   final Map<String, ShaderMaterial> _materials = {};
@@ -259,6 +263,7 @@ class ShaderLibrary {
       final material = ShaderMaterial._(_stemOf(assetPath), assetPath, raw);
       _materials[assetPath] = material;
       _failed.remove(assetPath);
+      onLoaded?.call();
       return material;
     } catch (error) {
       debugPrint('ShaderLibrary: $assetPath unavailable: $error');
@@ -275,6 +280,7 @@ class ShaderLibrary {
     for (final path in paths) {
       await load(path);
     }
+    onLoaded?.call();
   }
 
   /// Drops every loaded material; [load] can run again afterwards.

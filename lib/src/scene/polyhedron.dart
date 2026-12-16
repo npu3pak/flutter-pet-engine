@@ -106,6 +106,13 @@ class PolyFace {
   final PolyLoop outer;
   final List<PolyLoop> holes;
 
+  // Cached triangulation: (fingerprint of topology + referenced vertex
+  // positions, triangles). The fingerprint makes the cache safe even when
+  // the mutable public lists/vertices are edited directly.
+  int _triHashA = 0;
+  int _triHashB = 0;
+  List<(int, int, int)>? _triCache;
+
   PolyFace({
     required this.key,
     required this.outer,
@@ -212,6 +219,15 @@ class PolyMesh {
   final List<vm.Vector3> vertices;
   final List<PolyFace> faces;
 
+  // Face-key index, rebuilt lazily after the mesh's own mutators bump
+  // [_revision] (and safe against direct list edits via a light check).
+  int _revision = 0;
+  int _faceIndexRevision = -1;
+  int _faceIndexCount = -1;
+  final Map<String, PolyFace> _faceIndex = {};
+
+  void _touch() => _revision++;
+
   PolyMesh({
     required List<vm.Vector3> vertices,
     required List<PolyFace> faces,
@@ -272,13 +288,24 @@ class PolyMesh {
     return (vm.Vector3(minX, minY, minZ), vm.Vector3(maxX, maxY, maxZ));
   }
 
-  /// The face with [key], or null.
+  /// The face with [key], or null. Uses a lazily built key index instead of
+  /// scanning the face list on every lookup.
   PolyFace? faceByKey(String key) {
-    for (final f in faces) {
-      if (f.key == key) return f;
+    if (_faceIndexRevision != _revision ||
+        _faceIndexCount != faces.length) {
+      _faceIndexRevision = _revision;
+      _faceIndexCount = faces.length;
+      _faceIndex.clear();
+      for (final f in faces) {
+        _faceIndex.putIfAbsent(f.key, () => f);
+      }
     }
-    return null;
+    return _faceIndex[key];
   }
+
+  /// Explicitly drops cached derived data after external mutation of
+  /// [vertices]/[faces].
+  void invalidateDerivedData() => _touch();
 
   Map<String, Object> toJson() => {
         'verts': [
@@ -316,6 +343,7 @@ class PolyMesh {
   /// Valid data is untouched (lossless roundtrip); corrupted files load
   /// without throwing and without phantom geometry.
   void sanitize() {
+    _touch();
     final count = vertices.length;
     bool ok(int i) => i >= 0 && i < count;
     final valid = <PolyFace>[];
@@ -369,6 +397,7 @@ class PolyMesh {
 
   /// Сдвигает вершины [indices] на [delta]. Неверные индексы пропускаются.
   void moveVertices(Iterable<int> indices, vm.Vector3 delta) {
+    _touch();
     for (final i in indices) {
       if (i < 0 || i >= vertices.length) continue;
       vertices[i] = vertices[i] + delta;
@@ -384,6 +413,7 @@ class PolyMesh {
     required vm.Vector3 pivot,
   }) {
     if (axis.length2 < 1e-18 || radians == 0) return;
+    _touch();
     final rotation = vm.Quaternion.axisAngle(axis.normalized(), radians);
     for (final i in indices) {
       if (i < 0 || i >= vertices.length) continue;
@@ -410,6 +440,7 @@ class PolyMesh {
   int? addVertexToFace(String faceKey, vm.Vector3 position) {
     final face = faceByKey(faceKey);
     if (face == null) return null;
+    _touch();
     // Ближайшее ребро внешнего контура или дырки.
     PolyLoop? bestLoop;
     var bestIndex = 0;
@@ -660,6 +691,7 @@ class PolyMesh {
         .where((i) => i >= 0 && i < vertices.length)
         .toSet();
     if (removed.isEmpty) return;
+    _touch();
     for (final face in faces) {
       _removeFromLoop(face.outer, removed);
       for (final hole in face.holes) {
@@ -674,6 +706,7 @@ class PolyMesh {
   void deleteFaces(Iterable<String> faceKeys) {
     final keys = faceKeys.toSet();
     if (keys.isEmpty) return;
+    _touch();
     faces.removeWhere((f) => keys.contains(f.key));
     compact();
   }
@@ -681,6 +714,7 @@ class PolyMesh {
   /// Отбрасывает вершины, на которые никто не ссылается, и перенумеровывает
   /// индексы контуров. Точки, грани и их порядок не меняются.
   void compact() {
+    _touch();
     final referenced = <int>{};
     for (final face in faces) {
       referenced
@@ -793,19 +827,63 @@ vm.Vector3 _newellNormal(List<int> loop, vm.Vector3 Function(int) position) {
 /// empty list; a robust fallback keeps the function total for pathological
 /// input (collinear/duplicate rings).
 List<(int, int, int)> triangulatePolyFace(PolyMesh mesh, PolyFace face) {
+  // Fingerprint the topology and the referenced vertex positions so an
+  // unchanged face reuses its ear-clipping result across rebuilds/picking,
+  // while any edit (including direct public-list edits) invalidates it.
+  var ha = 17;
+  var hb = 31;
+  const maskA = 0x3fffffff;
+  const maskB = 0x7fffffff;
+  void mix(int value) {
+    ha = (ha * 31 + value) & maskA;
+    hb = (hb * 131 + value) & maskB;
+  }
+
+  void mixLoop(PolyLoop loop) {
+    final v = loop.vertices;
+    mix(v.length);
+    for (final i in v) {
+      mix(i);
+      final p = mesh.vertices[i];
+      mix(p.x.hashCode);
+      mix(p.y.hashCode);
+      mix(p.z.hashCode);
+    }
+  }
+
+  mixLoop(face.outer);
+  mix(face.holes.length);
+  for (final h in face.holes) {
+    mixLoop(h);
+  }
+  if (face._triCache != null &&
+      face._triHashA == ha &&
+      face._triHashB == hb) {
+    return face._triCache!;
+  }
   final normal = polyFaceNormal(mesh, face);
-  if (normal.length2 < 1e-18) return const [];
+  if (normal.length2 < 1e-18) {
+    const empty = <(int, int, int)>[];
+    face._triHashA = ha;
+    face._triHashB = hb;
+    face._triCache = empty;
+    return empty;
+  }
   final (u, v) = polyFaceBasis(normal);
   vm.Vector2 project(int i) {
     final p = mesh.vertices[i];
     return vm.Vector2(p.dot(u), p.dot(v));
   }
 
-  return triangulateLoops(
+  final result = List<(int, int, int)>.unmodifiable(triangulateLoops(
     outer: face.outer.vertices,
     holes: [for (final h in face.holes) h.vertices],
     project: project,
-  );
+  ));
+  face._triHashA = ha;
+  face._triHashB = hb;
+  face._triCache = result;
+  return result;
 }
 
 /// Triangulates a planar polygon with holes given as vertex indices and a

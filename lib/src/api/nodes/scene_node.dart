@@ -47,6 +47,13 @@ abstract interface class SceneNodeHost {
   void onNodeDisposed(SceneNode node);
 }
 
+/// Optional host extension for changes that can alter the widget structure a
+/// viewport builds (layer membership, effective visibility, hierarchy).
+/// Hosts that do not implement it get [SceneNodeHost.onNodeChanged] instead.
+abstract interface class SceneNodeStructureHost {
+  void onNodeStructureChanged(SceneNode node);
+}
+
 /// Base class of the live scene graph: identity, hierarchy, transform,
 /// visibility and material.
 ///
@@ -97,7 +104,7 @@ abstract class SceneNode extends ChangeNotifier {
     _layer = value;
     engine.raw.layers = value;
     syncEnginePresentation();
-    _changed();
+    _changed(structural: true);
   }
 
   /// Applies this node's [layer] and [highlightColor] to internal engine nodes
@@ -135,7 +142,19 @@ abstract class SceneNode extends ChangeNotifier {
   set visible(bool value) {
     if (engine.visible == value) return;
     engine.visible = value;
-    _changed();
+    _changed(structural: true);
+  }
+
+  /// Whether this node and every ancestor are [visible] (the effective
+  /// visibility the renderer uses). More specific than [visible] alone: a
+  /// hidden group hides its whole subtree.
+  bool get effectivelyVisible {
+    SceneNode? node = this;
+    while (node != null) {
+      if (!node.visible) return false;
+      node = node._parent;
+    }
+    return true;
   }
 
   double _opacity = 1.0;
@@ -168,7 +187,7 @@ abstract class SceneNode extends ChangeNotifier {
   set wireframe(WireframeStyle? value) {
     if (_wireframe == value) return;
     _wireframe = value;
-    _changed();
+    _changed(structural: true);
   }
 
   /// Whether the node wants a wireframe overlay, including per-face sources
@@ -201,6 +220,7 @@ abstract class SceneNode extends ChangeNotifier {
   /// The local transform relative to the parent.
   vm.Matrix4 get transform => engine.transform;
   set transform(vm.Matrix4 value) {
+    if (_matricesEqual(engine.transform, value)) return;
     engine.transform = value;
     _changed();
   }
@@ -412,7 +432,7 @@ abstract class SceneNode extends ChangeNotifier {
     if (host != null && !child.inScene) {
       child._attachSubtree(host);
     }
-    _host?.onNodeChanged(this);
+    _notifyHost(structural: true);
     notifyListeners();
   }
 
@@ -423,7 +443,7 @@ abstract class SceneNode extends ChangeNotifier {
     engine.remove(child.engine);
     child._parent = null;
     child._detachSubtree();
-    _host?.onNodeChanged(this);
+    _notifyHost(structural: true);
     notifyListeners();
   }
 
@@ -452,6 +472,12 @@ abstract class SceneNode extends ChangeNotifier {
   Iterable<PickPart> get pickParts =>
       [for (final geometry in pickGeometries) PickPart(geometry)];
 
+  /// Whether [frameTick] has a non-trivial override. The controller calls
+  /// [frameTick] only for tickable nodes instead of visiting every node each
+  /// frame.
+  @internal
+  bool get tickable => false;
+
   /// Per-frame callback for mechanism nodes (weather, fields). Plumbing.
   @internal
   void frameTick(Duration elapsed, double dt) {}
@@ -461,8 +487,26 @@ abstract class SceneNode extends ChangeNotifier {
   @internal
   void syncToEngine() {}
 
-  void _changed() {
-    _host?.onNodeChanged(this);
+  int _changeVersion = 0;
+
+  /// Incremented on every change notification of this node. The dynamics
+  /// registry compares it to detect direct node edits made by callbacks.
+  @internal
+  int get changeVersion => _changeVersion;
+
+  void _notifyHost({bool structural = false}) {
+    final host = _host;
+    if (host == null) return;
+    if (structural && host is SceneNodeStructureHost) {
+      (host as SceneNodeStructureHost).onNodeStructureChanged(this);
+    } else {
+      host.onNodeChanged(this);
+    }
+  }
+
+  void _changed({bool structural = false}) {
+    _changeVersion++;
+    _notifyHost(structural: structural);
     notifyListeners();
   }
 
@@ -470,6 +514,27 @@ abstract class SceneNode extends ChangeNotifier {
   /// Plumbing for subclasses.
   @protected
   void markChanged() => _changed();
+
+  /// Applies a transform computed outside the node (the dynamics registry),
+  /// notifying the host once and listeners of the node. Does not go through
+  /// the public [transform] setter's equality check twice.
+  @internal
+  void applyTransformFromDynamics(vm.Matrix4 value) {
+    if (_matricesEqual(engine.transform, value)) return;
+    engine.transform = value;
+    _changeVersion++;
+    _host?.onNodeChanged(this);
+    notifyListeners();
+  }
+
+  static bool _matricesEqual(vm.Matrix4 a, vm.Matrix4 b) {
+    final as = a.storage;
+    final bs = b.storage;
+    for (var i = 0; i < 16; i++) {
+      if (as[i] != bs[i]) return false;
+    }
+    return true;
+  }
 
   @override
   void dispose() {

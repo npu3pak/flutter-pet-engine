@@ -109,8 +109,14 @@ void main() {
           position: vm.Vector3(7, 0, 0),
         ),
       ]);
-      expect(built, 3);
+      // The pool hands back the despawned RingNode without calling the
+      // builder again (the builder type is learned on first use).
+      expect(built, 2);
       expect(controller.dynamics.aliveCount, 1);
+      expect(
+        controller.dynamics.byId('enemy:3')!.node.position.x,
+        closeTo(7, 1e-5),
+      );
       controller.dispose();
     });
 

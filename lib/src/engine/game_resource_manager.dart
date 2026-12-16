@@ -71,13 +71,21 @@ class GameResourceManager {
     _gltfCatalog.clear();
     _gltfCatalogScanned = false;
 
-    final metaText = await source.readText('project.json');
+    // project.json, both directory scans and the glTF catalog scan are
+    // independent: run them concurrently.
+    final results = await Future.wait<Object?>([
+      source.readText('project.json'),
+      _pngNames('textures'),
+      _pngNames('sprites'),
+      const GltfCatalogScanner().scan(source),
+    ]);
+    final metaText = results[0] as String?;
     name = _projectName(metaText) ?? source.label;
-    textureKeys = await _pngNames('textures');
-    spriteKeys = await _pngNames('sprites');
+    textureKeys = results[1] as List<String>;
+    spriteKeys = results[2] as List<String>;
     _gltfCatalog
       ..clear()
-      ..addAll(await const GltfCatalogScanner().scan(source));
+      ..addAll(results[3] as Map<String, Model3dEntry>);
     _gltfCatalogScanned = true;
   }
 
@@ -88,16 +96,41 @@ class GameResourceManager {
   }
 
   Future<void> _reloadModels() async {
-    final files = await source.listFiles('models');
-    for (final f in files) {
-      if (!f.toLowerCase().endsWith('.json')) continue;
-      final id = _stem(f);
+    final files = (await source.listFiles('models'))
+        .where((f) => f.toLowerCase().endsWith('.json'))
+        .toList();
+    final texts = List<String?>.filled(files.length, null);
+    final errors = List<String?>.filled(files.length, null);
+    var next = 0;
+    Future<void> worker() async {
+      while (true) {
+        final i = next++;
+        if (i >= files.length) return;
+        try {
+          texts[i] = await source.readText(files[i]);
+        } catch (e) {
+          errors[i] = '${files[i]}: $e';
+        }
+      }
+    }
+
+    final workers = files.length < 8 ? files.length : 8;
+    if (workers > 0) {
+      await Future.wait([for (var i = 0; i < workers; i++) worker()]);
+    }
+    for (var i = 0; i < files.length; i++) {
+      final error = errors[i];
+      if (error != null) {
+        loadErrors.add(error);
+        continue;
+      }
+      final text = texts[i];
+      if (text == null) continue;
+      final id = _stem(files[i]);
       try {
-        final text = await source.readText(f);
-        if (text == null) continue;
         models[id] = loadModelData(text, id: id);
       } catch (e) {
-        loadErrors.add('$f: $e');
+        loadErrors.add('${files[i]}: $e');
       }
     }
   }

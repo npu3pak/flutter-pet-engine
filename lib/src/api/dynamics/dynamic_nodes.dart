@@ -18,6 +18,7 @@ class DynamicEntry {
     required this.id,
     this.node,
     this.builder,
+    this.poolType,
     this.position,
     this.rotationY = 0,
     this.lifetime,
@@ -33,6 +34,11 @@ class DynamicEntry {
 
   /// A node factory (the pool reuses nodes between syncs).
   final SceneNodeBuilder? builder;
+
+  /// The runtime type [builder] produces, when known. Lets the pool hand out
+  /// a recycled node without calling the builder first; otherwise the type is
+  /// learned once per builder on first use.
+  final Type? poolType;
 
   final vm.Vector3? position;
   final double rotationY;
@@ -108,6 +114,15 @@ class DynamicObject {
 
   bool _entered = false;
 
+  // Last transform written by the registry. Used to skip rebuilding the
+  // matrix when the callback did not move the object, and to detect direct
+  // node edits made outside the registry.
+  double _appliedX = double.nan;
+  double _appliedY = double.nan;
+  double _appliedZ = double.nan;
+  double _appliedYaw = double.nan;
+  int _trackedNodeVersion = 0;
+
   /// Detaches and pools this object.
   void despawn() => _owner.despawn(this);
 
@@ -124,6 +139,7 @@ class DynamicNodes {
   final Map<String, DynamicObject> _objects = {};
   final Map<Type, List<SceneNode>> _pool = {};
   final Map<String, Set<String>> _syncKeys = {};
+  final Map<SceneNodeBuilder, Type> _builderTypes = {};
 
   /// The live objects.
   Iterable<DynamicObject> get objects => _objects.values;
@@ -166,6 +182,7 @@ class DynamicNodes {
       position: position ?? node.position,
       rotationY: rotationY,
     ).._owner = this;
+    _rememberNodeTransform(object);
     _objects[id] = object;
     return object;
   }
@@ -209,18 +226,16 @@ class DynamicNodes {
     for (final entry in incoming.values) {
       final existing = _objects[entry.id];
       if (existing != null) {
+        _readExternalNodeEdit(existing);
         if (entry.position != null) existing.position = entry.position!;
         existing.rotationY = entry.rotationY;
         existing.userData = entry.userData;
-        existing.node.position = existing.position;
-        existing.node.rotation = vm.Vector3(0, existing.rotationY, 0);
+        _writeTransformIfChanged(existing);
         entry.onUpdate?.call(existing, 0);
         continue;
       }
       final node = _acquire(entry);
       node.attachToHost(_controller);
-      if (entry.position != null) node.position = entry.position!;
-      node.rotation = vm.Vector3(0, entry.rotationY, 0);
       final object = DynamicObject._(
         id: entry.id,
         node: node,
@@ -233,6 +248,11 @@ class DynamicNodes {
         position: entry.position ?? node.position,
         rotationY: entry.rotationY,
       ).._owner = this;
+      // Unknown applied state: force one transform write (preserving the
+      // node's scale, matching the old position+rotation setters).
+      object._appliedX = double.nan;
+      object._appliedYaw = double.nan;
+      _writeTransformIfChanged(object);
       _objects[entry.id] = object;
       entry.onUpdate?.call(object, 0);
     }
@@ -242,11 +262,16 @@ class DynamicNodes {
   void update(double dt) {
     for (final object in List.of(_objects.values)) {
       object._age += Duration(microseconds: (dt * 1000000).round());
-      object.position = object.node.position;
-      object.rotationY = object.node.rotation.y;
+      // Pick up direct node edits made by the application since last frame.
+      _readExternalNodeEdit(object);
       object.onUpdate?.call(object, dt);
-      object.node.position = object.position;
-      object.node.rotation = vm.Vector3(0, object.rotationY, 0);
+      if (object.node.changeVersion != object._trackedNodeVersion) {
+        // The callback edited the node directly: keep what it wrote instead
+        // of overwriting it with the stale object fields.
+        _readExternalNodeEdit(object);
+      } else {
+        _writeTransformIfChanged(object);
+      }
       if (!object._entered) {
         object._entered = true;
         object.onEnteredFrame?.call(object);
@@ -258,9 +283,47 @@ class DynamicNodes {
     }
   }
 
+  void _rememberNodeTransform(DynamicObject object) {
+    object._appliedX = object.position.x;
+    object._appliedY = object.position.y;
+    object._appliedZ = object.position.z;
+    object._appliedYaw = object.rotationY;
+    object._trackedNodeVersion = object.node.changeVersion;
+  }
+
+  /// Reads a transform written directly to the node outside the registry
+  /// (by the application or an `onUpdate` callback).
+  void _readExternalNodeEdit(DynamicObject object) {
+    final node = object.node;
+    if (node.changeVersion == object._trackedNodeVersion) return;
+    object.position = node.position;
+    object.rotationY = node.rotation.y;
+    _rememberNodeTransform(object);
+  }
+
+  void _writeTransformIfChanged(DynamicObject object) {
+    final p = object.position;
+    final yaw = object.rotationY;
+    if (p.x == object._appliedX &&
+        p.y == object._appliedY &&
+        p.z == object._appliedZ &&
+        yaw == object._appliedYaw) {
+      return;
+    }
+    final node = object.node;
+    final scale = node.scale;
+    final matrix =
+        vm.Matrix4.translation(p) *
+        vm.Matrix4.rotationY(yaw) *
+        vm.Matrix4.diagonal3Values(scale.x, scale.y, scale.z);
+    node.applyTransformFromDynamics(matrix);
+    _rememberNodeTransform(object);
+  }
+
   /// Drops the pool; live objects stay.
   void dispose() {
     _pool.clear();
+    _builderTypes.clear();
   }
 
   SceneNode _acquire(DynamicEntry entry) {
@@ -272,7 +335,19 @@ class DynamicNodes {
         'DynamicEntry "${entry.id}" needs either a node or a builder.',
       );
     }
+    // The pool is keyed by the node's runtime type. Ask the entry for the
+    // type it will build when it declares one, otherwise fall back to building
+    // once (and keep the old node in the pool) — never discard a pooled node
+    // just because a fresh one had to be created to learn its type.
+    final known = entry.poolType ??
+        entry.node?.runtimeType ??
+        _builderTypes[builder];
+    if (known != null) {
+      final pool = _poolOf(known);
+      if (pool.isNotEmpty) return pool.removeLast();
+    }
     final built = builder();
+    _builderTypes[builder] = built.runtimeType;
     final pool = _poolOf(built.runtimeType);
     if (pool.isNotEmpty) {
       final reused = pool.removeLast();

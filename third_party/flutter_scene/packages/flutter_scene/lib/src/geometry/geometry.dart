@@ -285,10 +285,19 @@ abstract class Geometry {
   /// plus the custom attribute streams its vertex shader reads. The color pass
   /// binds the instance-rate transform buffer to the slot after these.
   @internal
-  int get vertexStreamCount =>
-      _vertexStreams.length +
-      (_resolveAttributes(_activeAttributes)?.streams.length ??
-          _customAttributes.length);
+  int get vertexStreamCount {
+    ensureUploaded();
+    return _vertexStreams.length +
+        (_resolveAttributes(_activeAttributes)?.streams.length ??
+            _customAttributes.length);
+  }
+
+  /// Uploads deferred GPU buffers, if this geometry was built lazily. Most
+  /// geometries upload at construction; deferred ones wait until the first
+  /// layout query or draw so meshes that are merged away or never rendered do
+  /// not allocate GPU buffers.
+  @internal
+  void ensureUploaded() {}
 
   // The custom attributes the next draw's vertex shader reads, set by the
   // encoder before binding. Null binds every stream the geometry carries.
@@ -794,6 +803,18 @@ abstract class Geometry {
   /// data) for raycasts, used by the de-interleaved upload path instead of an
   /// interleaved copy. The indices must be retained too, or an indexed mesh
   /// raycasts as a non-indexed triangle list.
+  /// Retains CPU index bytes without uploading yet (deferred-upload path).
+  @internal
+  void retainCpuIndices(ByteData? bytes, gpu.IndexType type) {
+    _cpuIndices = bytes;
+    if (bytes == null) {
+      _indexCount = 0;
+      return;
+    }
+    _indexType = type;
+    _indexCount = bytes.lengthInBytes ~/ (type == gpu.IndexType.int32 ? 4 : 2);
+  }
+
   @internal
   void setRaycastAttributes({
     required Float32List positions,
@@ -834,9 +855,56 @@ abstract class Geometry {
     texCoords: _cpuTexCoords,
     indices: _cpuIndices,
     indexType: _indexType,
-    vertexCount: _vertexCount,
-    indexCount: _indexCount,
+    vertexCount: cpuVertexCount,
+    indexCount: _cpuIndexCount,
   );
+
+  /// Number of vertices represented by the retained CPU data. Fixed mesh
+  /// geometries that defer their GPU upload populate this before the GPU
+  /// streams exist; [MeshGeometry] overrides it with its live CPU count.
+  @internal
+  int get cpuVertexCount => _vertexCount;
+
+  int get _cpuIndexCount {
+    final bytes = _cpuIndices;
+    if (bytes == null) return 0;
+    final inferred = bytes.lengthInBytes ~/
+        (_indexType == gpu.IndexType.int32 ? 4 : 2);
+    return _indexCount > 0 && _indexCount <= inferred
+        ? _indexCount
+        : inferred;
+  }
+
+  /// Zero-copy views of the retained structure-of-arrays CPU attributes, or
+  /// null for interleaved/caller-managed geometry. Unlike [extractMeshData]
+  /// this does not copy anything; callers must not mutate the returned lists.
+  /// {@category Geometry}
+  MeshData? peekMeshData() {
+    final positions = _cpuPositions;
+    if (positions == null) return null;
+    final vertexCount = cpuVertexCount;
+    final indexCount = _cpuIndexCount;
+    List<int>? indices;
+    final indexBytes = _cpuIndices;
+    if (indexBytes != null && indexCount > 0) {
+      final elementBytes = _indexType == gpu.IndexType.int32 ? 4 : 2;
+      final endByte = indexCount * elementBytes;
+      indices = _indexType == gpu.IndexType.int32
+          ? Uint32List.sublistView(indexBytes, 0, endByte)
+          : Uint16List.sublistView(indexBytes, 0, endByte);
+    }
+    return MeshData(
+      positions: positions,
+      vertexCount: vertexCount,
+      normals: _cpuNormals,
+      texCoords: _cpuTexCoords,
+      texCoords1: _cpuTexCoords1,
+      colors: _cpuColors,
+      tangents: _cpuTangents,
+      indices: indices,
+      primitiveType: primitiveType,
+    );
+  }
 
   /// Whether this geometry retains CPU-side vertex data, making
   /// [extractMeshData] available.
@@ -871,6 +939,7 @@ abstract class Geometry {
       );
     }
 
+    final vertexCount = cpuVertexCount;
     Float32List positions;
     Float32List? normals;
     Float32List? texCoords;
@@ -882,13 +951,13 @@ abstract class Geometry {
           ? kSkinnedPerVertexSize ~/ 4
           : kUnskinnedPerVertexSize ~/ 4;
       final floats = Float32List.sublistView(interleaved);
-      positions = Float32List(_vertexCount * 3);
-      normals = Float32List(_vertexCount * 3);
-      texCoords = Float32List(_vertexCount * 2);
-      texCoords1 = Float32List(_vertexCount * 2);
-      colors = Float32List(_vertexCount * 4);
-      tangents = Float32List(_vertexCount * 4);
-      for (var v = 0; v < _vertexCount; v++) {
+      positions = Float32List(vertexCount * 3);
+      normals = Float32List(vertexCount * 3);
+      texCoords = Float32List(vertexCount * 2);
+      texCoords1 = Float32List(vertexCount * 2);
+      colors = Float32List(vertexCount * 4);
+      tangents = Float32List(vertexCount * 4);
+      for (var v = 0; v < vertexCount; v++) {
         final base = v * stride;
         positions[v * 3] = floats[base];
         positions[v * 3 + 1] = floats[base + 1];
@@ -924,16 +993,19 @@ abstract class Geometry {
     }
 
     List<int>? indices;
+    final indexCount = _cpuIndexCount;
     final indexBytes = _cpuIndices;
-    if (indexBytes != null && _indexCount > 0) {
+    if (indexBytes != null && indexCount > 0) {
+      final elementBytes = _indexType == gpu.IndexType.int32 ? 4 : 2;
+      final endByte = indexCount * elementBytes;
       indices = _indexType == gpu.IndexType.int32
-          ? Uint32List.fromList(Uint32List.sublistView(indexBytes))
-          : Uint16List.fromList(Uint16List.sublistView(indexBytes));
+          ? Uint32List.fromList(Uint32List.sublistView(indexBytes, 0, endByte))
+          : Uint16List.fromList(Uint16List.sublistView(indexBytes, 0, endByte));
     }
 
     return MeshData(
       positions: positions,
-      vertexCount: _vertexCount,
+      vertexCount: vertexCount,
       normals: normals,
       texCoords: texCoords,
       texCoords1: texCoords1,
@@ -1126,6 +1198,7 @@ abstract class Geometry {
 
   /// Emits this geometry's draw call after [bind] has prepared the render pass.
   void draw(gpu.RenderPass pass, {int instanceCount = 1}) {
+    ensureUploaded();
     if (_indices != null) {
       final count = _windowIndexCount;
       if (count == 0) return;
@@ -1220,6 +1293,7 @@ abstract class Geometry {
     InstanceAttributeSchema? schema, [
     VertexAttributeSchema? attributes,
   ]) {
+    ensureUploaded();
     final resolved = _resolveAttributes(attributes);
     final base = resolved == null ? instancedVertexLayout : resolved.layout;
     if (schema == null || base == null || !bindsModelTransformInstance) {
@@ -1340,6 +1414,7 @@ abstract class Geometry {
   /// [bindPositionStream].
   @internal
   void bindGeometryBuffers(gpu.RenderPass pass) {
+    ensureUploaded();
     _requireVertices();
     assert(_checkDeclaredLayout());
     var slot = 0;
@@ -1374,6 +1449,7 @@ abstract class Geometry {
   /// holds position for both the interleaved and de-interleaved layouts.
   @internal
   void bindPositionStream(gpu.RenderPass pass) {
+    ensureUploaded();
     _requireVertices();
     bindVertexBufferCompat(pass, _vertexStreams.first, _vertexCount, slot: 0);
     if (_indices != null) _bindIndices(pass);
@@ -1679,8 +1755,10 @@ class UnskinnedGeometry extends Geometry {
   }
 
   @override
-  VertexLayoutDescriptor? get defaultVertexLayout =>
-      _describedLayoutWith(customAttributeBuffers);
+  VertexLayoutDescriptor? get defaultVertexLayout {
+    ensureUploaded();
+    return _describedLayoutWith(customAttributeBuffers);
+  }
 
   @override
   bool get _resolvesCustomAttributes => true;
@@ -1714,6 +1792,7 @@ class UnskinnedGeometry extends Geometry {
   // so the engine's position-only shader is only safe without one.
   @override
   ({gpu.Shader shader, VertexLayoutDescriptor layout})? get depthOnlyVertex {
+    ensureUploaded();
     final declared = _declaredDepthOnlyVertex;
     if (declared != null) return declared;
     if (_vertexLayout != null) return null;
@@ -1785,8 +1864,10 @@ class SkinnedGeometry extends Geometry {
   String get materialVertexVariant => 'skinned';
 
   @override
-  VertexLayoutDescriptor? get defaultVertexLayout =>
-      _describedLayoutWith(customAttributeBuffers);
+  VertexLayoutDescriptor? get defaultVertexLayout {
+    ensureUploaded();
+    return _describedLayoutWith(customAttributeBuffers);
+  }
 
   @override
   bool get _resolvesCustomAttributes => true;

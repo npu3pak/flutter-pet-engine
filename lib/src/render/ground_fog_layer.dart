@@ -87,16 +87,23 @@ class GroundFogLayer {
   /// already carries the mist.
   Future<void> prepare() async {
     if (_disposed || _sprites.isEmpty) return;
-    final signature = _sprites.map((s) => s.assetPath).join('|');
+    final sampling = linearSampling ? 'linear' : 'nearest';
+    final signature =
+        'fog|${_sprites.map((s) => s.assetPath).join('|')}|$sampling';
     if (signature != _atlasSignature) {
       _atlasSignature = signature;
       _atlas = null;
       _frames = const {};
       _disposeBatch();
-      final atlas = await buildSpriteAtlas(
-        [for (final s in _sprites) s.assetPath],
-        sampling: linearSampling ? AtlasSampling.linear : AtlasSampling.nearest,
-      );
+      var atlas = SpriteAtlasCache.take(signature);
+      if (atlas == null) {
+        atlas = await buildSpriteAtlas(
+          [for (final s in _sprites) s.assetPath],
+          sampling:
+              linearSampling ? AtlasSampling.linear : AtlasSampling.nearest,
+        );
+        if (atlas != null) SpriteAtlasCache.put(signature, atlas);
+      }
       if (_disposed || atlas == null) return;
       _atlas = atlas;
       _frames = spriteFrameMap([
@@ -122,13 +129,18 @@ class GroundFogLayer {
       final p = instances[i];
       final frame = _frames[p.spriteKey];
       if (frame == null) continue;
-      batch.setInstance(
+      batch.setInstanceValues(
         written,
-        center: vm.Vector3(p.x, p.y, p.z),
+        x: p.x,
+        y: p.y,
+        z: p.z,
         width: p.width,
         height: p.height,
         rotation: p.rotation,
-        color: vm.Vector4(tint.x, tint.y, tint.z, p.opacity),
+        r: tint.x,
+        g: tint.y,
+        b: tint.z,
+        a: p.opacity,
         frame: frame.toDouble(),
       );
       written++;

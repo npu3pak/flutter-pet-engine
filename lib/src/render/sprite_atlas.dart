@@ -99,15 +99,35 @@ composeSpriteAtlas(
   int inset = 1,
   int maxWidth = 0,
 }) async {
+  // Decode independent images concurrently (bounded) while preserving the
+  // caller's key order and skipping unresolvable keys.
   final images = <ui.Image>[];
   final resolved = <String>[];
-  for (final key in keys) {
-    try {
-      images.add(await load(key));
-      resolved.add(key);
-    } catch (_) {
-      // Unresolvable key: skipped, like the game's atlas builder.
+  final loaded = List<ui.Image?>.filled(keys.length, null);
+  final failed = List<bool>.filled(keys.length, false);
+  var next = 0;
+  Future<void> worker() async {
+    while (true) {
+      final index = next++;
+      if (index >= keys.length) return;
+      try {
+        loaded[index] = await load(keys[index]);
+      } catch (_) {
+        failed[index] = true;
+      }
     }
+  }
+
+  final workers = keys.length < 8 ? keys.length : 8;
+  if (workers > 0) {
+    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
+  }
+  for (var i = 0; i < keys.length; i++) {
+    if (failed[i]) continue;
+    final image = loaded[i];
+    if (image == null) continue;
+    images.add(image);
+    resolved.add(keys[i]);
   }
   if (images.isEmpty) return null;
 
@@ -180,4 +200,28 @@ Future<SpriteAtlas?> buildSpriteAtlas(
   } finally {
     composed.image.dispose();
   }
+}
+
+/// Process-wide bounded LRU cache of composed sprite atlases, shared by the
+/// fog, particle and sprite-field layers so rebuilding a scene/layer reuses
+/// the uploaded GPU texture instead of decoding and composing PNGs again.
+class SpriteAtlasCache {
+  static final Map<String, SpriteAtlas> _atlases = {};
+  static const int limit = 8;
+
+  static SpriteAtlas? take(String signature) {
+    final atlas = _atlases.remove(signature);
+    if (atlas != null) _atlases[signature] = atlas;
+    return atlas;
+  }
+
+  static void put(String signature, SpriteAtlas atlas) {
+    _atlases.remove(signature);
+    _atlases[signature] = atlas;
+    while (_atlases.length > limit) {
+      _atlases.remove(_atlases.keys.first);
+    }
+  }
+
+  static void clear() => _atlases.clear();
 }

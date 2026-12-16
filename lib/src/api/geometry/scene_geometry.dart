@@ -14,12 +14,16 @@ import '../../scene/csg.dart';
 /// on the first [raw] access, so geometry can be created, measured and tested
 /// without a rendering device.
 class SceneGeometry {
-  SceneGeometry._(this._data);
+  SceneGeometry._(this._data, {this._deferUpload = false});
 
   /// Wraps raw CPU vertex [data] (the geometry builder's output). Plumbing.
-  factory SceneGeometry.fromData(MeshData data) => SceneGeometry._(data);
+  /// With [deferUpload] the GPU buffers are only created when the geometry is
+  /// first laid out or drawn (the CPU data stays readable immediately).
+  factory SceneGeometry.fromData(MeshData data, {bool deferUpload = false}) =>
+      SceneGeometry._(data, deferUpload: deferUpload);
 
   final MeshData _data;
+  final bool _deferUpload;
 
   /// The pure vertex data. Plumbing only.
   MeshData get data => _data;
@@ -27,7 +31,8 @@ class SceneGeometry {
   Geometry? _raw;
 
   /// The compiled fork geometry. Plumbing only; built lazily.
-  Geometry get raw => _raw ??= MeshGeometry.fromMeshData(_data);
+  Geometry get raw =>
+      _raw ??= MeshGeometry.fromMeshData(_data, deferUpload: _deferUpload);
 
   /// The local-space axis-aligned bounds, or null for empty geometry.
   vm.Aabb3? get localBounds {
@@ -54,19 +59,39 @@ class SceneGeometry {
 
   // ── primitives ───────────────────────────────────────────────────────
 
+  /// Shared immutable primitive geometries, keyed by their parameters. Nodes
+  /// created by value with the same shape share one geometry instance, which
+  /// lets the fork batch identical draws and avoids duplicate GPU buffers.
+  static final Map<String, SceneGeometry> _shared = {};
+  static const int _sharedLimit = 512;
+
+  static SceneGeometry _sharedOr(String key, SceneGeometry Function() build) {
+    final existing = _shared[key];
+    if (existing != null) return existing;
+    if (_shared.length >= _sharedLimit) _shared.clear();
+    final built = build();
+    _shared[key] = built;
+    return built;
+  }
+
   /// An axis-aligned box centered on the origin.
-  static SceneGeometry cuboid(vm.Vector3 size) =>
-      SceneGeometry._(_dataOf(buildCuboidArrays(size)));
+  static SceneGeometry cuboid(vm.Vector3 size) => _sharedOr(
+        'cuboid:${size.x},${size.y},${size.z}',
+        () => SceneGeometry._(_dataOf(buildCuboidArrays(size))),
+      );
 
   /// A flat quad in the XZ plane facing +Y, centered on the origin.
   static SceneGeometry plane({required double width, required double depth}) =>
-      SceneGeometry._(
-        _dataOf(
-          buildPlaneArrays(
-            width: width,
-            depth: depth,
-            segmentsX: 1,
-            segmentsZ: 1,
+      _sharedOr(
+        'plane:$width:$depth',
+        () => SceneGeometry._(
+          _dataOf(
+            buildPlaneArrays(
+              width: width,
+              depth: depth,
+              segmentsX: 1,
+              segmentsZ: 1,
+            ),
           ),
         ),
       );
@@ -78,16 +103,19 @@ class SceneGeometry {
     double topRadius = 0,
     required double height,
     int radialSegments = 16,
-  }) => SceneGeometry._(
-    _dataOf(
-      buildCylinderArrays(
-        bottomRadius: bottomRadius,
-        topRadius: topRadius,
-        height: height,
-        radialSegments: radialSegments,
-        heightSegments: 1,
-        bottomCap: true,
-        topCap: true,
+  }) => _sharedOr(
+    'cylinder:$bottomRadius:$topRadius:$height:$radialSegments',
+    () => SceneGeometry._(
+      _dataOf(
+        buildCylinderArrays(
+          bottomRadius: bottomRadius,
+          topRadius: topRadius,
+          height: height,
+          radialSegments: radialSegments,
+          heightSegments: 1,
+          bottomCap: true,
+          topCap: true,
+        ),
       ),
     ),
   );
@@ -107,12 +135,15 @@ class SceneGeometry {
 
   /// A sphere centered on the origin.
   static SceneGeometry sphere({required double radius, int segments = 16}) =>
-      SceneGeometry._(
-        _dataOf(
-          buildSphereArrays(
-            radius: radius,
-            segments: math.max(3, segments),
-            rings: math.max(2, (segments / 2).round()),
+      _sharedOr(
+        'sphere:$radius:$segments',
+        () => SceneGeometry._(
+          _dataOf(
+            buildSphereArrays(
+              radius: radius,
+              segments: math.max(3, segments),
+              rings: math.max(2, (segments / 2).round()),
+            ),
           ),
         ),
       );
@@ -123,19 +154,22 @@ class SceneGeometry {
     required vm.Vector3 size,
     required double radius,
     required int segments,
-  }) {
-    final object = ModelObject(id: 'rounded', name: '', kind: 'cuboid')
-      ..setDim('w', size.x)
-      ..setDim('h', size.y)
-      ..setDim('d', size.z)
-      ..setDim('roundR', radius)
-      ..setDim('roundSegments', segments);
-    return _fromCsgPolys(
-      csgLeafPolys(object),
-      smooth: true,
-      centerY: size.y / 2,
-    );
-  }
+  }) => _sharedOr(
+    'rounded:${size.x},${size.y},${size.z}:$radius:$segments',
+    () {
+      final object = ModelObject(id: 'rounded', name: '', kind: 'cuboid')
+        ..setDim('w', size.x)
+        ..setDim('h', size.y)
+        ..setDim('d', size.z)
+        ..setDim('roundR', radius)
+        ..setDim('roundSegments', segments);
+      return _fromCsgPolys(
+        csgLeafPolys(object),
+        smooth: true,
+        centerY: size.y / 2,
+      );
+    },
+  );
 
   /// A frustum with rectangular bottom and top, centered on the origin.
   static SceneGeometry trapezoid({
@@ -143,32 +177,38 @@ class SceneGeometry {
     required double topWidth,
     required double height,
     required double depth,
-  }) {
-    final object = ModelObject(id: 'trapezoid', name: '', kind: 'trapezoid')
-      ..setDim('bottomW', bottomWidth)
-      ..setDim('topW', topWidth)
-      ..setDim('bottomD', depth)
-      ..setDim('topD', depth)
-      ..setDim('h', height);
-    return _fromCsgPolys(
-      csgLeafPolys(object),
-      smooth: false,
-      centerY: height / 2,
-    );
-  }
+  }) => _sharedOr(
+    'trapezoid:$bottomWidth:$topWidth:$height:$depth',
+    () {
+      final object = ModelObject(id: 'trapezoid', name: '', kind: 'trapezoid')
+        ..setDim('bottomW', bottomWidth)
+        ..setDim('topW', topWidth)
+        ..setDim('bottomD', depth)
+        ..setDim('topD', depth)
+        ..setDim('h', height);
+      return _fromCsgPolys(
+        csgLeafPolys(object),
+        smooth: false,
+        centerY: height / 2,
+      );
+    },
+  );
 
   /// A torus (a round ring) in the XZ plane centered on the origin.
   static SceneGeometry ring({
     required double radius,
     required double tubeRadius,
     int segments = 24,
-  }) => SceneGeometry._(
-    _dataOf(
-      buildTorusArrays(
-        radius: radius,
-        tubeRadius: tubeRadius,
-        radialSegments: math.max(3, segments),
-        tubularSegments: math.max(3, (segments / 2).round()),
+  }) => _sharedOr(
+    'ring:$radius:$tubeRadius:$segments',
+    () => SceneGeometry._(
+      _dataOf(
+        buildTorusArrays(
+          radius: radius,
+          tubeRadius: tubeRadius,
+          radialSegments: math.max(3, segments),
+          tubularSegments: math.max(3, (segments / 2).round()),
+        ),
       ),
     ),
   );
@@ -178,12 +218,15 @@ class SceneGeometry {
     required double innerRadius,
     required double outerRadius,
     int segments = 32,
-  }) => SceneGeometry._(
-    _dataOf(
-      buildRingArrays(
-        innerRadius: innerRadius,
-        outerRadius: outerRadius,
-        segments: segments,
+  }) => _sharedOr(
+    'annulus:$innerRadius:$outerRadius:$segments',
+    () => SceneGeometry._(
+      _dataOf(
+        buildRingArrays(
+          innerRadius: innerRadius,
+          outerRadius: outerRadius,
+          segments: segments,
+        ),
       ),
     ),
   );

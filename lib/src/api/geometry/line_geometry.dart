@@ -87,6 +87,7 @@ class LineGeometry {
     _revision++;
     _shader = null;
     _cpu = null;
+    _lastViewProjection = null;
   }
 
   int _revision = 0;
@@ -131,13 +132,43 @@ class LineGeometry {
   LineSegmentsGeometry? _shader;
   MeshGeometry? _cpu;
 
+  // Last camera/viewport inputs the CPU ribbons were expanded for. When the
+  // same camera/viewport is presented again (still scene, paused camera) the
+  // expansion and buffer upload are skipped entirely.
+  Float64List? _lastViewProjection;
+  double _lastCamX = 0, _lastCamY = 0, _lastCamZ = 0;
+  double _lastViewW = 0, _lastViewH = 0;
+  Float32List? _expandedPositions;
+  Float32List? _expandedNormals;
+
+  bool _sameViewProjection(vm.Matrix4 a) {
+    final last = _lastViewProjection;
+    if (last == null) return false;
+    final s = a.storage;
+    for (var i = 0; i < 16; i++) {
+      if (last[i] != s[i]) return false;
+    }
+    return true;
+  }
+
+  void _rememberViewProjection(vm.Matrix4 a) {
+    final last = _lastViewProjection ??= Float64List(16);
+    final s = a.storage;
+    for (var i = 0; i < 16; i++) {
+      last[i] = s[i];
+    }
+  }
+
   /// The compiled fork geometry. Plumbing only; built lazily. With [widthPx]
   /// set the type follows [lineWidthBackend]: the GPU shader expansion or an
   /// updatable CPU mesh refreshed by [updateForCamera].
   Geometry get raw {
     final pixel = _widthPx;
     if (pixel != null && lineWidthBackend == LineWidthBackend.polyline) {
-      return _cpu ??= MeshGeometry.fromMeshData(
+      final existing = _cpu;
+      if (existing != null) return existing;
+      _lastViewProjection = null;
+      return _cpu = MeshGeometry.fromMeshData(
         _placeholderData,
         storage: GeometryStorage.updatable,
       );
@@ -175,13 +206,31 @@ class LineGeometry {
         viewportSize.isEmpty) {
       return;
     }
+    if (_sameViewProjection(viewProjection) &&
+        _lastCamX == cameraPosition.x &&
+        _lastCamY == cameraPosition.y &&
+        _lastCamZ == cameraPosition.z &&
+        _lastViewW == viewportSize.width &&
+        _lastViewH == viewportSize.height) {
+      return;
+    }
+    _rememberViewProjection(viewProjection);
+    _lastCamX = cameraPosition.x;
+    _lastCamY = cameraPosition.y;
+    _lastCamZ = cameraPosition.z;
+    _lastViewW = viewportSize.width;
+    _lastViewH = viewportSize.height;
     final expanded = expandLineSegments(
       _points,
       widthPx: pixel,
       viewProjection: viewProjection,
       cameraPosition: cameraPosition,
       viewportSize: viewportSize,
+      outPositions: _expandedPositions,
+      outNormals: _expandedNormals,
     );
+    _expandedPositions = expanded.positions;
+    _expandedNormals = expanded.normals;
     mesh.updatePositions(expanded.positions);
     mesh.updateNormals(expanded.normals);
   }

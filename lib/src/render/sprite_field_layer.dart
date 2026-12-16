@@ -123,16 +123,8 @@ class SpriteFieldLayer {
   BillboardBatch? _batch;
   bool _disposed = false;
 
-  /// Composed atlases shared process-wide, keyed by the sprite-path
-  /// signature: rebuilding a level (or swapping a block of maps) reuses the
-  /// GPU upload instead of decoding and composing the PNGs again. Bounded by
-  /// [_sharedAtlasLimit] most-recently-used entries; [clearSharedAtlasCache]
-  /// releases them (e.g. on a quality change).
-  static final Map<String, SpriteAtlas> _sharedAtlases = {};
-  static const int _sharedAtlasLimit = 6;
-
   /// Drops the process-wide atlas cache (the layers keep their references).
-  static void clearSharedAtlasCache() => _sharedAtlases.clear();
+  static void clearSharedAtlasCache() => SpriteAtlasCache.clear();
 
   /// Whether the atlas is composed and the batch exists.
   bool get ready => _batch != null;
@@ -148,11 +140,9 @@ class SpriteFieldLayer {
       _atlas = null;
       _frames = const {};
       _disposeBatch();
-      var atlas = _sharedAtlases.remove(signature);
-      if (atlas != null) {
-        // LRU touch: the most recently used atlas goes to the back.
-        _sharedAtlases[signature] = atlas;
-      } else {
+      final cacheKey = 'field|$signature';
+      var atlas = SpriteAtlasCache.take(cacheKey);
+      if (atlas == null) {
         atlas = await buildSpriteAtlas(
           [for (final s in _sprites) s.assetPath],
           sampling: linearSampling
@@ -160,12 +150,7 @@ class SpriteFieldLayer {
               : AtlasSampling.nearest,
           maxWidth: atlasMaxWidth,
         );
-        if (atlas != null) {
-          _sharedAtlases[signature] = atlas;
-          while (_sharedAtlases.length > _sharedAtlasLimit) {
-            _sharedAtlases.remove(_sharedAtlases.keys.first);
-          }
-        }
+        if (atlas != null) SpriteAtlasCache.put(cacheKey, atlas);
       }
       if (_disposed || atlas == null) return;
       _atlas = atlas;
@@ -204,15 +189,23 @@ class SpriteFieldLayer {
             ? velocityStretch
             : velocity.length;
       }
-      batch.setInstance(
+      final color = p.color ?? tint;
+      batch.setInstanceValues(
         written,
-        center: vm.Vector3(p.x, p.y, p.z),
+        x: p.x,
+        y: p.y,
+        z: p.z,
         width: p.width,
         height: p.height,
         rotation: p.rotation,
-        color: p.color ?? tint,
+        r: color?.x ?? 1.0,
+        g: color?.y ?? 1.0,
+        b: color?.z ?? 1.0,
+        a: color?.w ?? 1.0,
         frame: frame.toDouble(),
-        velocity: velocity,
+        vx: velocity?.x ?? 0.0,
+        vy: velocity?.y ?? 0.0,
+        vz: velocity?.z ?? 0.0,
       );
       written++;
     }

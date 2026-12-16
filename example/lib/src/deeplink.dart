@@ -19,6 +19,10 @@ const String kScreenshotRegionViewport = 'viewport';
 /// догружаются.
 const int kScreenshotDefaultDelayMs = 2000;
 
+/// Пауза перед снимком в быстром регрессе: минимальный кадр на догрузку
+/// асинхронных сцен (уровни, glTF), при этом полный прогон остаётся быстрым.
+const int kRegressDefaultDelayMs = 100;
+
 /// Разобранная команда диплинка.
 sealed class DeeplinkCommand {
   const DeeplinkCommand();
@@ -109,6 +113,26 @@ final class SettingsCommand extends DeeplinkCommand {
   final Map<String, String> values;
 }
 
+/// `pet-engine-example://regress?features=a,b&delay=0&save=0` — быстрый
+/// прогон списка фич в одном процессе приложения: открывает каждую фичу,
+/// делает снимок viewport, считает метрики кадра (контент, fuchsia, gray) и
+/// возвращает компактный JSON. Пустой [featureIds] означает все фичи.
+final class RegressCommand extends DeeplinkCommand {
+  const RegressCommand({
+    this.featureIds = const [],
+    this.delayMs = kRegressDefaultDelayMs,
+    this.saveFailures = true,
+    this.panelsHidden = true,
+  });
+
+  final List<String> featureIds;
+  final int delayMs;
+
+  /// Сохранять PNG только для подозрительных кадров (по умолчанию да).
+  final bool saveFailures;
+  final bool panelsHidden;
+}
+
 /// Ключи, которые не попадают в параметры фичи.
 const Set<String> kDeeplinkReservedKeys = {
   'id',
@@ -118,6 +142,9 @@ const Set<String> kDeeplinkReservedKeys = {
   'scale',
   'screen',
   'panels',
+  'features',
+  'ids',
+  'save',
 };
 
 /// Разбирает URL диплинка. Возвращает null, если схема или команда не
@@ -166,6 +193,24 @@ DeeplinkCommand? parseDeeplink(Uri uri) {
     case 'settings':
       if (uri.queryParameters.isEmpty) return null;
       return SettingsCommand(values: Map.of(uri.queryParameters));
+    case 'regress':
+      final rawFeatures =
+          uri.queryParameters['features'] ?? uri.queryParameters['ids'] ?? '';
+      final featureIds = rawFeatures
+          .split(',')
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      final save = uri.queryParameters['save'];
+      return RegressCommand(
+        featureIds: featureIds,
+        delayMs: _parseInt(
+          uri.queryParameters['delay'],
+          kRegressDefaultDelayMs,
+        ),
+        saveFailures: save != '0' && save != 'false',
+        panelsHidden: _parsePanels(uri.queryParameters['panels'], true),
+      );
   }
   return null;
 }
@@ -308,6 +353,8 @@ String describeDeeplinkCommand(DeeplinkCommand command) {
       'capture $featureId → $name panels=${panelsHidden ? 'hide' : 'show'}',
     OpenScreenCommand(:final screen) => 'screen $screen',
     SettingsCommand(:final values) => 'settings ${jsonEncode(values)}',
+    RegressCommand(:final featureIds, :final delayMs) =>
+      'regress ${featureIds.isEmpty ? 'all' : featureIds.join(',')} delay=$delayMs',
   };
 }
 
