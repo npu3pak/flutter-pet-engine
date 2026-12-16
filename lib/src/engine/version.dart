@@ -4,4 +4,4 @@
 /// тест `test/version_test.dart`. Записывается в журналы визуальных
 /// проверок приложений (например, example), чтобы по замечанию было видно,
 /// на какой версии движка оно сделано.
-const String kPetEngineVersion = '0.1.0-dev.4';
+const String kPetEngineVersion = '0.2.0';

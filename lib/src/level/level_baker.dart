@@ -99,7 +99,7 @@ typedef LevelMaterialHook = void Function(
 /// element (a model instance, a csg result) gets ONE wrapper node named
 /// `obj:<id>` so the game can move/update the whole element.
 class LevelBakeResult {
-  LevelBakeResult({
+  const LevelBakeResult({
     required this.root,
     required this.nodes,
     required this.stats,
@@ -124,13 +124,15 @@ class LevelBakeResult {
   /// camera-local forward — call per frame. [SceneController] does it for
   /// engine-managed levels; a game owning its own scene calls it from its
   /// render loop.
-  double? _lastBillboardYaw;
+  static final Expando<double> _lastBillboardYaws = Expando<double>(
+    'level-billboard-yaw',
+  );
 
   void reorientBillboards(double fx, double fz) {
     if (billboards.isEmpty) return;
     final yaw = screenParallelYaw(fx, fz);
-    if (yaw == _lastBillboardYaw) return;
-    _lastBillboardYaw = yaw;
+    if (_lastBillboardYaws[this] == yaw) return;
+    _lastBillboardYaws[this] = yaw;
     final mirrorYaw =
         vm.Matrix4.diagonal3Values(-1, 1, 1) * vm.Matrix4.rotationY(yaw);
     for (final (node, chain) in billboards) {

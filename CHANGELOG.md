@@ -3,6 +3,38 @@
 Краткий список версий пакета `pet_engine`. Версия записывается в журналы
 визуальных проверок приложений. API и форматы — в `docs/`.
 
+## 0.2.0
+
+- **Оптимизации аудита декабря 2026:** кэш камеры и отложенные уведомления
+  вьюпорта/UI (только структурные изменения `visualRevision`); реестры нод по
+  типу и тикаемые ноды; кэш/индексы спрайтов и id-объектов документа;
+  отложенная GPU-загрузка геометрии и CPU-путь статического слияния без
+  промежуточных копий; общая геометрия/материалы и batching; кэш триангуляции
+  и граней многогранников; быстрый драг только изменённых элементов; кэш
+  статических частиц, окно `viewRadius`, прямая упаковка инстансов и
+  переиспользование `ParticleInstance`; кэш `effectiveConfig` и tint тумана;
+  батчинг готовности текстур и кэш материалов между пересборками; конкурентная
+  загрузка ресурсов и общий LRU-кэш атласов; кэш CPU-wireframe и
+  `LineGeometry`; API прогрева пайплайнов `SceneController.warmUp`/свойства
+  `SceneViewport` и авто-прогрев слайсами; пул динамики по типу без лишнего
+  `builder()`.
+- **Публичный API (аддитивно):** `SceneController.visualRevision`,
+  `autoWarmUp`, `warmUpSliceBudget`, `warmUp(...)`;
+  `SceneViewport.warmUpAllShadingTiers`, `warmUpExtraNodes`,
+  `warmUpSliceBudget`; `SpriteNode.material`; `DynamicEntry.poolType`;
+  `SceneNode.effectivelyVisible`; `GeometryBuilder.build(deferUpload:)` и
+  `SceneGeometry.fromData(deferUpload:)`; `ShaderLibrary.onLoaded`;
+  `ModelData.objectMap()`; `PolyMesh.invalidateDerivedData()`. Движение камеры
+  больше не вызывает `notifyListeners()` контроллера (смена контроллера
+  камеры/линзы вызывает).
+- **Исправление регресса отложенной геометрии:** `cpuVertexCount` в
+  `Geometry`/`MeshGeometry` даёт корректные `vertexCount` в
+  `peekMeshData`/`extractMeshData`/`cpuMeshData` до первой GPU-загрузки;
+  `mergeStaticNodes` больше не удаляет исходные ноды, если группа не
+  свернулась целиком. Добавлен быстрый регресс: deeplink-команда `regress`
+  и `example/tool/windows_regress.dart` (один процесс, компактные метрики
+  `content`/`fuchsia`/`gray`, PNG только для подозрительных кадров).
+
 ## 0.1.0-dev.4
 
 - **Flutter 3.50.3 stable и `flutter_scene` 0.24.6.** Вендоренный форк
@@ -35,26 +67,6 @@
   fallback; `SceneViewSpec.camera`; layer/highlight внутренних нод
   механизмов; guard `reloadResources` после dispose; null-guard Windows
   `WM_FONTCHANGE`.
-- **Оптимизации аудита декабря 2026:** кэш камеры и отложенные уведомления
-  вьюпорта/UI (только структурные изменения `visualRevision`); реестры нод по
-  типу и тикаемые ноды; кэш/индексы спрайтов и id-объектов документа;
-  отложенная GPU-загрузка геометрии и CPU-путь статического слияния без
-  промежуточных копий; общая геометрия/материалы и batching; кэш триангуляции
-  и граней многогранников; быстрый драг только изменённых элементов; кэш
-  статических частиц, окно `viewRadius`, прямая упаковка инстансов и
-  переиспользование `ParticleInstance`; кэш `effectiveConfig` и tint тумана;
-  батчинг готовности текстур и кэш материалов между пересборками; конкурентная
-  загрузка ресурсов и общий LRU-кэш атласов; кэш CPU-wireframe и
-  `LineGeometry`; API прогрева пайплайнов `SceneController.warmUp`/свойства
-  `SceneViewport` и авто-прогрев слайсами; пул динамики по типу без лишнего
-  `builder()`.
-- **Исправление регресса отложенной геометрии:** `cpuVertexCount` в
-  `Geometry`/`MeshGeometry` даёт корректные `vertexCount` в
-  `peekMeshData`/`extractMeshData`/`cpuMeshData` до первой GPU-загрузки;
-  `mergeStaticNodes` больше не удаляет исходные ноды, если группа не
-  свернулась целиком. Добавлен быстрый регресс: deeplink-команда `regress`
-  и `example/tool/windows_regress.dart` (один процесс, компактные метрики
-  `content`/`fuchsia`/`gray`, PNG только для подозрительных кадров).
 
 ## 0.1.0-dev.3
 
